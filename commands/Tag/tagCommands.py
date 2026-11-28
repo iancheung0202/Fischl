@@ -5,62 +5,80 @@ from discord import app_commands
 from discord.ext import commands
 
 from commands.Tag import tagStore as store
+from commands.Tag.tagEvent import HELD, log_embed
+from utils.commands import SlashCommand
+from utils.replies import NO, WENT_WRONG, YES, confirm, failed, log
+
+NOT_SET_UP = (
+    "{} Tag roles aren't set up in this server yet. An admin can turn them on with {}."
+)
 
 
-class tag_embed_modal(discord.ui.Modal, title="Setup Tag Roles Thank You Message"):
+class tag_embed_modal(discord.ui.Modal, title="Tag Role Thank-You Message"):
     msg = discord.ui.TextInput(
         label="Message Content",
         style=discord.TextStyle.paragraph,
-        placeholder="Visit fischl.app/variables for all dynamic variables",
+        placeholder="You can use the variables listed at fischl.app/variables.",
         max_length=2000,
         required=False,
     )
     embedtitle = discord.ui.TextInput(
         label="Embed Title",
         style=discord.TextStyle.paragraph,
-        placeholder="Visit fischl.app/variables for all dynamic variables",
+        placeholder="You can use the variables listed at fischl.app/variables.",
         max_length=256,
         required=False,
     )
     description = discord.ui.TextInput(
         label="Embed Description",
         style=discord.TextStyle.paragraph,
-        placeholder="Visit fischl.app/variables for all dynamic variables",
+        placeholder="You can use the variables listed at fischl.app/variables.",
         max_length=4000,
         required=False,
     )
     color = discord.ui.TextInput(
         label="Embed Color",
         style=discord.TextStyle.short,
-        placeholder="Use hex code (e.g. #ff0000)",
+        placeholder="A hex code, such as #ff0000.",
         max_length=7,
         required=False,
     )
     image = discord.ui.TextInput(
         label="Embed Image",
         style=discord.TextStyle.paragraph,
-        placeholder="Put a permanent image link",
+        placeholder="A permanent link to an image.",
         required=False,
     )
 
     async def on_submit(self, interaction: discord.Interaction):
         """Saves the message and confirms where it will be sent."""
         pool = interaction.client.pool
-        await store.set_message(
-            pool,
-            interaction.guild.id,
-            self.msg.value,
-            self.embedtitle.value,
-            self.description.value,
-            self.color.value,
-            self.image.value,
-        )
-        thanks = await store.thanks(pool, interaction.guild.id)
-        thankyouChannel = "DM" if thanks["dm"] else f'<#{thanks["channel_id"]}>'
+        try:
+            await store.set_message(
+                pool,
+                interaction.guild.id,
+                self.msg.value,
+                self.embedtitle.value,
+                self.description.value,
+                self.color.value,
+                self.image.value,
+            )
+            thanks = await store.thanks(pool, interaction.guild.id)
+        except Exception as e:
+            await failed(interaction, e)
+            return
+        if thanks is None:
+            await interaction.response.send_message(
+                f"{NO} Thank-you messages are no longer set up here, so the message "
+                f"was not saved. Run {SlashCommand('tag thanks')} again.",
+                ephemeral=True,
+            )
+            return
 
+        where = "by DM" if thanks["dm"] else f'in <#{thanks["channel_id"]}>'
         embed = discord.Embed(
-            title="✅ Tag Role Thank You Message Enabled!",
-            description=f"Congratulations! The bot will now send a thank-you message in **{thankyouChannel}** when users set the required server tag!\n\n*Note: The thank-you message will only be sent if the user hasn't been thanked in the past 24 hours.*",
+            title="Thank-You Message Saved",
+            description=f"I'll send it {where} when a member starts wearing the server tag, at most once a day per member.",
             colour=0x00FF00,
         )
         embed.timestamp = datetime.datetime.now(datetime.timezone.utc)
@@ -75,7 +93,7 @@ class TagCommands(commands.GroupCog, name="tag"):
 
     @app_commands.command(
         name="migrate",
-        description="Migrate tag role configuration from Fischl Vanity to Fischl",
+        description="Move this server's tag roles from the Fischl Vanity bot to Fischl",
     )
     @app_commands.checks.has_permissions(manage_roles=True)
     async def tag_migrate(
@@ -86,21 +104,24 @@ class TagCommands(commands.GroupCog, name="tag"):
         try:
             await store.enable(self.bot.pool, interaction.guild.id)
         except Exception as e:
-            print(f"[MIGRATION ERROR] Failed to enable tag roles: {e}")
+            await failed(interaction, e)
+            return
 
         embed = discord.Embed(
-            title="Tag roles migrated successfully!",
-            description="Your tag role configuration has been successfully migrated from Fischl Vanity to Fischl. You can now manage your tag roles using the commands in Fischl.\n\n*Note: If you had thank-you messages enabled, your settings have also been migrated.*\n\nYou should now kick Fischl Vanity from your server to avoid duplicate functionality.",
+            title="Tag Roles Migrated",
+            description="Your tag role settings and thank-you message from Fischl Vanity now run on Fischl. Remove Fischl Vanity from this server so the two bots don't both handle your roles.",
             colour=0x00FFBB,
         )
         embed.timestamp = datetime.datetime.now(datetime.timezone.utc)
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
-    @app_commands.command(name="enable", description="Enable tag roles in the server")
+    @app_commands.command(
+        name="enable", description="Give a role to members who wear your server tag"
+    )
     @app_commands.describe(
-        sample_user="The user who has your desired tag",
-        role="The role to give when a user has the tag",
-        log_channel="The log channel for tag role actions",
+        sample_user="A member who wears the tag you want",
+        role="The role to give members who wear the tag",
+        log_channel="The channel where role changes are logged",
     )
     @app_commands.checks.has_permissions(manage_roles=True)
     async def tag_enable(
@@ -111,21 +132,30 @@ class TagCommands(commands.GroupCog, name="tag"):
         log_channel: discord.TextChannel,
     ) -> None:
         """Saves the tag, role and log channel, then gives the role to holders."""
-        try:
-            tag_server_id = sample_user.primary_guild.id
-        except AttributeError:
+        tag = sample_user.primary_guild
+        if tag is None or tag.id is None or tag.tag is None:
             await interaction.response.send_message(
-                "❌ Erroreous sample user", ephemeral=True
+                f"{NO} {sample_user.mention} isn't wearing a server tag. Choose a member who wears the tag you want.",
+                ephemeral=True,
             )
             return
+        tag_server_id = tag.id
 
-        await store.set_roles(
-            self.bot.pool, interaction.guild.id, tag_server_id, role.id, log_channel.id
-        )
+        try:
+            await store.set_roles(
+                self.bot.pool,
+                interaction.guild.id,
+                tag_server_id,
+                role.id,
+                log_channel.id,
+            )
+        except Exception as e:
+            await failed(interaction, e)
+            return
 
         embed = discord.Embed(
-            title="✅ Tag Roles Enabled!",
-            description=f"Users with the tag **{sample_user.primary_guild.tag}** `{tag_server_id}` will receive {role.mention}.\nAll actions will be logged in {log_channel.mention}.",
+            title="Tag Roles Enabled",
+            description=f"Members who wear the **{tag.tag}** tag get {role.mention}. Role changes are logged in {log_channel.mention}.\n\nNext, make sure my role is above {role.mention} in the server's role list.",
             colour=0x00FF00,
         )
         await interaction.response.send_message(embed=embed, ephemeral=True)
@@ -141,45 +171,59 @@ class TagCommands(commands.GroupCog, name="tag"):
             ):
                 if role not in member.roles:
                     await member.add_roles(role)
-                    embed = discord.Embed(
-                        description=f"✅ {member.mention} was given the tag role (initial setup)",
-                        colour=0x00FF00,
-                    )
-                    await log_channel.send(embed=embed)
+                    await log_channel.send(embed=log_embed(member, HELD))
 
-    @app_commands.command(name="disable", description="Disable tag roles in the server")
+    @app_commands.command(
+        name="disable",
+        description="Turn off tag roles and delete their settings in this server",
+    )
     @app_commands.checks.has_permissions(manage_roles=True)
     async def tag_disable(
         self,
         interaction: discord.Interaction,
     ) -> None:
-        """Forgets the server's tag role and thank-you settings."""
-        await interaction.response.defer(ephemeral=True)
+        """Asks first, then forgets the server's tag role and thank-you settings."""
+        pool, guild_id = self.bot.pool, interaction.guild.id
+        not_set_up = NOT_SET_UP.format(NO, SlashCommand("tag enable"))
         try:
-            found = await store.disable(self.bot.pool, interaction.guild.id)
+            found = await store.has_settings(pool, guild_id)
         except Exception as e:
-            print(f"Error disabling tag roles: {e}")
-            found = False
-        if found:
-            embed = discord.Embed(
-                title="✅ Tag Roles Disabled",
-                description="Tag role functionality has been disabled for this server.",
-                colour=0xFF0000,
-            )
-        else:
-            embed = discord.Embed(
-                title="⚠️ Tag Roles Not Enabled",
-                description="Tag roles were not enabled in this server.",
-                colour=0xFFFF00,
-            )
-        await interaction.followup.send(embed=embed, ephemeral=True)
+            await failed(interaction, e)
+            return
+        if not found:
+            await interaction.response.send_message(not_set_up, ephemeral=True)
+            return
+
+        press = await confirm(
+            interaction,
+            "Turn off tag roles in this server? This deletes the tag, role and log "
+            "channel settings and the thank-you message. Members keep the roles "
+            "they already have.",
+            "Turn Off",
+        )
+        if press is None:
+            return
+        try:
+            found = await store.disable(pool, guild_id)
+        except Exception:
+            log.exception("/tag disable failed")
+            await press.response.edit_message(content=WENT_WRONG, view=None)
+            return
+        text = (
+            f"{YES} Tag roles are turned off and their settings were deleted. "
+            f"You can set them up again with {SlashCommand('tag enable')}."
+        )
+        await press.response.edit_message(
+            content=text if found else not_set_up, view=None
+        )
 
     @app_commands.command(
-        name="thanks", description="Configure thank you message for tag roles"
+        name="thanks",
+        description="Set where members who wear the tag are thanked, then write the message",
     )
     @app_commands.describe(
-        dm="Send thank you in DMs instead of a channel",
-        channel="Channel to send thank you messages (ignored if DM is True)",
+        dm="Send the thank-you message by DM instead of in a channel",
+        channel="The channel for thank-you messages (leave empty when using DM)",
     )
     @app_commands.checks.has_permissions(manage_roles=True)
     async def tag_thanks(
@@ -191,18 +235,24 @@ class TagCommands(commands.GroupCog, name="tag"):
         """Saves where the thank-you goes, then asks for the message."""
         if not dm and not channel:
             await interaction.response.send_message(
-                "❌ Please specify a channel or enable DM", ephemeral=True
+                f"{NO} Choose a `channel` or set `dm` to True, so I know where to send the thank-you message.",
+                ephemeral=True,
             )
             return
         if dm and channel:
             await interaction.response.send_message(
-                "❌ Choose either DM or a channel, not both", ephemeral=True
+                f"{NO} Choose either a `channel` or `dm`, not both.",
+                ephemeral=True,
             )
             return
 
-        await store.set_thanks(
-            self.bot.pool, interaction.guild.id, channel.id if channel else None, dm
-        )
+        try:
+            await store.set_thanks(
+                self.bot.pool, interaction.guild.id, channel.id if channel else None, dm
+            )
+        except Exception as e:
+            await failed(interaction, e)
+            return
         await interaction.response.send_modal(tag_embed_modal())
 
 

@@ -6,16 +6,26 @@ from discord.ext import commands, tasks
 
 from commands.Tag import tagStore as store
 from utils.config import MASTER_LOG_CHANNEL, THANKS_COOLDOWN
+from utils.replies import NO
 
 SWEEP_INTERVAL = 3600  # seconds between full member scans of one server
 RECENT_WINDOW = 60  # seconds in which the same role change is not repeated
 MEMBER_EVENTS = ("GUILD_MEMBER_ADD", "GUILD_MEMBER_UPDATE")
-GIVEN = ("✅ {} was given the tag role", 0x00FF00)
-REMOVED = ("❌ {} had tag role removed", 0xFF0000)
+# A log line: (what happened, what was done with the role, embed colour).
+GIVEN = ("🟢 {} is wearing the server tag.", "Role added", 0x00FF00)
+HELD = ("🟢 {} was already wearing the server tag.", "Role added", 0x00FF00)
+REMOVED = ("🔴 {} is not wearing the server tag.", "Role removed", 0xFF0000)
 ROLE_TOO_HIGH = (
-    "⚠️ Cannot manage tag role {} because it is higher than or equal to the bot's "
-    "top role. Make sure the bot's role is higher in your server settings."
+    f"{NO} I can't give or remove {{}} because it is not below my highest role. "
+    "Move my role above it in the server's role list."
 )
+
+
+def log_embed(member, change):
+    """Builds the log line for one role change."""
+    text, footer, colour = change
+    embed = discord.Embed(description=text.format(member.mention), colour=colour)
+    return embed.set_footer(text=footer)
 
 
 def script(string, user, guild):
@@ -151,8 +161,7 @@ class TagRoleHandler(commands.Cog):
 
     async def _log(self, member, log_channel, change):
         """Reports a role change to our own log and the server's."""
-        text, colour = change
-        embed = discord.Embed(description=text.format(member.mention), colour=colour)
+        embed = log_embed(member, change)
         guild = member.guild
         await self.bot.get_channel(MASTER_LOG_CHANNEL).send(
             embed=embed.add_field(name="Guild", value=f"{guild.name} ({guild.id})")

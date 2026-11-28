@@ -63,6 +63,15 @@ async def watched(pool):
     )
 
 
+async def has_settings(pool, guild_id):
+    """Says whether a server has role or thank-you settings to forget."""
+    return await pool.fetchval(
+        """SELECT EXISTS (SELECT 1 FROM tag_roles WHERE guild_id = $1)
+            OR EXISTS (SELECT 1 FROM tag_thanks WHERE guild_id = $1)""",
+        guild_id,
+    )
+
+
 async def disable(pool, guild_id):
     """Forgets a server's settings; False if it had none."""
     return await pool.fetchval(
