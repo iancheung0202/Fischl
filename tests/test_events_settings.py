@@ -412,7 +412,7 @@ async def test_the_command_is_for_managers_and_reports_its_error(admin, caplog):
     missing = discord.app_commands.MissingPermissions(["manage_guild"])
     await cog.events_settings_error(interaction, missing)
     assert sent[1] == (
-        f"{NO} You need the **Manage Guild** permission to use this.",
+        f"{NO} You need the **Manage Server** permission to use this.",
         True,
     )
     assert command.checks and command.name == "settings"

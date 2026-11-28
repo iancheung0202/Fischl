@@ -1,4 +1,7 @@
-"""The shared systems' voice: the twin of `utils/replies.py` for bots that load `shared/` without Fischl's `utils/`."""
+"""The one voice: the icons, stock sentences and small reply helpers every system uses.
+
+It lives under `shared/` because the other bots load it too; Fischl adds its support link in `utils/replies.py`.
+"""
 
 import logging
 import time
@@ -27,8 +30,8 @@ def permissions(names) -> str:
     return ", ".join(name.title() for name in shown)
 
 
-def refusal(error: Exception) -> str:
-    """Gives the sentence a member reads when a command check turned them away, or the stock apology."""
+def refusal(error: Exception, apology: str = WENT_WRONG) -> str:
+    """Gives the sentence a member reads when a command check turned them away, or the apology."""
     checks = discord.app_commands
     if isinstance(error, checks.CommandOnCooldown):
         return f"{NO} You can use this again {soon(error.retry_after)}."
@@ -42,7 +45,7 @@ def refusal(error: Exception) -> str:
         return f"{NO} This only works inside a server."
     if isinstance(error, checks.CheckFailure):
         return f"{NO} You can't use this command here."
-    return WENT_WRONG
+    return apology
 
 
 def trouble(error: Exception, what: str) -> str:
@@ -61,10 +64,12 @@ async def say(interaction: discord.Interaction, text: str = None, **more):
         await interaction.response.send_message(text, ephemeral=True, **more)
 
 
-async def failed(interaction: discord.Interaction, error: Exception):
+async def failed(
+    interaction: discord.Interaction, error: Exception, apology: str = WENT_WRONG
+):
     """Tells the member why a command failed in plain words and keeps the details in the log."""
-    text = refusal(error)
-    if text == WENT_WRONG:
+    text = refusal(error, apology)
+    if text == apology:
         name = interaction.command.qualified_name if interaction.command else "?"
         log.error("/%s failed", name, exc_info=error)
     try:

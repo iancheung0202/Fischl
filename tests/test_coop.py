@@ -240,7 +240,7 @@ async def test_command_errors_are_put_in_plain_words(cog, pool, name, caplog):
     found = interaction(pool)
     await handler(found, discord.app_commands.MissingPermissions(["manage_guild"]))
     assert answer(found) == (
-        f"{NO} You need the **Manage Guild** permission to use this.",
+        f"{NO} You need the **Manage Server** permission to use this.",
         True,
     )
     found = interaction(pool)

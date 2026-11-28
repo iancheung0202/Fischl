@@ -30,7 +30,7 @@ def test_soon_is_a_relative_timestamp():
 
 def test_refusal_names_the_missing_permission():
     error = app_commands.MissingPermissions(["manage_guild"])
-    assert "**Manage Guild**" in replies.refusal(error)
+    assert "**Manage Server**" in replies.refusal(error)
 
 
 def test_refusal_gives_live_time_for_a_cooldown():

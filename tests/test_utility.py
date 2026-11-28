@@ -825,7 +825,7 @@ async def test_color_lookup_down_or_broken(monkeypatch, caplog):
 
 async def test_color_cooldown_and_other_errors(monkeypatch):
     web(monkeypatch, color)
-    monkeypatch.setattr("utils.replies.time.time", lambda: 1000.0)
+    monkeypatch.setattr("shared.Utility.replies.time.time", lambda: 1000.0)
     cog, found = cog_of(color), interaction()
     handler = command_of(cog, "color").on_error
     await handler(cog, found, app_commands.CommandOnCooldown(MagicMock(), 12.34))

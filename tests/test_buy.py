@@ -294,7 +294,7 @@ async def test_buy_shows_a_role_and_a_discount(shop):
 
 async def test_cooldown_and_other_errors_are_answered(shop, monkeypatch, caplog):
     cog = buy.Buy(SimpleNamespace())
-    monkeypatch.setattr(replies.time, "time", lambda: 1000)
+    monkeypatch.setattr("shared.Utility.replies.time.time", lambda: 1000)
     interaction = Interaction(shop)
     interaction.response.is_done = lambda: False
     error = app_commands.CommandOnCooldown(app_commands.Cooldown(1, 10), 3.14159)
