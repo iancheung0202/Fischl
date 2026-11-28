@@ -113,7 +113,7 @@ class TagCommands(commands.GroupCog, name="tag"):
         """Saves the tag, role and log channel, then gives the role to holders."""
         try:
             tag_server_id = sample_user.primary_guild.id
-        except:
+        except AttributeError:
             await interaction.response.send_message(
                 "❌ Erroreous sample user", ephemeral=True
             )

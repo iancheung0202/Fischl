@@ -42,17 +42,8 @@ class StatusCog(commands.Cog):
         try:
             now = datetime.datetime.now(datetime.timezone.utc)
             latency = int(self.bot.latency * 1000)
-            db.reference("Bot Status").update(
-                {
-                    "last_ping": now.isoformat(timespec="milliseconds") + "Z",
-                    "last_latency_ms": latency,
-                }
-            )
-            stamp = int(time.time() * 1000)
-            pings = db.reference("Bot Status/ping_history")
-            pings.push({"timestamp": stamp, "latency_ms": latency})
-            if self.status_heartbeat.current_loop % 60 == 0:
-                forget(stamp - DAY)
+            trim = self.status_heartbeat.current_loop % 60 == 0
+            await asyncio.to_thread(beat, now, latency, trim)
         except Exception as e:
             print(f"Failed to send heartbeat: {e}")
 
@@ -60,6 +51,22 @@ class StatusCog(commands.Cog):
     @status_heartbeat.before_loop
     async def before_tasks(self):
         await self.bot.wait_until_ready()
+
+
+def beat(now, latency: int, trim: bool):
+    """Writes one heartbeat for the website, and drops day-old pings when asked."""
+    db.reference("Bot Status").update(
+        {
+            "last_ping": now.isoformat(timespec="milliseconds") + "Z",
+            "last_latency_ms": latency,
+        }
+    )
+    stamp = int(time.time() * 1000)
+    db.reference("Bot Status/ping_history").push(
+        {"timestamp": stamp, "latency_ms": latency}
+    )
+    if trim:
+        forget(stamp - DAY)
 
 
 def forget(cutoff):
