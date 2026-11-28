@@ -27,6 +27,7 @@ from commands.Events.helperFunctions import (
 )
 from utils.commands import SlashCommand
 from utils.pagination import BasePaginationView, BaseSortSelect
+from utils.replies import NOT_YOURS
 
 # A milestone is [description, reward, threshold, currency]; the reward is a title or a role ID.
 DEFAULT_SORT = "sort by threshold (high to low)"
@@ -64,7 +65,7 @@ def list_page(guild):
         title=f"{guild.name}'s Server Milestones",
         description=(
             f"{REPLY_EMOTE} *Unlike {SlashCommand('shop')} items, all milestones cost `0`.*\n"
-            f"{REPLY_EMOTE} *You automatically earn roles and titles when reaching certain thresholds. They are designed to be cumulative.*"
+            f"{REPLY_EMOTE} *You earn these roles and titles automatically when you reach each threshold, and you keep the earlier ones.*"
         ),
         color=discord.Color.pink(),
     )
@@ -75,13 +76,19 @@ def get_milestone_embeds(
 ):
     """Gives the list as pages of five, and the milestones in the order shown."""
     if not milestones:
-        return [discord.Embed(title="This server has no milestones set up yet.")], []
+        return [
+            discord.Embed(
+                title="No Milestones Yet",
+                description="An admin can add the first one with **Add Milestone**.",
+            )
+        ], []
     if currency_filter != "all":
         milestones = [m for m in milestones if m[3] == currency_filter]
         if not milestones:
             return [
                 discord.Embed(
-                    title=f"No milestones found for {get_currency_display(currency_filter)}."
+                    title="No Milestones Found",
+                    description=f"No milestone uses {get_currency_display(currency_filter)}. Pick another currency in the filter.",
                 )
             ], []
 
@@ -291,7 +298,8 @@ class MilestoneItemSelect(discord.ui.Select):
         )
         if not milestone:
             return await interaction.response.send_message(
-                f"{NO_EMOTE} Milestone not found.", ephemeral=True
+                f"{NO_EMOTE} That milestone no longer exists. Run {SlashCommand('milestones')} again.",
+                ephemeral=True,
             )
         await show_detail(
             interaction, milestone, self.initial_author, interaction.message
@@ -355,7 +363,8 @@ class MilestoneAddButton(discord.ui.Button):
         milestone = await get_milestone_by_name(pool, guild_id, name)
         if not milestone:
             return await interaction.response.send_message(
-                f"{NO_EMOTE} Failed to create milestone.", ephemeral=True
+                f"{NO_EMOTE} I couldn't create the milestone. Please try again.",
+                ephemeral=True,
             )
         await show_detail(
             interaction, milestone, self.initial_author, interaction.message
@@ -377,9 +386,7 @@ class MilestoneDetailView(discord.ui.View):
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if self.initial_author and self.initial_author != interaction.user:
-            await interaction.response.send_message(
-                f"{NO_EMOTE} You are not the author of this command", ephemeral=True
-            )
+            await interaction.response.send_message(NOT_YOURS, ephemeral=True)
             return False
         return True
 
@@ -491,15 +498,15 @@ class MilestoneEditFieldModal(discord.ui.Modal):
                     raise ValueError
             except (ValueError, IndexError):
                 return await self.turn_down(
-                    interaction, "Threshold must be a valid positive integer."
+                    interaction, "The threshold must be a whole number above zero."
                 )
             await update_milestone_threshold(pool, guild_id, name, threshold)
         elif self.field_name == "name":
             if not value:
-                return await self.turn_down(interaction, "Name cannot be empty.")
+                return await self.turn_down(interaction, "The name can't be empty.")
             if value.isdigit() and not interaction.guild.get_role(int(value)):
                 return await self.turn_down(
-                    interaction, "That role ID doesn't exist in this server!"
+                    interaction, "There is no role with that ID in this server."
                 )
             await update_milestone_field(pool, guild_id, name, "name", value)
             # Members who hold the old name (and its role) keep it under the new one.
@@ -530,7 +537,9 @@ class MilestoneEditFieldModal(discord.ui.Modal):
             # A new threshold or name can change who qualifies.
             result = await sync_milestone_holders(pool, interaction.guild, milestone)
         await show_detail(interaction, milestone, self.initial_author)
-        await say_recheck(interaction, result, "Milestone rechecked: ", "member(s)")
+        await say_recheck(
+            interaction, result, "I rechecked the milestone: ", "member(s)"
+        )
 
 
 class DeleteMilestoneButton(discord.ui.Button):
@@ -546,7 +555,7 @@ class DeleteMilestoneButton(discord.ui.Button):
     async def callback(self, interaction: discord.Interaction):
         await interaction.response.send_message(
             embed=refuse(
-                "Are you sure you want to delete this milestone? This cannot be undone."
+                "Delete this milestone and take it from every member who earned it? This can't be undone."
             ),
             view=ConfirmDeleteMilestoneView(
                 self.item_name
@@ -567,7 +576,7 @@ class ConfirmDeleteMilestoneView(discord.ui.View):
         self.initial_author = initial_author
         self.parent_message = parent_message
 
-    @discord.ui.button(label="Yes", style=discord.ButtonStyle.danger)
+    @discord.ui.button(label="Delete", style=discord.ButtonStyle.danger)
     async def confirm_delete(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ):
@@ -577,9 +586,9 @@ class ConfirmDeleteMilestoneView(discord.ui.View):
             pool, interaction.guild, self.item_name
         )
         embed, view = await listing(interaction, self.initial_author)
-        content = f"{YES_EMOTE} Milestone has been deleted."
+        content = f"{YES_EMOTE} I deleted the milestone."
         if revoked:
-            content += f" Removed it from {revoked} member(s) who had it."
+            content += f" I also took it from {revoked} member(s) who had it."
         await interaction.response.edit_message(content=content, embed=None, view=None)
         if self.parent_message:
             try:
@@ -613,16 +622,16 @@ class BackToMilestonesButton(discord.ui.Button):
                 threshold = 0
             errors = []
             if not reward or reward.startswith("_new_"):
-                errors.append("Reward title/role ID is required")
+                errors.append("Set a reward title or role ID.")
             if threshold <= 0:
-                errors.append("Threshold must be a positive number")
+                errors.append("Set a threshold above zero.")
             if milestone[3] not in CURRENCY_INFO:
-                errors.append("Currency type is invalid")
+                errors.append("Choose a currency.")
             if errors:
                 return await interaction.response.send_message(
                     embed=refuse(
                         "\n".join(f"{NO_EMOTE} {error}" for error in errors),
-                        "Cannot return to milestones yet",
+                        "This Milestone Isn't Finished Yet",
                     ),
                     ephemeral=True,
                 )
@@ -640,8 +649,8 @@ class BackToMilestonesButton(discord.ui.Button):
         await say_recheck(
             interaction,
             result,
-            "Milestone saved and ",
-            "existing qualifying member(s)",
+            "I saved the milestone: ",
+            "member(s) who already qualify",
         )
 
 
@@ -653,7 +662,7 @@ class Milestones(commands.Cog):
 
     @app_commands.command(
         name="milestones",
-        description="View the guild milestones (Admins can edit here too)",
+        description="View the server milestones (admins can edit them here too)",
     )
     async def milestones(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(thinking=True)

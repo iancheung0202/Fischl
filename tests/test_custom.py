@@ -96,12 +96,12 @@ async def test_send_leaderboard_looks_the_same():
     command = bulletin.CustomCommands.send_leaderboard
     assert (command.name, command.description, command.guild_only) == (
         "send-leaderboard",
-        "Posts the weekly leaderboard (Meropide Bulletin only)",
+        "Post the weekly leaderboard",
         True,
     )
     assert [(p.name, p.description, p.required) for p in command.parameters] == [
-        ("text_user", "User with the most messages", True),
-        ("link", "The link of the leaderboard image", True),
+        ("text_user", "The member with the most messages", True),
+        ("link", "The link to the leaderboard image", True),
     ]
     with pytest.raises(discord.app_commands.MissingPermissions):
         command.checks[0](MagicMock(permissions=discord.Permissions.none()))
@@ -116,7 +116,7 @@ async def test_send_leaderboard_is_for_meropide_bulletin_only(board):
     winner = member(WINNER)
     await cog.send_leaderboard.callback(cog, found, winner, "https://x/y.png")
     found.response.send_message.assert_awaited_once_with(
-        content="This command can only be used in the **Meropide Bulletin** server.",
+        content="<:no:1036810470860013639> This command only works in the **Meropide Bulletin** server.",
         ephemeral=True,
     )
     post.send.assert_not_awaited()
@@ -156,13 +156,13 @@ async def test_send_leaderboard_posts_crowns_and_pays(board):
     winner.add_roles.assert_awaited_once_with(prize)
     assert await store.winner(pool, BULLETIN) == WINNER
     found.response.send_message.assert_awaited_once_with(
-        content="The following embed is sent to <#1312858564695687310>:",
+        content="<:yes:1036811164891480194> I posted this leaderboard in <#1312858564695687310>.",
         embeds=[about, week],
     )
     rows = await pool.fetch("SELECT uid, gid, cid, count FROM minigame_mora")
     assert [tuple(row) for row in rows] == [(WINNER, BULLETIN, 10, 100000)]
     found.followup.send.assert_awaited_once_with(
-        "<:yes:1036811164891480194> Added exactly <:MORA:1364030973611610205> `100,000` to <@42>'s inventory. \n-# This is not boosted and doesn't count towards quest progression.",
+        "<:yes:1036811164891480194> I added <:MORA:1364030973611610205> `100,000` to <@42>'s inventory.\n-# This is not boosted and doesn't count towards quests.",
         ephemeral=True,
     )
 
@@ -213,23 +213,23 @@ async def test_an_invite_to_another_server_is_deleted_and_logged(chat):
     await cog.on_message(said)
     said.delete.assert_awaited_once_with()
     said.channel.send.assert_awaited_once_with(
-        "<@7>, no invite links!", delete_after=300
+        "<@7>, invite links to other servers aren't allowed here.", delete_after=300
     )
     assert log.send.call_args.kwargs["embed"].to_dict() == {
         "type": "rich",
         "flags": 0,
-        "title": "Auto Moderation - External Server Invites",
+        "title": "Auto Moderation: Invite to Another Server",
         "color": discord.Color.red().value,
         "fields": [
-            {"name": "User:", "value": "<@7> `(7)`", "inline": False},
-            {"name": "Channel(s):", "value": "<#9>", "inline": False},
+            {"name": "Member", "value": "<@7> `(7)`", "inline": False},
+            {"name": "Channel", "value": "<#9>", "inline": False},
             {
                 "name": "Message Content",
                 "value": "join discord.gg/other now",
                 "inline": False,
             },
         ],
-        "footer": {"text": "Message deleted"},
+        "footer": {"text": "Message deleted."},
     }
 
 
@@ -329,7 +329,7 @@ async def test_a_missing_rule_is_said_and_stops_the_publish(rules):
     said = message(server, "-r4", channel_id=1281673438435741696)
     await cog.on_message(said)
     said.channel.send.assert_awaited_once_with(
-        "❌ That rule number doesn’t exist.", delete_after=10
+        "<:no:1036810470860013639> There is no rule with that number.", delete_after=10
     )
     said.publish.assert_not_awaited()
 
@@ -340,7 +340,8 @@ async def test_a_failed_rule_fetch_is_said(rules):
     said = message(server, "-r1", channel_id=1281673438435741696)
     await cog.on_message(said)
     said.channel.send.assert_awaited_once_with(
-        "⚠️ Failed to fetch the rule.", delete_after=10
+        "<:no:1036810470860013639> I couldn't fetch that rule. Please try again.",
+        delete_after=10,
     )
     said.publish.assert_awaited_once_with()
 
@@ -506,7 +507,7 @@ async def test_refresh_redraws_the_roster(heaven):
         found.message.edit.call_args.kwargs["view"], celestial.RefreshStaffViewCelestial
     )
     found.response.send_message.assert_awaited_once_with(
-        "<:refresh:1048779043287351408> The staff list is successfully refreshed!",
+        "<:refresh:1048779043287351408> The staff list is refreshed.",
         ephemeral=True,
     )
 

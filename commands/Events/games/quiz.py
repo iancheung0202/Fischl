@@ -10,8 +10,10 @@ from commands.Events.config import (
     GENSHIN_EMOJI_RIDDLE_CSV_URL,
     HSR_EMOJI_RIDDLE_CSV_URL,
     MORA_EMOTE,
+    NO_EMOTE,
 )
 from commands.Events.games.common import (
+    ALREADY_GUESSED,
     count,
     earn,
     prize,
@@ -51,12 +53,12 @@ class QuizButton(discord.ui.Button):
             return await interaction.response.defer()
         if uid in view.participants:
             return await interaction.response.send_message(
-                "You have already answered!", ephemeral=True
+                ALREADY_GUESSED, ephemeral=True
             )
         view.participants.add(uid)
         if self.label != view.answer:
             return await interaction.response.send_message(
-                "That is incorrect!", ephemeral=True
+                f"Wrong! {NO_EMOTE}", ephemeral=True
             )
         view.winner_id = uid
         await interaction.response.defer()

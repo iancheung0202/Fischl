@@ -16,6 +16,7 @@ from commands.Events.config import (
     MORA_EMOTE,
     NO_EMOTE,
     TIPS,
+    YES_EMOTE,
     profile_link_button,
 )
 from commands.Events.games.auction import grandAuctionHouse
@@ -44,6 +45,7 @@ from commands.Events.helperFunctions import (
 )
 from commands.Events.quests import update_quest
 from commands.Events.trackData import check_tier_rewards
+from utils.replies import WENT_WRONG
 
 # The order is saved data: a channel's list of minigames names them by their letter in LETTER_LIST.
 EVENTS = [
@@ -171,7 +173,7 @@ class TheEventItself(commands.Cog):
             MORA_ENTRY, uid, message.guild.id, MANUAL_CHANNEL, int(time.time()), mora
         )
         await message.reply(
-            f"Added exactly {MORA_EMOTE} `{mora:,}` to <@{uid}>'s inventory. \n-# This is not boosted and doesn't count towards quest progression."
+            f"{YES_EMOTE} I added {MORA_EMOTE} `{mora:,}` to <@{uid}>'s inventory.\n-# This is not boosted and doesn't count towards quests."
         )
 
     async def add_xp(self, message) -> None:
@@ -179,7 +181,9 @@ class TheEventItself(commands.Cog):
         if message.author.id != OWNER:
             return await message.add_reaction(NO_EMOTE)
         if not message.mentions:
-            return await message.channel.send("Mention a user!")
+            return await message.channel.send(
+                f"{NO_EMOTE} Mention the member to give XP to."
+            )
         user = message.mentions[0]
         try:
             amount = int(message.content.split()[2])
@@ -196,10 +200,11 @@ class TheEventItself(commands.Cog):
                 pool=self.client.pool,
             )
             await message.channel.send(
-                f"Added `{amount}` XP to {user.mention}. Reached tier `{tier}`!"
+                f"{YES_EMOTE} I added `{amount}` XP to {user.mention}. They are now at tier `{tier}`."
             )
-        except Exception as e:
-            await message.channel.send(f"Error: {e}")
+        except Exception:
+            logging.exception("-addXP failed")
+            await message.channel.send(WENT_WRONG)
 
     @commands.Cog.listener()
     async def on_message(self, message):
@@ -298,28 +303,28 @@ class Summon(commands.Cog):
         name="summon", description="Start a minigame using your summons"
     )
     @app_commands.autocomplete(minigame=minigame_autocomplete)
-    @app_commands.describe(minigame="Choose a minigame to start")
+    @app_commands.describe(minigame="The minigame to start")
     async def summon(self, interaction: discord.Interaction, minigame: str):
         await interaction.response.defer()
         event = self.minigame_mapping.get(minigame)
         if not event:
             return await interaction.followup.send(
-                f"{NO_EMOTE} Invalid minigame selection!"
+                f"{NO_EMOTE} That isn't a minigame. Pick one from the list."
             )
         spent = await self.spend(
             interaction.client.pool, interaction.guild.id, interaction.user.id
         )
         if not spent:
             return await interaction.followup.send(
-                f"{NO_EMOTE} You don't have any minigame summons left!"
+                f"{NO_EMOTE} You don't have any minigame summons left. Earn more on the Progression Track."
             )
         left, encore = spent
-        footer = f"You have {left} summon{'s' if left != 1 else ''} remaining"
+        footer = f"You have {left} summon{'s' if left != 1 else ''} left."
         if encore:
-            footer += " | 🎭 Encore! This summon is not consumed."
+            footer += " | 🎭 Encore! This summon was not used up."
         embed = discord.Embed(
-            title=":magnet: Minigame Summoned!",
-            description=f"{interaction.user.mention} successfully started the **{self.names[minigame]}** minigame.",
+            title=":magnet: Minigame Summoned",
+            description=f"{interaction.user.mention} started the **{self.names[minigame]}** minigame.",
             color=discord.Color.green(),
         )
         embed.set_footer(text=footer)

@@ -30,17 +30,17 @@ async def duel_game(client, game, authors=(5, 6)):
 
 async def test_split_or_steal_needs_two_members(client):
     channel, said = await duel_game(client, duel.splitOrSteal, (5, 5))
-    assert said.embed.description == f"{NO_EMOTE} Not enough unique recent messaging users for the game."  # fmt: skip
+    assert said.embed.description == f"{NO_EMOTE} Not enough members have chatted here recently for this game."  # fmt: skip
 
 
 async def test_both_split_share_the_reward(client):
     channel, game = await duel_game(client, duel.splitOrSteal)
     reward = game.view.reward
     assert game.content == "<@5> vs <@6>"
-    assert (await press(client, game, 9, label="Split")).said == ["You're not part of this game!"]  # fmt: skip
+    assert (await press(client, game, 9, label="Split")).said == ["<:no:1036810470860013639> You're not part of this game."]  # fmt: skip
     first = await press(client, game, 5, label="Split")
     assert first.said == ["Waiting for <@6>  to choose..."]
-    assert (await press(client, game, 5, label="Steal")).said == ["You can't change your selection!"]  # fmt: skip
+    assert (await press(client, game, 5, label="Steal")).said == ["<:no:1036810470860013639> You can't change your choice."]  # fmt: skip
     second = await press(client, game, 6, label="Split")
     assert second.deferred and game.view is None
     assert await mora(client.pool) == {5: reward // 2, 6: reward // 2}
@@ -65,7 +65,7 @@ async def test_both_steal_get_nothing(client):
     await press(client, game, 5, label="Steal")
     await press(client, game, 6, label="Steal")
     assert await mora(client.pool) == {}
-    assert "chose Steal. No money for y'all." in channel.last.embed.description
+    assert "chose Steal. No money for either of you." in channel.last.embed.description
     assert won(client, 5) == won(client, 6) == [{"participate_minigames": 1}]
 
 
@@ -83,7 +83,10 @@ async def test_duel_times_out(client):
 
 async def test_rps_needs_two_members(client):
     channel, said = await duel_game(client, duel.rockPaperScissors, (5,))
-    assert said.content == f"{NO_EMOTE} Not enough players for the game."
+    assert (
+        said.content
+        == f"{NO_EMOTE} Not enough members have chatted here recently for this game."
+    )
 
 
 @pytest.mark.parametrize("first, second, winner", [("Rock", "Scissors", 5), ("Rock", "Paper", 6), ("Scissors", "Paper", 5)])  # fmt: skip
@@ -92,7 +95,7 @@ async def test_rps_pays_the_winner(client, first, second, winner):
     reward = game.view.reward
     quiet = await press(client, game, 5, label=first)
     assert quiet.deferred and quiet.said == []
-    assert (await press(client, game, 5, label=second)).said == ["You already made your choice!"]  # fmt: skip
+    assert (await press(client, game, 5, label=second)).said == ["<:no:1036810470860013639> You've already made your choice."]  # fmt: skip
     await press(client, game, 6, label=second)
     assert await mora(client.pool) == {winner: reward}
     assert channel.last.embed.description.startswith(f"### <@{winner}> ")
@@ -200,7 +203,7 @@ async def test_auction_pays_the_closest_bid_under_the_box(client, monkeypatch):
     placed = await bid(client, game, 5, "8000")
     assert placed.said[0].description.startswith("You've bid")
     assert channel.last.embed.description == "📈 Total bids received: **1**"
-    assert (await bid(client, game, 5, "8500")).said[0].description == f"{NO_EMOTE} You've already bid!"  # fmt: skip
+    assert (await bid(client, game, 5, "8500")).said[0].description == f"{NO_EMOTE} You can only bid once per auction."  # fmt: skip
     await bid(client, game, 6, "7000")
     await bid(client, game, 7, "9500")
     await task
@@ -236,7 +239,7 @@ async def test_auction_without_bids_and_bids_after_close(client, monkeypatch):
     late.bid_amount._value = "5000"
     sent = Press(client, game, 5)
     await late.on_submit(sent)
-    assert sent.said[0].description == "This auction has closed!" and view.bids == {}
+    assert sent.said[0].description == "This auction has closed." and view.bids == {}
 
 
 # --- Double or Keep ---
@@ -256,7 +259,7 @@ async def test_double_or_keep_needs_two_members(client):
 
     channel = Channel([member(5)])
     await double.doubleOrKeep(channel, client)
-    assert channel.last.embed.description == f"{NO_EMOTE} Not enough unique recent messaging users for the game."  # fmt: skip
+    assert channel.last.embed.description == f"{NO_EMOTE} Not enough members have chatted here recently for this game."  # fmt: skip
 
 
 async def test_double_or_keep_claimed_at_once(client):
@@ -270,7 +273,7 @@ async def test_double_or_keep_claimed_at_once(client):
         game.content == "<@5>" and "**(5 times remaining)**" in game.embed.description
     )
     assert [option.value for option in game.view.children[0].options] == ["6", "7"]
-    assert (await press(client, game, 6, label="Claim Reward")).said == ["You can't claim the reward for someone else!"]  # fmt: skip
+    assert (await press(client, game, 6, label="Claim Reward")).said == ["<:no:1036810470860013639> It's not your turn."]  # fmt: skip
     assert (await choose(client, game, 6, 7)).said == ["You're not allowed to make this choice."]  # fmt: skip
     first, second = await asyncio.gather(
         press(client, game, 5, label="Claim Reward"),
@@ -322,7 +325,10 @@ async def test_two_truths_needs_a_member(client):
 
     channel = Channel([member(2, bot=True)])
     await truths.twoTruthsAndALie(channel, client)
-    assert "Not enough unique users for the game." in channel.last.embed.description
+    assert (
+        "Not enough members have chatted here recently for this game."
+        in channel.last.embed.description
+    )
 
 
 async def test_two_truths_round(client, monkeypatch):
@@ -335,7 +341,7 @@ async def test_two_truths_round(client, monkeypatch):
     reward = seat.view.reward
     assert seat.content == "<@5>, you have been put in the hot seat!"
     assert (await press(client, seat, 6, index=0)).said == [
-        "You can't click this button!"
+        "<:no:1036810470860013639> Only the chosen member can use this button."
     ]
     opened = await press(client, seat, 5, index=0)
     assert seat.embed.description.endswith(
@@ -347,15 +353,15 @@ async def test_two_truths_round(client, monkeypatch):
     await form.on_submit(sent)
     again = Press(client, seat, 5)
     await form.on_submit(again)
-    assert again.said == [f"{NO_EMOTE} This game session has expired!"]
+    assert again.said == [f"{NO_EMOTE} You've already sent your statements."]
     assert seat.view is None and "is entering" not in seat.embed.description
     game = channel.last
     assert '"fib"\n' in game.embed.description and game.embed.description.endswith(
         '"one"'
     )
-    assert (await press(client, game, 5, index=0)).said == ["You can't answer your own question smh"]  # fmt: skip
+    assert (await press(client, game, 5, index=0)).said == ["<:no:1036810470860013639> You can't guess on your own statements."]  # fmt: skip
     await press(client, game, 6, index=1)
-    assert (await press(client, game, 6, index=0)).said == [f"{NO_EMOTE} You have guessed once already. No second try!"]  # fmt: skip
+    assert (await press(client, game, 6, index=0)).said == [f"{NO_EMOTE} You've already guessed. You only get one try."]  # fmt: skip
     await press(client, game, 7, index=0)
     assert await mora(client.pool) == {7: reward}
     assert "🏆 <@7>  chose" in game.embed.description
@@ -421,7 +427,7 @@ async def test_who_said_that_guess_round_after_five_phrases(client, monkeypatch)
     assert "> phrase 5\n" in game.embed.description
     assert [child.label for child in game.view.children] == [f"member{uid}" for uid in (5, 6, 7, 8, 4)]  # fmt: skip
     assert (
-        "your phrase is chosen"
+        "Your phrase was the one chosen"
         in (await press(client, game, 5, label="member5")).said[0]
     )
     await press(client, game, 6, label="member7")
@@ -470,19 +476,19 @@ async def test_blackjack_one_game_each(client, monkeypatch):
     assert embed.fields[1].value == "`Q♠️` `9♥️` (Value: 19)"
     assert lobby.game_msg.embed.footer.text == "1 player playing so far!"
     again = await press(client, lobby.game_msg, 5, label="Play Blackjack")
-    assert again.said == [f"{NO_EMOTE} You already have an active game!"]
+    assert again.said == [f"{NO_EMOTE} You already have a game in progress."]
     game = dealt.reply
     assert (await press(client, game, 6, label="Stand")).said == [
-        "This isn't your game!"
+        "<:no:1036810470860013639> This isn't your game. Press **Play Blackjack** to start your own."
     ]
     await asyncio.gather(press(client, game, 5, label="Stand"), press(client, game, 5, label="Stand"))  # fmt: skip
     assert game.embed.title == "🎉 You Win!" and game.view.children == []
     assert await mora(client.pool) == {5: 4000}
     again = await press(client, lobby.game_msg, 5, label="Play Blackjack")
-    assert again.said == [f"{NO_EMOTE} You've already played your game for this event!"]
+    assert again.said == [f"{NO_EMOTE} You've already played your game for this event."]
     lobby.deadline = 0
     late = await press(client, lobby.game_msg, 6, label="Play Blackjack")
-    assert late.said == [f"{NO_EMOTE} The blackjack table is closed! No new games can be started."]  # fmt: skip
+    assert late.said == [f"{NO_EMOTE} The blackjack table is closed. No new games can be started."]  # fmt: skip
 
 
 @pytest.mark.parametrize(

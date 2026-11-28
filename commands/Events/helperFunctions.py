@@ -1341,7 +1341,9 @@ async def get_channel_chest_config(pool, guild_id: int, channel_id: int) -> dict
 class TierRewardsView(discord.ui.View):
     def __init__(
         self,
-        free_embed=discord.Embed(title="Button expired", color=discord.Color.red()),
+        free_embed=discord.Embed(
+            title="This Button Has Expired", color=discord.Color.red()
+        ),
         elite_embed=discord.Embed(color=0xFF0000),
     ):
         super().__init__(timeout=None)
@@ -1367,7 +1369,7 @@ class TierRewardsView(discord.ui.View):
         else:
             await interaction.response.send_message(
                 embed=discord.Embed(
-                    description=f"{CONFUSED_EMOTE} You did not earn any tiers from this XP gain."
+                    description=f"{CONFUSED_EMOTE} You didn't reach a new tier with this XP."
                 ),
                 ephemeral=True,
             )
@@ -1397,7 +1399,7 @@ class TierRewardsView(discord.ui.View):
         ):
             await interaction.response.send_message(
                 embed=discord.Embed(
-                    description=f"{NO_EMOTE} This isn't your notification!",
+                    description=f"{NO_EMOTE} This isn't your notification. Only the member it's for can use it.",
                     color=discord.Color.red(),
                 ),
                 ephemeral=True,

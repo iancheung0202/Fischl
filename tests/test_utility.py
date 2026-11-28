@@ -16,6 +16,7 @@ from commands.Utility import (
     sendwebevent,
     text,
 )
+from utils import replies
 from utils.replies import WENT_WRONG
 
 OWNER, IMAGE_CHANNEL = 692254240290242601, 1026968305208131645
@@ -861,7 +862,7 @@ def answer(found):
 
 def test_database_command():
     said = command_of(cog_of(database), "database")
-    assert said.description == "Execute raw SQL queries"
+    assert said.description == "Run an SQL query on the bot's database"
     assert options(said) == {
         "query": "minigame_inventory/mora/progression/chests/rewards/cosmetics/elite/settings/guild_settings"
     }
@@ -870,7 +871,8 @@ def test_database_command():
 async def test_database_is_for_the_owner_only():
     found = await ask(MagicMock(), "SELECT 1", user=5)
     found.response.send_message.assert_awaited_once_with(
-        "❌ Only the bot owner can use this command!", ephemeral=True
+        "<:no:1036810470860013639> Only the bot owner can use this command.",
+        ephemeral=True,
     )
     found.response.defer.assert_not_awaited()
 
@@ -879,11 +881,11 @@ async def test_database_empty_and_unknown_queries():
     found = await ask(MagicMock(), "   ")
     found.response.defer.assert_awaited_once_with(thinking=True, ephemeral=True)
     found.followup.send.assert_awaited_once_with(
-        "❌ Query cannot be empty!", ephemeral=True
+        "<:no:1036810470860013639> Enter a query to run.", ephemeral=True
     )
     found = await ask(MagicMock(), "  explain select 1")
     found.followup.send.assert_awaited_once_with(
-        "❓ Unknown command: `EXPLAIN`\n\nSupported: SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP",
+        "<:no:1036810470860013639> I can't run `EXPLAIN`. Supported: SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP.",
         ephemeral=True,
     )
 
@@ -955,7 +957,7 @@ async def test_database_changes_rows(pool):
         ("DELETE FROM pets WHERE name = 'Oz'", "DELETE", 1),
     ]:
         assert answer(await ask(pool, query)) == {
-            "title": f"✅ {kind} Successful",
+            "title": f"<:yes:1036811164891480194> {kind} Successful",
             "description": f"**Rows affected:** `{count}`",
             "color": discord.Color.green().value,
             "fields": [
@@ -980,7 +982,7 @@ async def test_database_errors(pool):
     for query in ("SELECT * FORM pets", "UPDATE pets SETT age = 1"):
         found = answer(await ask(pool, query))
         assert (found["title"], found["color"]) == (
-            "❌ SQL Syntax Error",
+            "<:no:1036810470860013639> SQL Syntax Error",
             discord.Color.red().value,
         )
         assert [field["name"] for field in found["fields"]] == [
@@ -1004,7 +1006,7 @@ async def test_database_errors(pool):
         }
 
     assert answer(await ask(pool, "INSERT INTO pets VALUES ('Oz', 4)")) == {
-        "title": "🚫 INSERT Failed: Integrity Constraint",
+        "title": "<:no:1036810470860013639> INSERT Failed: Integrity Constraint",
         "description": '```\nduplicate key value violates unique constraint "pets_pkey"\nDETAIL:  Key (name)=(Oz) already exists.\n```',
         "color": discord.Color.red().value,
         "fields": [
@@ -1021,7 +1023,7 @@ async def test_database_errors(pool):
     for query in ("SELECT * FROM nothing", "DELETE FROM nothing"):
         found = answer(await ask(pool, query))
         assert (found["title"], found["color"]) == (
-            "❌ UndefinedTableError",
+            "<:no:1036810470860013639> UndefinedTableError",
             discord.Color.red().value,
         )
         assert found["fields"][0] == {
@@ -1037,7 +1039,7 @@ async def test_database_errors(pool):
         assert [field["name"] for field in found["fields"][2:]] in ([], ["Traceback"])
 
     found = answer(await ask(pool, "UPDATE pets SET age = 'old'"))
-    assert found["title"] == "❌ InvalidTextRepresentationError"
+    assert found["title"] == "<:no:1036810470860013639> InvalidTextRepresentationError"
     assert found["fields"][1] == {
         "name": "💡 Type Mismatch",
         "value": "The data type doesn't match the column type.\n"
@@ -1072,7 +1074,7 @@ async def test_database_hints_for_other_errors(words, hint):
     pool = MagicMock()
     pool.acquire.side_effect = RuntimeError(words)
     found = answer(await ask(pool, "SELECT 1"))
-    assert found["title"] == "❌ RuntimeError"
+    assert found["title"] == "<:no:1036810470860013639> RuntimeError"
     assert found["fields"][0] == {
         "name": "Error Details",
         "value": f"```\n{words}\n```",
@@ -1089,13 +1091,13 @@ async def test_database_schema_change_waits_for_a_yes(pool):
     (), sent = found.followup.send.call_args
     assert sent["ephemeral"] is True
     assert sent["embed"].to_dict() == {
-        "title": "⚠️  CREATE Command - Proceed with Caution",
-        "description": "Schema modification commands can significantly impact the database.",
+        "title": "Run This CREATE Command?",
+        "description": "Check the query below before you run it.",
         "color": discord.Color.orange().value,
         "fields": [
             {
-                "name": "⚠️  Warning",
-                "value": "This will modify the database schema. Make sure you know what you're doing!",
+                "name": "⚠️ Warning",
+                "value": "This changes the database schema and can't be undone.",
                 "inline": False,
             },
             {
@@ -1110,7 +1112,7 @@ async def test_database_schema_change_waits_for_a_yes(pool):
     view = sent["view"]
     assert view.timeout == 30
     assert [(child.label, child.style) for child in view.children] == [
-        ("⚠️  Execute", discord.ButtonStyle.danger),
+        ("Execute", discord.ButtonStyle.danger),
         ("Cancel", discord.ButtonStyle.secondary),
     ]
     assert await pool.fetchval("SELECT to_regclass('pets')") is None
@@ -1120,7 +1122,7 @@ async def test_database_schema_change_waits_for_a_yes(pool):
         stranger = interaction(5)
         await button.callback(stranger)
         stranger.response.send_message.assert_awaited_once_with(
-            "❌ You didn't initiate this command!", ephemeral=True
+            replies.NOT_YOURS, ephemeral=True
         )
     assert not view.is_finished()
     assert await pool.fetchval("SELECT to_regclass('pets')") is None
@@ -1130,8 +1132,8 @@ async def test_database_schema_change_waits_for_a_yes(pool):
     (), done = press.response.send_message.call_args
     assert done["ephemeral"] is True
     assert done["embed"].to_dict() == {
-        "title": "✅ CREATE Executed",
-        "description": "Schema modification completed successfully.",
+        "title": "<:yes:1036811164891480194> CREATE Executed",
+        "description": "The schema change is done.",
         "color": discord.Color.green().value,
         "fields": [
             {"name": "Query", "value": f"```sql\n{query}\n```", "inline": False}
@@ -1149,16 +1151,20 @@ async def test_database_schema_change_cancelled_or_failing(pool):
     press = interaction(OWNER)
     await view.children[1].callback(press)
     press.response.send_message.assert_awaited_once_with(
-        "❌ Command cancelled.", ephemeral=True
+        "<:no:1036810470860013639> Cancelled. Nothing was run.", ephemeral=True
     )
     assert view.is_finished()
 
     found = await ask(pool, "ALTER TABLE nothing ADD x INT")
     view = found.followup.send.call_args[1]["view"]
     press = interaction(OWNER)
+    press.response.is_done = MagicMock(return_value=False)
     await view.children[0].callback(press)
-    failed = answer(press)
-    assert failed["title"] == "❌ UndefinedTableError"
+    press.followup.send.assert_not_awaited()
+    (), sent = press.response.send_message.call_args
+    assert sent["ephemeral"] is True
+    failed = sent["embed"].to_dict()
+    assert failed["title"] == "<:no:1036810470860013639> UndefinedTableError"
     assert (
         failed["fields"][-1 if len(failed["fields"]) == 2 else -2]["name"]
         == "Query Attempted"
@@ -1179,12 +1185,12 @@ async def test_database_asks_before_running_more_than_one_statement(pool, query)
     await pool.execute("INSERT INTO pets VALUES ('Oz', 3)")
     found = await ask(pool, query)
     (), sent = found.followup.send.call_args
-    assert sent["embed"].title.endswith(" Command - Proceed with Caution")
+    assert sent["embed"].title.startswith("Run This ")
     assert (
         sent["embed"].fields[0].value.startswith("This holds more than one statement")
     )
     assert [child.label for child in sent["view"].children] == [
-        "⚠️  Execute",
+        "Execute",
         "Cancel",
     ]
     assert await pool.fetchval("SELECT age FROM pets") == 3

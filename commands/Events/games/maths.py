@@ -2,8 +2,8 @@ import random
 
 import discord
 
-from commands.Events.config import MORA_EMOTE
-from commands.Events.games.common import prize
+from commands.Events.config import MORA_EMOTE, NO_EMOTE
+from commands.Events.games.common import ALREADY_GUESSED, prize
 from commands.Events.games.guess import GuessView
 
 SIGNS = "+-*/"
@@ -65,8 +65,8 @@ async def simpleMathGame(channel, client):
         reward,
         won,
         [(option == answer, {"label": str(option)}) for option in options],
-        wrong="That is incorrect!",
-        already="You have already guessed!",
+        wrong=f"Wrong! {NO_EMOTE}",
+        already=ALREADY_GUESSED,
         keep_buttons=True,
     )
     view.message = await channel.send(

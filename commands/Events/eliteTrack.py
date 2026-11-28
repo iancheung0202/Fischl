@@ -52,7 +52,7 @@ def activated(server, server_id, timestamp, rewards):
     return discord.Embed(
         title=f"{MONEYDANCE_EMOTE} Elite Track Activated!",
         description=(
-            f"🎉 You now have sweet perks in **{server_name}**! Enjoy friend!\n"
+            f"🎉 You now have sweet perks in **{server_name}**! Enjoy!\n"
             f"⏰ Expires on <t:{int(timestamp)}> (<t:{int(timestamp)}:R>)\n\n"
             f"{rewards_message}"
         ),
@@ -123,14 +123,14 @@ class EliteTrack(commands.Cog):
             return
         if message.author.id != IAN:
             await message.channel.send(
-                f"{NO_EMOTE} You don't have permission to use this command."
+                f"{NO_EMOTE} Only the bot owner can use this command."
             )
             return
 
         args = message.content.split()
         if len(args) != 4:
             await message.channel.send(
-                f"{NO_EMOTE} Usage: `-addSub userID serverID timestamp`"
+                f"{NO_EMOTE} Use it as `-addSub userID serverID timestamp`."
             )
             return
         try:
@@ -139,7 +139,7 @@ class EliteTrack(commands.Cog):
             timestamp = float(args[3])
         except ValueError:
             await message.channel.send(
-                f"{NO_EMOTE} Invalid arguments. Make sure IDs are numbers and timestamp is a float."
+                f"{NO_EMOTE} The two IDs and the timestamp must be numbers."
             )
             return
 
@@ -155,7 +155,7 @@ class EliteTrack(commands.Cog):
         if user:
             await dm(user, activated(server, server_id, timestamp, rewards))
         await message.channel.send(
-            f"{YES_EMOTE} Subscription added for <@{user_id}> in server `{server_id}`"
+            f"{YES_EMOTE} I added the subscription for <@{user_id}> in server `{server_id}`."
         )
 
 

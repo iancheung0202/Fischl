@@ -46,7 +46,7 @@ async def upgrade_building(user_id, guild_id, building_key, interaction):
     if building_key != CASTLE and current_level >= castle_level:
         return (
             False,
-            f"**{name}** cannot exceed {castle} Level ({castle_level})! Upgrade your {castle} first.",
+            f"**{name}** can't go above your {castle} level ({castle_level}). Upgrade your {castle} first.",
         )
 
     result = await subtractGuildMora(
@@ -55,7 +55,7 @@ async def upgrade_building(user_id, guild_id, building_key, interaction):
     if result is False:
         return (
             False,
-            f"Insufficient balance! You need at least {MORA_EMOTE} `{cost:,}` to upgrade!",
+            f"You need {MORA_EMOTE} `{cost:,}` for this upgrade.",
         )
 
     await increment_building_level(pool, guild_id, user_id, building_key)
@@ -68,7 +68,7 @@ async def upgrade_building(user_id, guild_id, building_key, interaction):
     )
     return (
         True,
-        f"Upgraded **{name}** to Level {current_level + 1}!\nYou now have {MORA_EMOTE} `{result:,}` remaining.",
+        f"**{name}** is now Level {current_level + 1}.\nYou have {MORA_EMOTE} `{result:,}` left.",
     )
 
 

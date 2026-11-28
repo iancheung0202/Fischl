@@ -39,10 +39,11 @@ from commands.Events.helperFunctions import (
     upsert_channel_settings,
     upsert_guild_settings,
 )
+from utils.replies import failed
 
 # What chance of a game per message each frequency in the menu stands for.
 FREQUENCIES = {
-    2: "Annoying (~50%)",
+    2: "Constant (~50%)",
     10: "Very Frequent (~10%)",
     20: "Frequent (~5%)",
     30: "Occasional (~3%)",
@@ -77,7 +78,7 @@ def words(least_two_of: str):
     def read(text: str) -> list:
         found = [part.strip() for part in text.split(",") if part.strip()]
         if len(found) < 2:
-            raise Refused(f"Provide at least 2 {least_two_of}.")
+            raise Refused(f"Enter at least 2 {least_two_of}, separated by commas.")
         return found
 
     return read
@@ -87,21 +88,25 @@ def multiplier(text: str) -> float:
     try:
         value = float(text)
     except ValueError:
-        raise Refused("Invalid number.")
+        raise Refused("Enter a number such as `1.5`.")
     if not 0.01 <= value <= 99.99:
-        raise Refused("Multiplier must be between 0.01 and 99.99.")
+        raise Refused("The multiplier must be between 0.01 and 99.99.")
     return value
 
 
 def rewards(text: str) -> list:
-    values = numbers(text, int, "Invalid integer list.")
+    values = numbers(
+        text, int, "Enter whole numbers separated by commas, such as `2500, 7500`."
+    )
     if len(values) < 2:
-        raise Refused("Provide at least 2 reward values.")
+        raise Refused("Enter at least 2 reward values, separated by commas.")
     return values
 
 
 def chances(text: str) -> list:
-    values = numbers(text, float, "Invalid decimal list.")
+    values = numbers(
+        text, float, "Enter decimals separated by commas, such as `0.30, 0.15`."
+    )
     if not all(0 <= value <= 1 for value in values):
         raise Refused("Each chance must be between 0 and 1.")
     return values
@@ -109,13 +114,17 @@ def chances(text: str) -> list:
 
 def span(text: str) -> list:
     """Reads one number, or a lowest and a highest."""
-    values = numbers(text, int, "Invalid integer(s).")
+    values = numbers(
+        text, int, "Enter one whole number, or a lowest and a highest such as `4, 6`."
+    )
     if (
         len(values) not in (1, 2)
         or any(value < 1 for value in values)
         or values != sorted(values)
     ):
-        raise Refused("Provide 1 (exact) or 2 (min, max) positive integers.")
+        raise Refused(
+            "Enter one whole number above zero, or a lowest and a highest such as `4, 6`."
+        )
     return values
 
 
@@ -126,7 +135,7 @@ def whole(least: int, problem: str):
         try:
             value = int(text)
         except ValueError:
-            raise Refused("Invalid integer.")
+            raise Refused("Enter a whole number.")
         if value < least:
             raise Refused(problem)
         return value
@@ -205,7 +214,7 @@ SETTINGS = [
         row=1,
         title="Base Upgrade Chances",
         label="Number of upgrade chances",
-        read=whole(0, "Must be non-negative."),
+        read=whole(0, "The number can't be below zero."),
         placeholder="4",
     ),
     Setting(
@@ -233,7 +242,7 @@ SETTINGS = [
         row=1,
         title="Streak Bonus",
         label="Streak bonus per day",
-        read=whole(0, "Must be non-negative."),
+        read=whole(0, "The number can't be below zero."),
     ),
     Setting(
         tab="chests",
@@ -245,7 +254,7 @@ SETTINGS = [
         row=1,
         title="Streak Bonus",
         label="Maximum streak bonus",
-        read=whole(0, "Must be non-negative."),
+        read=whole(0, "The number can't be below zero."),
     ),
     Setting(
         tab="chests",
@@ -357,7 +366,7 @@ SETTINGS = [
         row=2,
         title=f"Max Daily {SIGIL_CURRENCY_NAME}",
         label=f"Maximum Daily {SIGIL_CURRENCY_NAME} (server-wide)",
-        read=whole(1, "Must be at least 1."),
+        read=whole(1, "The number must be at least 1."),
     ),
 ]
 
@@ -408,7 +417,7 @@ def build_minigames_embed(
             for letter, emoji, title in zip(LETTER_LIST, LETTER_EMOTES, MINIGAME_TITLES)
         )
         desc += f"**Enabled Games:**\n > {listed}"
-    return panel_embed("🎮 Minigame Configuration", desc, discord.Color.blurple())
+    return panel_embed("🎮 Minigame Settings", desc, discord.Color.blurple())
 
 
 def build_chests_embed(
@@ -437,7 +446,7 @@ def build_chests_embed(
             if index < len(upgrades) and index < len(names) - 1:
                 desc += f" (upgrade to next: {upgrades[index]*100:.0f}%)"
             desc += "\n"
-    return panel_embed("📦 Chest Configuration", desc, discord.Color.gold())
+    return panel_embed("📦 Chest Settings", desc, discord.Color.gold())
 
 
 def build_sigils_embed(
@@ -464,7 +473,7 @@ def build_sigils_embed(
                     continue
                 desc += f"{DOT_EMOTE} <@&{entry[0]}>: `{entry[1]}`\n"
     return panel_embed(
-        f"{SIGIL_EMOTE} {SIGIL_CURRENCY_NAME} Configuration",
+        f"{SIGIL_EMOTE} {SIGIL_CURRENCY_NAME} Settings",
         desc,
         discord.Color.purple(),
     )
@@ -552,9 +561,9 @@ class ToggleEventModal(discord.ui.Modal, title="Toggle Events"):
         super().__init__()
         self.channel_id = channel_id
         self.letter_input = discord.ui.TextInput(
-            label="The corresponding letter(s)",
+            label="Letters of the Games to Toggle",
             style=discord.TextStyle.short,
-            placeholder="Type letters consecutively to toggle multiple games (no spaces please)",
+            placeholder="Type the letters with no spaces, such as ABD",
             max_length=26,
             required=True,
         )
@@ -568,7 +577,7 @@ class ToggleEventModal(discord.ui.Modal, title="Toggle Events"):
             if letter not in LETTER_LIST:
                 return await interaction.response.send_message(
                     embed=discord.Embed(
-                        description=f"{NO_EMOTE} Invalid letter `{letter}`.",
+                        description=f"{NO_EMOTE} `{letter}` isn't the letter of a game. Use the letters shown in the list.",
                         color=discord.Color.red(),
                     ),
                     ephemeral=True,
@@ -756,7 +765,7 @@ class SetBoostModal(discord.ui.Modal, title="Set Role Boost"):
     async def on_submit(self, interaction: discord.Interaction):
         boost = self.children[0].value.strip()
         if not boost:
-            return await refuse(interaction, "Value cannot be empty.")
+            return await refuse(interaction, "Enter a boost value.")
         if not BOOST.fullmatch(boost):
             return await refuse(
                 interaction, "Enter a whole number such as `80`, or `+20` to add."
@@ -808,7 +817,7 @@ class ChatBoostRoleView(discord.ui.View):
         await save_boosts(interaction, self.channel_id, others)
         role = interaction.guild.get_role(self.role_id)
         await interaction.response.edit_message(
-            content=f"{YES_EMOTE} Boost for {role.mention} has been removed.",
+            content=f"{YES_EMOTE} I removed the boost for {role.mention}.",
             embed=None,
             view=None,
         )
@@ -843,10 +852,10 @@ class EventSystem(commands.GroupCog, name="events"):
 
     @app_commands.command(
         name="settings",
-        description="Customize the selection of random events in your server",
+        description="Set up minigames, chests and Sigils for a channel",
     )
     @app_commands.describe(
-        channel="The text channel to customize event settings for (default: current channel)",
+        channel="The channel to set up (this channel if left empty)",
     )
     @app_commands.checks.has_permissions(manage_guild=True, manage_channels=True)
     async def events_settings(
@@ -861,7 +870,7 @@ class EventSystem(commands.GroupCog, name="events"):
     async def events_settings_error(
         self, interaction: discord.Interaction, error: Exception
     ):
-        await interaction.response.send_message(f"```{str(error)}```", ephemeral=True)
+        await failed(interaction, error)
 
 
 async def setup(bot: commands.Bot) -> None:

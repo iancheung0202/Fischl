@@ -4,7 +4,14 @@ import time
 import discord
 
 from commands.Events.config import MORA_EMOTE, NO_EMOTE
-from commands.Events.games.common import count, earn, prize, user_and_title
+from commands.Events.games.common import (
+    NOT_PLAYING,
+    TOO_FEW,
+    count,
+    earn,
+    prize,
+    user_and_title,
+)
 
 BEATS = {"Rock": "Scissors", "Scissors": "Paper", "Paper": "Rock"}
 RPS_EMOJIS = {"Rock": "🪨", "Paper": "📄", "Scissors": "✂️"}
@@ -24,7 +31,7 @@ async def last_two(channel, messages: int) -> list:
 class DuelView(discord.ui.View):
     """Two members each make one hidden choice; the game settles when both have chosen."""
 
-    changed = "You already made your choice!"
+    changed = f"{NO_EMOTE} You've already made your choice."
     timed_out = "⌛ This game session has timed out"
 
     def __init__(self, client, channel, players, reward):
@@ -40,7 +47,7 @@ class DuelView(discord.ui.View):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         uid = interaction.user.id
         if uid not in (player.id for player in self.players):
-            refusal = "You're not part of this game!"
+            refusal = NOT_PLAYING
         elif uid in self.choices:
             refusal = self.changed
         else:
@@ -82,7 +89,7 @@ class DuelView(discord.ui.View):
 
 
 class SplitOrStealView(DuelView):
-    changed = "You can't change your selection!"
+    changed = f"{NO_EMOTE} You can't change your choice."
     timed_out = "🕒 This game session has timed out"
 
     async def choose(self, interaction: discord.Interaction, choice: str) -> None:
@@ -133,7 +140,7 @@ class SplitOrStealView(DuelView):
                         "Greed Leaves You With Nothing 💸",
                     ]
                 ),
-                description=f"Both {await self.name(a)} and {await self.name(b)} chose Steal. No money for y'all.",
+                description=f"Both {await self.name(a)} and {await self.name(b)} chose Steal. No money for either of you.",
                 color=discord.Color.red(),
             )
         )
@@ -170,9 +177,7 @@ async def splitOrSteal(channel, client):
     players = await last_two(channel, 10)
     if len(players) < 2:
         return await channel.send(
-            embed=discord.Embed(
-                description=f"{NO_EMOTE} Not enough unique recent messaging users for the game."
-            )
+            embed=discord.Embed(description=f"{NO_EMOTE} {TOO_FEW}")
         )
     view = SplitOrStealView(client, channel, players, reward)
     view.message = await channel.send(
@@ -243,7 +248,7 @@ async def rockPaperScissors(channel, client):
     reward = await prize(client, channel, 5000, 7000)
     players = await last_two(channel, 50)
     if len(players) < 2:
-        return await channel.send(f"{NO_EMOTE} Not enough players for the game.")
+        return await channel.send(f"{NO_EMOTE} {TOO_FEW}")
     view = RPSView(client, channel, players, reward)
     view.message = await channel.send(
         content=f"{players[0].mention} vs {players[1].mention}",

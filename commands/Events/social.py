@@ -8,9 +8,11 @@ from discord import app_commands
 from discord.ext import commands
 from discord.ui import Button, View
 
+from commands.Events.config import NO_EMOTE, YES_EMOTE
 from commands.Events.quests import update_quest
 
 GIFS = "assets/hugs"
+NO_GIFS = f"{NO_EMOTE} I couldn't find a hug GIF to send. Please try again later."
 COUNT = "INSERT INTO hugs (target_id, hugger_id, count) VALUES ($1, $2, 1) ON CONFLICT (target_id, hugger_id) DO UPDATE SET count = hugs.count + 1 RETURNING count"
 
 
@@ -89,7 +91,8 @@ class HugBackView(View):
     async def hug_back(self, interaction: discord.Interaction, button: Button):
         if interaction.user.id != self.target.id:
             await interaction.response.send_message(
-                "Only the hugged user can hug back!", ephemeral=True
+                f"{NO_EMOTE} Only the member who was hugged can hug back.",
+                ephemeral=True,
             )
             return
 
@@ -98,9 +101,7 @@ class HugBackView(View):
         )
         gif = random_gif()
         if not gif:
-            await interaction.response.send_message(
-                "Hug GIFs not found!", ephemeral=True
-            )
+            await interaction.response.send_message(NO_GIFS, ephemeral=True)
             return
 
         for item in self.children:
@@ -109,7 +110,7 @@ class HugBackView(View):
             **announcement(self.target, self.original_hugger, count, gif)
         )
         await interaction.response.send_message(
-            content="Hug sent back!", ephemeral=True
+            content=f"{YES_EMOTE} Hug sent back.", ephemeral=True
         )
         await self.message.edit(view=self)
         await count_quest(self.target, interaction)
@@ -119,12 +120,12 @@ class Hug(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
 
-    @app_commands.command(name="hug", description="Give someone a warm hug!")
-    @app_commands.describe(user="The user you want to hug")
+    @app_commands.command(name="hug", description="Give someone a warm hug")
+    @app_commands.describe(user="The member you want to hug")
     async def hug(self, interaction: discord.Interaction, user: discord.Member) -> None:
         if user.id == interaction.user.id:
             await interaction.response.send_message(
-                "I appreciate your self love, but you can't hug yourself!",
+                f"{NO_EMOTE} You can't hug yourself. Pick another member.",
                 ephemeral=True,
             )
             return
@@ -132,16 +133,16 @@ class Hug(commands.Cog):
         count = await count_hug(interaction.client.pool, interaction.user, user)
         gif = random_gif()
         if not gif:
-            await interaction.response.send_message(
-                f"Hug GIF `{gif}` not found!", ephemeral=True
-            )
+            await interaction.response.send_message(NO_GIFS, ephemeral=True)
             return
 
         view = HugBackView(interaction.user, user)
         await interaction.channel.send(
             **announcement(interaction.user, user, count, gif), view=view
         )
-        await interaction.response.send_message(content="Hug sent!", ephemeral=True)
+        await interaction.response.send_message(
+            content=f"{YES_EMOTE} Hug sent.", ephemeral=True
+        )
         view.message = await interaction.original_response()
         await count_quest(interaction.user, interaction)
 

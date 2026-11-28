@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+import logging
 import time
 from types import SimpleNamespace
 
@@ -9,6 +10,7 @@ from discord import app_commands
 
 from commands.Events import buy, config, quests, trackData
 from commands.Events.games import common
+from utils import replies
 
 GUILD = 10
 USER = 555
@@ -205,11 +207,11 @@ async def purchase(shop, item, **kwargs):
 def test_the_command_is_unchanged():
     command = buy.Buy.buy
     assert command.name == "buy"
-    assert command.description == "Purchase an item from the guild shop"
+    assert command.description == "Buy an item from the server shop"
     (option,) = command.parameters
     assert (option.name, option.description, option.required) == (
         "item",
-        "The item you wish to purchase",
+        "The item you want to buy",
         True,
     )
 
@@ -254,8 +256,10 @@ async def test_an_unknown_item_is_refused(shop):
     assert interaction.out[0] == ("defer", {"thinking": True})
     kind, sent = interaction.out[1]
     assert sent["ephemeral"] is True and view is None
-    assert sent["embed"].title == "Error"
-    assert sent["embed"].description == f"<@{USER}>, **Nope** is not a valid item!"
+    assert sent["embed"].title == "Item Not Found"
+    assert sent["embed"].description == (
+        "**Nope** isn't in this server's shop. Pick an item from the list that appears as you type."
+    )
     assert sent["embed"].color == discord.Color.red()
 
 
@@ -264,11 +268,9 @@ async def test_buy_asks_to_confirm(shop):
     interaction, view = await ask(shop, "Hero")
     embed = interaction.embeds()[0]
     assert embed.title == f"{config.THINK_EMOTE} Confirm Purchase"
-    assert embed.description == (
-        f"Are you sure you want to purchase **Hero** for {MORA} **1,500**?"
-    )
+    assert embed.description == (f"Do you want to buy **Hero** for {MORA} **1,500**?")
     assert embed.color == discord.Color.gold()
-    assert embed.footer.text == "Purchase buttons will timeout in 30 seconds"
+    assert embed.footer.text == "These buttons time out in 30 seconds."
     assert view.timeout == 30 and view.message.id == 9
     assert [(b.label, b.style, b.custom_id) for b in view.children][1] == (
         "Cancel",
@@ -276,7 +278,7 @@ async def test_buy_asks_to_confirm(shop):
         "cancelbuy",
     )
     assert (view.children[0].label, view.children[0].style) == (
-        "Purchase Item",
+        "Buy Item",
         discord.ButtonStyle.green,
     )
 
@@ -286,26 +288,27 @@ async def test_buy_shows_a_role_and_a_discount(shop):
     shop.discount = 10
     interaction, _ = await ask(shop, "777")
     assert interaction.embeds()[0].description == (
-        f"Are you sure you want to purchase **<@&777>** for {SIGILS} ~~**1,000**~~ ➜ **900** (-10%)?"
+        f"Do you want to buy **<@&777>** for {SIGILS} ~~**1,000**~~ ➜ **900** (-10%)?"
     )
 
 
-async def test_cooldown_and_other_errors_are_answered(shop):
+async def test_cooldown_and_other_errors_are_answered(shop, monkeypatch, caplog):
     cog = buy.Buy(SimpleNamespace())
+    monkeypatch.setattr(replies.time, "time", lambda: 1000)
     interaction = Interaction(shop)
+    interaction.response.is_done = lambda: False
     error = app_commands.CommandOnCooldown(app_commands.Cooldown(1, 10), 3.14159)
     await cog.buy_error(interaction, error)
-    _, _, sent = interaction.out[0]
-    assert sent["ephemeral"] is True and sent["embed"].title == "Cooldown"
-    assert sent["embed"].description == (
-        "You're on cooldown. Please try this command again in 3.14 seconds."
-    )
+    assert interaction.out == [
+        ("send", (f"{replies.NO} You can use this again <t:1004:R>.",), {"ephemeral": True})  # fmt: skip
+    ]
     interaction = Interaction(shop)
-    with pytest.raises(ValueError):
-        await cog.buy_error(interaction, ValueError("x"))
-    assert interaction.out[0][2]["embed"].description == (
-        "An unexpected error occurred. Please try again later."
-    )
+    interaction.response.is_done = lambda: False
+    interaction.command = None
+    with caplog.at_level(logging.ERROR):
+        await cog.buy_error(interaction, ValueError("secret detail"))
+    assert interaction.out == [("send", (replies.WENT_WRONG,), {"ephemeral": True})]
+    assert "secret detail" in caplog.text
 
 
 async def test_only_the_buyer_can_press(shop):
@@ -314,9 +317,7 @@ async def test_only_the_buyer_can_press(shop):
     for button in view.children:
         other = Interaction(shop, user_id=1)
         await button.callback(other)
-        assert other.out == [
-            ("send", ("You can't perform this action.",), {"ephemeral": True})
-        ]
+        assert other.out == [("send", (replies.NOT_YOURS,), {"ephemeral": True})]
 
 
 async def test_cancel_deletes_the_message(shop):
@@ -338,9 +339,9 @@ async def test_pressing_purchase_goes_through_the_queue(shop):
     assert press.out[1] == ("edit", {"view": None})
     waiting = press.out[2][1]["embed"]
     assert waiting.title == "Processing Purchase"
-    assert waiting.description == f"Validating your purchase {config.LOADING_EMOTE}"
+    assert waiting.description == f"Checking your purchase {config.LOADING_EMOTE}"
     assert waiting.color == discord.Color.gold()
-    assert press.embeds()[-1].title == f"{config.HAPPY_EMOTE} Successful Purchase"
+    assert press.embeds()[-1].title == f"{config.HAPPY_EMOTE} Purchase Complete"
 
 
 async def test_a_busy_queue_is_announced_and_errors_reach_the_press(shop):
@@ -361,7 +362,7 @@ async def test_a_busy_queue_is_announced_and_errors_reach_the_press(shop):
     waiting = press.out[2][1]["embed"]
     assert waiting.title == "Purchase Queued"
     assert waiting.description == (
-        f"Your purchase is in queue. Please wait while we validate your purchase {config.LOADING_EMOTE}"
+        f"Your purchase is in the queue. Please wait while I check it {config.LOADING_EMOTE}"
     )
     assert waiting.color == discord.Color.orange()
 
@@ -389,10 +390,10 @@ async def test_a_purchase_gives_the_item_takes_payment_and_pays_xp(shop):
     assert shop.calls[7] == ("link", (USER, GUILD, "http://jump", "Hero", args[5]))
     (edit,) = interaction.out
     embed = edit[1]["embed"]
-    assert embed.title == f"{config.HAPPY_EMOTE} Successful Purchase"
+    assert embed.title == f"{config.HAPPY_EMOTE} Purchase Complete"
     assert embed.description == (
-        f"Congratulations! You have paid {MORA} **900** and now own **Hero**. "
-        f"\n> {config.CONFUSED_EMOTE} You have also earned **`{xp:,}` XP** from this purchase!"
+        f"Congratulations! You paid {MORA} **900** and now own **Hero**."
+        f"\n> {config.CONFUSED_EMOTE} You also earned **`{xp:,}` XP** from this purchase!"
     )
     assert embed.color == discord.Color.green()
     assert edit[1]["view"].embeds[0].title == "free"
@@ -421,7 +422,7 @@ async def test_an_unknown_currency_cannot_pay(shop):
     shop.add("Hero", 100, currency="gems")
     interaction = await purchase(shop, "Hero")
     assert shop.calls == []
-    assert interaction.embeds()[0].title == f"{config.SHRUG_EMOTE} Insufficient {MORA}"
+    assert interaction.embeds()[0].title == f"{config.SHRUG_EMOTE} Not Enough {MORA}"
     assert await buy.deduct_balance(None, 1, 2, 3, 4, "gems") is False
 
 
@@ -439,9 +440,9 @@ async def test_a_role_already_held_is_refused(shop):
     await buy.ConfirmPurchaseView("777", USER).process_purchase(interaction)
     (edit,) = interaction.out
     assert edit[1]["view"] is None
-    assert edit[1]["embed"].title == f"{config.HMM_EMOTE} Oops!"
+    assert edit[1]["embed"].title == f"{config.HMM_EMOTE} Already Owned"
     assert edit[1]["embed"].description == (
-        "You already have the <@&777> role. Unlike some titles, you can only purchase roles **once**."
+        "You already have the <@&777> role. Unlike some titles, a role can only be bought **once**."
     )
     assert shop.calls == []
 
@@ -450,8 +451,8 @@ async def test_a_removed_item_is_refused(shop):
     interaction = await purchase(shop, "Hero")
     embed = interaction.embeds()[0]
     assert (embed.title, embed.description) == (
-        "Error",
-        "This item could not be found in the shop anymore.",
+        "Item Not Found",
+        "This item is no longer in the shop.",
     )
     assert embed.color == discord.Color.red() and shop.calls == []
 
@@ -462,7 +463,7 @@ async def test_an_item_out_of_stock_is_refused(shop):
     embed = interaction.embeds()[0]
     assert embed.title == f"{config.NO_STOCK_EMOTE} Out of Stock"
     assert embed.description == (
-        "**<@&777>** has run out of stock! Ask an admin to restock."
+        "**<@&777>** is out of stock. Ask an admin to restock it."
     )
     assert shop.calls == []
 
@@ -472,9 +473,9 @@ async def test_too_little_balance_is_refused(shop):
     shop.balance = 99
     interaction = await purchase(shop, "Hero")
     embed = interaction.embeds()[0]
-    assert embed.title == f"{config.SHRUG_EMOTE} Insufficient {SIGILS}"
+    assert embed.title == f"{config.SHRUG_EMOTE} Not Enough {SIGILS}"
     assert embed.description.startswith(
-        f"You don't have enough {SIGILS} for **Hero**. Please check your balance using "
+        f"You don't have enough {SIGILS} for **Hero**. Check your balance with "
     )
     assert [call[0] for call in shop.calls] == ["balance"]
     shop.balance = 100
@@ -488,9 +489,9 @@ async def test_a_single_purchase_title_cannot_be_bought_twice(shop):
     # The role is given before the inventory is checked; kept as it was.
     assert interaction.out[0] == ("role", 777)
     embed = interaction.embeds()[0]
-    assert embed.title == f"{config.HMM_EMOTE} Oops"
+    assert embed.title == f"{config.HMM_EMOTE} Already Owned"
     assert embed.description == (
-        "You already own **<@&777>**! This title does not allow multiple purchases. If you believe this is a mistake, contact a server admin."
+        "You already own **<@&777>**, and this title can only be bought once. If you think this is a mistake, contact a server admin."
     )
     assert [call[0] for call in shop.calls] == ["balance"]
     shop.items[0][3] = True
@@ -550,7 +551,7 @@ async def test_xianyun_limits_how_often_a_prize_is_bought(shop):
         "<:keksweat:1381225834110652497> Miss Xianyun wants to give someone else a chance!"
     )
     assert edit[1]["embed"].description == (
-        f"You have already purchased **Welkin** recently. You can only buy this item again <t:{recent + 45 * 86400}:R>."
+        f"You bought **Welkin** recently. You can buy it again <t:{recent + 45 * 86400}:R>."
     )
     assert shop.calls == []
     await purchase(shop, "Welkin")
@@ -608,7 +609,7 @@ async def test_timeout_greys_out_an_unanswered_purchase(shop):
     await view.on_timeout()
     assert view.message.edited["view"] is view
     assert view.message.edited["embed"].footer.text == (
-        "Purchase cancelled due to timeout"
+        "Purchase cancelled, the buttons timed out."
     )
     assert all(button.disabled for button in view.children)
 

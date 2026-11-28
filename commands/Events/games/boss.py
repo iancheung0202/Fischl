@@ -4,7 +4,7 @@ import time
 
 import discord
 
-from commands.Events.config import BOSSES, MORA_EMOTE
+from commands.Events.config import BOSSES, MORA_EMOTE, NO_EMOTE
 from commands.Events.games.common import count, earn
 from commands.Events.helperFunctions import get_channel_mora_multiplier
 
@@ -36,7 +36,7 @@ class BossBattleView(discord.ui.View):
     async def attack(self, interaction: discord.Interaction, button):
         if not self.active or self.current_hp <= 0:
             return await interaction.response.send_message(
-                "The boss is already defeated!", ephemeral=True
+                f"{NO_EMOTE} The boss is already defeated.", ephemeral=True
             )
         damage = random.randint(50, 150)
         if random.random() < 0.15:

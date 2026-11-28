@@ -8,9 +8,11 @@ import discord
 import pytest
 
 from commands.Events import config, helperFunctions, mora, quests
+from utils import replies
 
 GUILD, USER, OTHER, CHANNEL = 10, 20, 21, 30
 NO = config.NO_EMOTE
+NOT_YOURS = replies.NOT_YOURS
 MORA = config.MORA_EMOTE
 TODAY = datetime.datetime.now(datetime.timezone.utc).date()
 
@@ -193,8 +195,8 @@ async def test_mora_of_a_new_member_shows_no_totals_and_a_tip(game):
     sent, embed, view = await open_mora(game)
     assert embed.title == "Name20's Inventory in Server"
     assert fields(embed) == {
-        "Guild Inventory": "No `/shop` items purchased yet",
-        "Guild Milestones": "No `/milestones` earned yet",
+        "Server Inventory": "Nothing bought yet. Browse the `/shop` and buy with `/buy`.",
+        "Server Milestones": "No `/milestones` earned yet. Keep earning Mora to reach one.",
     }
     assert embed.image.url == "link/card.png"
     assert game.cards == [
@@ -203,7 +205,9 @@ async def test_mora_of_a_new_member_shows_no_totals_and_a_tip(game):
             {"accent_color_hex": None, "font_name": None},
         )
     ]
-    assert sent.followups[1][0].startswith("💡 Tip: Customize your inventory")
+    assert sent.followups[1][0].startswith(
+        "💡 Tip: Give your inventory a custom background"
+    )
     assert [child.label for child in view.children] == [
         "Inventory",
         "Stats",
@@ -251,8 +255,8 @@ async def test_mora_shows_totals_items_milestones_title_and_kingdom(game):
     assert fields(embed) == {
         "Server": f"{config.GUILD_MORA_EMOTE} Mora: **`2,500`**\n{config.GUILD_SIGIL_EMOTE} Sigils: **`40`**",
         "Global": f"{config.GLOBAL_MORA_EMOTE} Mora: **`2,500`**\n{config.GLOBAL_SIGIL_EMOTE} Sigils: **`40`**",
-        "Guild Inventory": "📌 **Pinned:** Hat - *Acquired <t:60:R>*\n- <@&501> **(x2)** - *First acquired <t:40:R>*",
-        "Guild Milestones": f"- Winner - *Earned at {MORA} `2,000` <t:70:R>*\n",
+        "Server Inventory": "📌 **Pinned:** Hat - *Acquired <t:60:R>*\n- <@&501> **(x2)** - *First acquired <t:40:R>*",
+        "Server Milestones": f"- Winner - *Earned at {MORA} `2,000` <t:70:R>*\n",
     }
     assert embed.footer.text.startswith(f"{config.KINGDOM_NAME} Rank: ")
     assert embed.color == discord.Color.gold()  # the colour and font are Elite only
@@ -322,7 +326,7 @@ def test_streak_state_breaks_after_a_missed_day():
 async def test_only_the_caller_uses_the_tabs_but_anyone_opens_elite(game):
     _, embed, view = await open_mora(game)
     sent = await press(game, view, "settings", user=game.friend)
-    assert sent.said == ["You can't use this button!"] and view.state == "home"
+    assert sent.said == [NOT_YOURS] and view.state == "home"
 
     buy = view.children[-1]
     buy.callback = AsyncMock()
@@ -344,7 +348,10 @@ async def test_stats_tab_needs_earnings_then_posts_the_graph(game):
     _, _, view = await open_mora(game)
     sent = await press(game, view, "graph")
     assert sent.deferred and sent.followups == [
-        ("No data available! Start playing to see your stats.", {"ephemeral": True})
+        (
+            f"{NO} There are no stats to show yet. Win a minigame or claim a chest first.",
+            {"ephemeral": True},
+        )
     ]
 
     await earn(game.pool, USER, 500)
@@ -469,7 +476,7 @@ async def test_settings_tab_turns_a_feature_off_and_on(game):
     sent = await press(game, view, "settings_select", choice="toggle_sigils_spawn")
     assert (
         sent.followups[0][0]
-        == f"{config.YES_EMOTE} Sigils chat earning is now **disabled**!"
+        == f"{config.YES_EMOTE} Sigils chat earning is now **disabled**."
     )
     own = await helperFunctions.get_user_minigame_settings(game.pool, GUILD, USER)
     assert own == {
@@ -481,7 +488,7 @@ async def test_settings_tab_turns_a_feature_off_and_on(game):
     assert config.NO_EMOTE_2 in sent.edits[0]["embed"].fields[0].value
 
     sent = await press(game, view, "settings_select", choice="toggle_sigils_spawn")
-    assert sent.followups[0][0].endswith("is now **enabled**!")
+    assert sent.followups[0][0].endswith("is now **enabled**.")
 
 
 async def test_someone_elses_kingdom_and_settings_are_read_only(game):
@@ -532,23 +539,23 @@ async def gift(game, target, amount):
 
 async def test_gift_refuses_what_cannot_be_given(game):
     assert (await gift(game, game.friend, 500))[0].startswith(
-        "⏳ You haven't unlocked gifting"
+        f"{NO} You haven't unlocked gifting"
     )
     await progress(game.pool, gift_tax=20)
     assert (await gift(game, game.friend, 0))[
         0
-    ] == f"{NO} Amount must be positive and non-zero!"
+    ] == f"{NO} The amount must be more than zero."
     assert (await gift(game, game.friend, 99))[
         0
-    ] == f"{NO} The minimum amount to gift is {MORA} `100`!"
+    ] == f"{NO} The smallest gift is {MORA} `100`."
     assert (await gift(game, game.me, 500))[
         0
-    ] == f"{NO} You can't gift {MORA} to yourself!"
+    ] == f"{NO} You can't gift {MORA} to yourself."
     robot = Member(game.guild, 77, bot=True)
-    assert (await gift(game, robot, 500))[0].endswith("on a non-human being?")
+    assert (await gift(game, robot, 500))[0] == f"{NO} You can't gift {MORA} to a bot."
     await earn(game.pool, USER, 599)
     assert (await gift(game, game.friend, 500))[0] == (
-        f"You need {MORA} `600` (500 + 20% tax) to make this gift! \n-# You currently only have {MORA} `599`."
+        f"{NO} This gift costs {MORA} `600` ({MORA} `500` plus 20% tax), but you only have {MORA} `599`."
     )
     assert await balance(game.pool, OTHER) == 0
 
@@ -564,8 +571,11 @@ async def test_gift_moves_mora_pays_tax_and_counts_quests(game, monkeypatch):
         content
         == f"<@{OTHER}> has been blessed by <@{USER}>! <a:2_star:1366158196213022800>"
     )
-    assert f"**Total Deducted:** {MORA} `600`" in shown["embed"].description
-    assert f"collected {MORA} `100` (20%) in taxes" in shown["embed"].description
+    assert shown["embed"].description == (
+        f"**Sender:** <@{USER}>\n**Paid:** {MORA} `600`\n"
+        f"-# Gift {MORA} `500` + 20% gift tax {MORA} `100`\n\n"
+        f"**Recipient:** <@{OTHER}>\n**Received:** {MORA} `500`"
+    )
     assert await balance(game.pool, USER) == 400
     assert await balance(game.pool, OTHER) == 500  # a gift is not boosted
     assert await balance(game.pool, 999) == 100
@@ -602,13 +612,13 @@ async def test_broken_streak_is_restored_for_mora(game):
     await earn(game.pool, USER, 25_000)
     shown = await streak(game)
     assert shown["embed"].fields[3].value == (
-        f"You can restore up to `8` days back towards your max streak.\n-# Costs {MORA} `10,000` per day restored."
+        f"You can restore up to `8` days towards your max streak.\n-# Costs {MORA} `10,000` per day restored."
     )
     view = shown["view"]
 
     stranger = Sent(game, game.friend)
     await view.restore_button.callback(stranger)
-    assert stranger.said == ["You can't use this button!"]
+    assert stranger.said == [NOT_YOURS]
     opened = Sent(game, game.me)
     await view.restore_button.callback(opened)
     modal = opened.modals[0]
@@ -620,11 +630,11 @@ async def test_broken_streak_is_restored_for_mora(game):
         await modal.on_submit(sent)
         return sent
 
-    assert (await submit("two")).said == [f"{NO} Please enter a whole number!"]
-    assert (await submit("0")).said == [f"{NO} You need to restore at least `1` day!"]
-    assert (await submit("9")).said == [f"{NO} You can only restore up to `8` days!"]
+    assert (await submit("two")).said == [f"{NO} Enter a whole number of days."]
+    assert (await submit("0")).said == [f"{NO} You need to restore at least `1` day."]
+    assert (await submit("9")).said == [f"{NO} You can restore up to `8` days."]
     assert (await submit("3")).said == [
-        f"{NO} Restoring `3` days costs {MORA} `30,000`, but you only have {MORA} `25,000`!"
+        f"{NO} Restoring `3` days costs {MORA} `30,000`, but you only have {MORA} `25,000`."
     ]
     done = await submit("2")
     assert done.edits[0]["view"] is None
@@ -638,7 +648,7 @@ async def test_broken_streak_is_restored_for_mora(game):
     assert saved == {"streak": 2, "max_streak": 8, "last_claimed": TODAY.isoformat()}
     await earn(game.pool, USER, 10_000, when=7)
     assert (await submit("1")).said == [
-        f"{NO} Your streak isn't broken anymore, there's nothing to restore!"
+        f"{NO} Your streak isn't broken anymore, so there's nothing to restore."
     ]
 
     assert view.is_finished()
@@ -658,6 +668,7 @@ async def test_fixstreak_is_for_the_owner(game):
     await earn(game.pool, USER, 500)
     stranger = Sent(game, game.friend)
     await game.cog.fixstreak.callback(game.cog, stranger, game.me, 5, 9, 100)
+    assert stranger.said == [f"{NO} Only the bot owner can use this command."]
     assert stranger.followups == [] and await balance(game.pool, USER) == 500
 
     owner = SimpleNamespace(id=mora.FIXSTREAK_OWNER_ID)
@@ -667,12 +678,12 @@ async def test_fixstreak_is_for_the_owner(game):
         await game.cog.fixstreak.callback(game.cog, sent, game.me, *values)
         return sent.followups[0]
 
-    assert (await fix(-1, 2))[0] == f"{NO} Streak values can't be negative!"
-    assert (await fix(1, 2, -5))[0] == f"{NO} Mora to deduct can't be negative!"
+    assert (await fix(-1, 2))[0] == f"{NO} Streak values can't be negative."
+    assert (await fix(1, 2, -5))[0] == f"{NO} The Mora to deduct can't be negative."
     assert (await fix(1, 2, 501))[0].startswith(f"{NO} <@{USER}> only has {MORA} `500`")
     _, shown = await fix(5, 9, 100)
     assert shown["embed"].description == (
-        f"**User:** <@{USER}>\n"
+        f"**Member:** <@{USER}>\n"
         f"{config.EMOTE_STREAK} **New Streak:** `5` days\n"
         f"{config.EMOTE_MAX_STREAK} **New Max Streak:** `9` days\n"
         f"{MORA} **Mora Deducted:** `100`"
@@ -696,7 +707,9 @@ async def test_two_gifts_at_once_cannot_spend_the_same_mora(game, monkeypatch):
     first, second = await asyncio.gather(
         gift(game, game.friend, 700), gift(game, game.friend, 700)
     )
-    refused = [content for content, _ in (first, second) if "You need" in content]
+    refused = [
+        content for content, _ in (first, second) if "This gift costs" in content
+    ]
     assert len(refused) == 1
     assert await balance(game.pool, USER) == 300
     assert await balance(game.pool, OTHER) == 700

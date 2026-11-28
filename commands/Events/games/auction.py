@@ -30,15 +30,15 @@ class BidModal(discord.ui.Modal):
     async def refusal(self, interaction: discord.Interaction, bid):
         """Gives the embed saying why a bid is not taken, or None when it is."""
         if self.auction.closed:
-            return note(f"Bid Failed {NO_EMOTE}", "This auction has closed!")
+            return note(f"Bid Failed {NO_EMOTE}", "This auction has closed.")
         if interaction.user.id in self.auction.bids:
             return note(
-                f"Already Bid! {NO_EMOTE}", "You can only bid **once** per auction!"
+                f"Already Bid {NO_EMOTE}", "You can only bid **once** per auction."
             )
         if bid is None or not 1000 <= bid <= 15000:
             return note(
                 f"Invalid Bid {NO_EMOTE}",
-                "Please enter a number between **1000** and **15000**!",
+                "Enter a number between **1,000** and **15,000**.",
             )
         owned = await get_guild_mora(
             interaction.client.pool, interaction.user.id, interaction.guild.id
@@ -46,8 +46,8 @@ class BidModal(discord.ui.Modal):
         if bid > owned:
             return note(
                 f"Bid Failed {NO_EMOTE}",
-                f"{MORA_EMOTE} **Insufficient Funds!**\n"
-                f"You only have: {MORA_EMOTE} {owned}",
+                f"You don't have enough to bid that much.\n"
+                f"You have {MORA_EMOTE} `{owned:,}`.",
             )
 
     async def on_submit(self, interaction: discord.Interaction):
@@ -89,7 +89,7 @@ class AuctionView(discord.ui.View):
         if interaction.user.id in self.bids:
             return await interaction.response.send_message(
                 embed=discord.Embed(
-                    description=f"{NO_EMOTE} You've already bid!",
+                    description=f"{NO_EMOTE} You can only bid once per auction.",
                     color=discord.Color.red(),
                 ),
                 ephemeral=True,

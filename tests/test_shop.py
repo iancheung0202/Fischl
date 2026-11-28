@@ -5,6 +5,7 @@ import discord
 import pytest
 
 from commands.Events import config, shop
+from utils import replies
 
 GUILD = 10
 INFO = config.CURRENCY_INFO
@@ -13,8 +14,8 @@ NO = config.NO_EMOTE
 REPLY = config.REPLY_EMOTE
 HEAD = (
     f"{REPLY} *To check your balances and inventory, use `/mora`.*\n"
-    f"{REPLY} *To purchase an item, use `/buy`.*\n"
-    f"{REPLY} *A 🔄 emoji indicates that the title can be purchased multiple times.*\n"
+    f"{REPLY} *To buy an item, use `/buy`.*\n"
+    f"{REPLY} *A 🔄 means the item can be bought more than once.*\n"
 )
 PLACES = {"name": 0, "description": 1, "multiple": 3, "currency_type": 5}
 
@@ -190,7 +191,7 @@ def test_an_unknown_currency_shows_as_mora():
 def test_the_command_keeps_its_name_and_description():
     command = shop.Shop.shop
     assert command.name == "shop"
-    assert command.description == "View the guild shop (Admins can edit here too)"
+    assert command.description == "View the server shop (admins can edit it here too)"
     assert command.parameters == []
 
 
@@ -201,7 +202,8 @@ async def test_an_empty_shop_says_so(store):
     interaction, embed, view = await opened(store)
     interaction.response.defer.assert_awaited_once_with(thinking=True)
     assert embed.to_dict() == {
-        "title": "This server has no purchasable items.",
+        "title": "This Shop Is Empty",
+        "description": "An admin can add the first item with **Add Reward**.",
         "footer": {"text": "Page 1 of 1"},
         "type": "rich",
         "flags": 0,
@@ -304,7 +306,8 @@ async def test_filtering_keeps_one_currency_and_resets_the_sort(store):
     interaction = press()
     await select.callback(interaction)
     shown = interaction.response.edit_message.await_args.kwargs
-    assert shown["embed"].title == f"No items found costing {INFO['global_mora']['emoji']}."  # fmt: skip
+    assert shown["embed"].title == "No Items Found"
+    assert shown["embed"].description == f"Nothing in this shop costs {INFO['global_mora']['emoji']}. Pick another currency in the filter."  # fmt: skip
     assert shown["view"].items == []
 
     select._values = ["All currencies"]
@@ -431,7 +434,7 @@ async def test_a_reward_that_is_gone_cannot_be_opened(store):
     select._values = ["Hero"]
     interaction = press()
     await select.callback(interaction)
-    interaction.response.send_message.assert_awaited_once_with(f"{NO} Item not found.", ephemeral=True)  # fmt: skip
+    interaction.response.send_message.assert_awaited_once_with(f"{NO} That item is no longer in the shop. Run `/shop` again.", ephemeral=True)  # fmt: skip
 
 
 async def test_add_reward_makes_an_empty_one_and_opens_it(store):
@@ -449,7 +452,7 @@ async def test_add_reward_says_when_nothing_was_made(store, monkeypatch):
     monkeypatch.setattr(shop, "add_shop_item", AsyncMock())
     interaction = press()
     await button(view, "Add Reward").callback(interaction)
-    interaction.response.send_message.assert_awaited_once_with(f"{NO} Failed to create reward.", ephemeral=True)  # fmt: skip
+    interaction.response.send_message.assert_awaited_once_with(f"{NO} I couldn't create the reward. Please try again.", ephemeral=True)  # fmt: skip
 
 
 @pytest.mark.parametrize(
@@ -475,7 +478,7 @@ async def test_each_edit_button_opens_its_box(store, field, title, label, longes
         assert modal.children == [box]
         return
     when = modal.children[1]
-    assert (when.label, when.placeholder) == ("Schedule Unix Timestamp (optional)", "Leave blank to apply immediately")  # fmt: skip
+    assert (when.label, when.placeholder) == ("Apply at Unix Timestamp (optional)", "Leave blank to apply now")  # fmt: skip
     assert (when.required, when.max_length, when.style) == (False, 15, discord.TextStyle.short)  # fmt: skip
 
 
@@ -502,7 +505,7 @@ async def test_renaming_a_reward_saves_and_shows_it(store):
 async def test_an_empty_name_is_turned_down(store):
     store.add("Hero")
     interaction = await submit(store, "Hero", "name", "   ")
-    assert refusal(interaction) == (f"{NO} Name cannot be empty.", None)
+    assert refusal(interaction) == (f"{NO} The name can't be empty.", None)
     assert [c for c in store.calls if c[0] != "process"] == []
 
 
@@ -524,7 +527,7 @@ async def test_a_cost_is_saved_as_text(store):
 async def test_a_bad_cost_is_turned_down(store, text):
     store.add("Hero")
     interaction = await submit(store, "Hero", "cost", text)
-    assert refusal(interaction) == (f"{NO} Cost must be a valid positive integer.", None)  # fmt: skip
+    assert refusal(interaction) == (f"{NO} The cost must be a whole number above zero.", None)  # fmt: skip
     assert store.row("Hero")[2] == 100
 
 
@@ -548,7 +551,7 @@ async def test_stock_is_set_at_once_without_a_time(store, text, stock):
 async def test_a_bad_stock_is_turned_down(store, text):
     store.add("Hero", stock=7)
     interaction = await submit(store, "Hero", "stock", text, "1800000000")
-    assert refusal(interaction) == (f"{NO} Stock must be -1 (unlimited) or a non-negative integer.", None)  # fmt: skip
+    assert refusal(interaction) == (f"{NO} Stock must be `-1` (unlimited), `0` or a positive whole number.", None)  # fmt: skip
     assert [c for c in store.calls if c[0] != "process"] == []
 
 
@@ -567,7 +570,7 @@ async def test_stock_with_a_time_is_scheduled_as_typed(store):
 async def test_a_bad_time_is_turned_down(store, when):
     store.add("Hero", stock=7)
     interaction = await submit(store, "Hero", "stock", "25", when)
-    assert refusal(interaction) == (f"{NO} Invalid timestamp. Provide a valid Unix timestamp.", None)  # fmt: skip
+    assert refusal(interaction) == (f"{NO} That isn't a Unix timestamp. Enter one such as `1767225600`.", None)  # fmt: skip
     assert [c for c in store.calls if c[0] != "process"] == []
 
 
@@ -622,7 +625,7 @@ async def test_toggle_reads_the_name_off_the_screen_when_it_has_none(store):
     interaction = press()
     interaction.message.embeds = [SimpleNamespace(title="Reward: Gone")]
     await toggle.callback(interaction)
-    interaction.response.send_message.assert_awaited_once_with(f"{NO} Reward not found.", ephemeral=True)  # fmt: skip
+    interaction.response.send_message.assert_awaited_once_with(f"{NO} That reward is no longer in the shop. Run `/shop` again.", ephemeral=True)  # fmt: skip
 
 
 async def test_delete_asks_first(store):
@@ -631,12 +634,12 @@ async def test_delete_asks_first(store):
     interaction = press()
     await button(view, "Delete Reward").callback(interaction)
     asked = interaction.response.send_message.await_args.kwargs
-    assert refusal(interaction) == ("Are you sure you want to delete **Hero**? This cannot be undone.", None)  # fmt: skip
+    assert refusal(interaction) == ("Delete **Hero** from the shop? This can't be undone.", None)  # fmt: skip
     confirm = asked["view"]
     assert confirm.timeout == 30
     assert confirm.parent_message is interaction.message
     (yes,) = confirm.children
-    assert (yes.label, yes.style) == ("Yes", discord.ButtonStyle.danger)
+    assert (yes.label, yes.style) == ("Delete", discord.ButtonStyle.danger)
     assert store.row("Hero")
 
     delete = button(view, "Delete Reward")
@@ -648,7 +651,7 @@ async def test_delete_asks_first(store):
 
 
 async def confirming(store):
-    """Opens the Yes button for Hero; gives the confirm view and the reward's message."""
+    """Opens the Delete button for Hero; gives the confirm view and the reward's message."""
     store.add("Hero")
     store.add("Zed")
     _, _, view = await detail(store, "Hero")
@@ -663,7 +666,7 @@ async def test_yes_deletes_and_puts_the_list_back(store):
     await confirm.children[0].callback(interaction)
     assert store.calls[-1] == ("remove", "pool", GUILD, "Hero")
     interaction.response.edit_message.assert_awaited_once_with(
-        content=f"{config.YES_EMOTE} Reward **Hero** has been deleted.", embed=None, view=None  # fmt: skip
+        content=f"{config.YES_EMOTE} I deleted **Hero** from the shop.", embed=None, view=None  # fmt: skip
     )
     put = parent.edit.await_args.kwargs
     assert [f.name for f in put["embed"].fields] == [f"1ㅤ {MORA} 100 • Zed "]
@@ -707,9 +710,9 @@ async def test_back_is_refused_while_the_reward_is_unfinished(store):
     interaction = press()
     await button(view, "Back to Shop").callback(interaction)
     assert refusal(interaction) == (
-        f"{NO} Reward title/role ID is required\n{NO} Description is required\n"
-        f"{NO} Cost must be a positive number\n{NO} Currency type is invalid",
-        "Cannot return to shop yet",
+        f"{NO} Set a reward title or role ID.\n{NO} Add a description.\n"
+        f"{NO} Set a cost above zero.\n{NO} Choose a currency.",
+        "This Reward Isn't Finished Yet",
     )
     assert ("process", "pool", GUILD) not in store.calls[1:]
     interaction.response.edit_message.assert_not_awaited()
@@ -718,9 +721,9 @@ async def test_back_is_refused_while_the_reward_is_unfinished(store):
 @pytest.mark.parametrize(
     "row, errors",
     [
-        (["Hero", "perk", "abc", False, -1, "guild_mora"], ["Cost must be a positive number"]),
-        (["Hero", " ", None, False, -1], ["Description is required", "Cost must be a positive number"]),
-        ([" ", "perk", "5", False, -1, "global_sigils"], ["Reward title/role ID is required"]),
+        (["Hero", "perk", "abc", False, -1, "guild_mora"], ["Set a cost above zero."]),
+        (["Hero", " ", None, False, -1], ["Add a description.", "Set a cost above zero."]),
+        ([" ", "perk", "5", False, -1, "global_sigils"], ["Set a reward title or role ID."]),
         ([500, "perk", 5, False, -1, "global_mora"], []),
     ],
 )  # fmt: skip
@@ -734,7 +737,7 @@ async def test_back_goes_through_when_the_reward_is_gone(store):
     store.rows.clear()
     interaction = press()
     await button(view, "Back to Shop").callback(interaction)
-    assert interaction.response.edit_message.await_args.kwargs["embed"].title == "This server has no purchasable items."  # fmt: skip
+    assert interaction.response.edit_message.await_args.kwargs["embed"].title == "This Shop Is Empty"  # fmt: skip
 
 
 async def test_someone_else_cannot_use_a_reward_screen(store):
@@ -743,7 +746,7 @@ async def test_someone_else_cannot_use_a_reward_screen(store):
     other = press(SimpleNamespace(id=21, guild_permissions=SimpleNamespace()))
     assert await view.interaction_check(other) is False
     other.response.send_message.assert_awaited_once_with(
-        f"{NO} You are not the author of this command", ephemeral=True
+        replies.NOT_YOURS, ephemeral=True
     )
     assert await view.interaction_check(press()) is True
 

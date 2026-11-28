@@ -1,3 +1,4 @@
+import logging
 import traceback
 
 import asyncpg
@@ -5,7 +6,10 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from utils.replies import NO, NOT_YOURS, YES
+
 OWNER = 692254240290242601
+HOME = 783528750474199041  # Fischl Central, where the owner's commands are registered
 SYNTAX_HELP = (
     "Common mistakes:\n"
     "- Missing semicolon at end: `SELECT * FROM table;`\n"
@@ -38,6 +42,14 @@ INTEGRITY_CAUSES = (
     "• Unique constraint violation\n"
     "• NOT NULL constraint violation"
 )
+
+
+async def register_in(bot, guild_id):
+    """Sends one server its own commands; the sync in fischl.py only sends the global ones."""
+    try:
+        await bot.tree.sync(guild=discord.Object(id=guild_id))
+    except Exception:
+        logging.exception("Could not register the commands of server %s", guild_id)
 
 
 def shown(query, limit):
@@ -85,7 +97,7 @@ def result_embed(rows, query):
 
 def syntax_embed(error, query):
     """Builds the embed for a query Postgres could not parse."""
-    embed = discord.Embed(title="❌ SQL Syntax Error", color=discord.Color.red())
+    embed = discord.Embed(title=f"{NO} SQL Syntax Error", color=discord.Color.red())
     embed.add_field(name="Error", value=f"```\n{str(error)[:300]}\n```", inline=False)
     embed.add_field(name="💡 SQL Syntax Help", value=SYNTAX_HELP, inline=False)
     embed.add_field(name="Query Attempted", value=shown(query, 200), inline=False)
@@ -95,7 +107,7 @@ def syntax_embed(error, query):
 def integrity_embed(kind, text):
     """Builds the embed for a change that broke a constraint."""
     embed = discord.Embed(
-        title=f"🚫 {kind} Failed: Integrity Constraint",
+        title=f"{NO} {kind} Failed: Integrity Constraint",
         description=f"```\n{text[:500]}\n```",
         color=discord.Color.red(),
     )
@@ -106,7 +118,9 @@ def integrity_embed(kind, text):
 def error_embed(error, query):
     """Builds the embed for any other error, with a hint and a short traceback."""
     text = str(error)
-    embed = discord.Embed(title=f"❌ {type(error).__name__}", color=discord.Color.red())
+    embed = discord.Embed(
+        title=f"{NO} {type(error).__name__}", color=discord.Color.red()
+    )
     embed.add_field(name="Error Details", value=f"```\n{text[:400]}\n```", inline=False)
     for word, (name, hint) in HINTS.items():
         if word in text.lower():
@@ -153,7 +167,7 @@ async def modify(interaction, pool, query, kind):
             return await interaction.followup.send(embed=embed, ephemeral=True)
     words = result.split() if result else []
     embed = discord.Embed(
-        title=f"✅ {kind} Successful",
+        title=f"{YES} {kind} Successful",
         description=f"**Rows affected:** `{words[-1] if words else 'unknown'}`",
         color=discord.Color.green(),
     )
@@ -175,12 +189,10 @@ class ConfirmView(discord.ui.View):
         """Turns away anyone but the member who ran the command."""
         if interaction.user.id == self.owner:
             return False
-        await interaction.response.send_message(
-            "❌ You didn't initiate this command!", ephemeral=True
-        )
+        await interaction.response.send_message(NOT_YOURS, ephemeral=True)
         return True
 
-    @discord.ui.button(label="⚠️  Execute", style=discord.ButtonStyle.danger)
+    @discord.ui.button(label="Execute", style=discord.ButtonStyle.danger)
     async def execute(self, interaction, button):
         """Runs the query and reports how it went."""
         if await self.refused(interaction):
@@ -189,15 +201,18 @@ class ConfirmView(discord.ui.View):
             async with self.pool.acquire() as connection:
                 await connection.execute(self.query)
             embed = discord.Embed(
-                title=f"✅ {self.kind} Executed",
-                description="Schema modification completed successfully.",
+                title=f"{YES} {self.kind} Executed",
+                description="The schema change is done.",
                 color=discord.Color.green(),
             )
             embed.add_field(name="Query", value=shown(self.query, 300), inline=False)
             await interaction.response.send_message(embed=embed, ephemeral=True)
         except Exception as e:
             embed = error_embed(e, self.query)
-            await interaction.followup.send(embed=embed, ephemeral=True)
+            if interaction.response.is_done():
+                await interaction.followup.send(embed=embed, ephemeral=True)
+            else:
+                await interaction.response.send_message(embed=embed, ephemeral=True)
         self.stop()
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
@@ -205,7 +220,9 @@ class ConfirmView(discord.ui.View):
         """Drops the query."""
         if await self.refused(interaction):
             return
-        await interaction.response.send_message("❌ Command cancelled.", ephemeral=True)
+        await interaction.response.send_message(
+            f"{NO} Cancelled. Nothing was run.", ephemeral=True
+        )
         self.stop()
 
 
@@ -216,17 +233,15 @@ def several(query):
 
 async def confirm(interaction, pool, query, kind):
     """Shows a CREATE, ALTER, DROP or several statements and waits for a yes before running."""
-    warning = (
-        "This will modify the database schema. Make sure you know what you're doing!"
-    )
+    warning = "This changes the database schema and can't be undone."
     if several(query):
-        warning = "This holds more than one statement, and every one of them will run. Make sure you know what you're doing!"
+        warning = "This holds more than one statement, and every one of them will run. It can't be undone."
     embed = discord.Embed(
-        title=f"⚠️  {kind} Command - Proceed with Caution",
-        description="Schema modification commands can significantly impact the database.",
+        title=f"Run This {kind} Command?",
+        description="Check the query below before you run it.",
         color=discord.Color.orange(),
     )
-    embed.add_field(name="⚠️  Warning", value=warning, inline=False)
+    embed.add_field(name="⚠️ Warning", value=warning, inline=False)
     embed.add_field(name="Query Preview", value=shown(query, 300), inline=False)
     view = ConfirmView(interaction.user.id, pool, query, kind)
     await interaction.followup.send(embed=embed, view=view, ephemeral=True)
@@ -238,8 +253,8 @@ async def execute(interaction, query):
     kind = query.split()[0].upper()
     if kind not in KINDS:
         await interaction.followup.send(
-            f"❓ Unknown command: `{kind}`\n\n"
-            f"Supported: SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP",
+            f"{NO} I can't run `{kind}`. "
+            f"Supported: SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP.",
             ephemeral=True,
         )
     elif kind in ("CREATE", "ALTER", "DROP") or several(query):
@@ -256,7 +271,10 @@ class DatabaseCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
-    @app_commands.command(name="database", description="Execute raw SQL queries")
+    @app_commands.command(
+        name="database", description="Run an SQL query on the bot's database"
+    )
+    @app_commands.guilds(HOME)
     @app_commands.describe(
         query="minigame_inventory/mora/progression/chests/rewards/cosmetics/elite/settings/guild_settings"
     )
@@ -266,13 +284,15 @@ class DatabaseCog(commands.Cog):
         """Runs one SQL statement for the owner and shows the outcome."""
         if interaction.user.id != OWNER:
             await interaction.response.send_message(
-                "❌ Only the bot owner can use this command!", ephemeral=True
+                f"{NO} Only the bot owner can use this command.", ephemeral=True
             )
             return
         await interaction.response.defer(thinking=True, ephemeral=True)
         query = query.strip()
         if not query:
-            await interaction.followup.send("❌ Query cannot be empty!", ephemeral=True)
+            await interaction.followup.send(
+                f"{NO} Enter a query to run.", ephemeral=True
+            )
             return
 
         print(f"[psql] {interaction.user} ({interaction.user.id}) executed: {query}")
@@ -285,3 +305,4 @@ class DatabaseCog(commands.Cog):
 
 async def setup(bot):
     await bot.add_cog(DatabaseCog(bot))
+    await register_in(bot, HOME)

@@ -1,10 +1,12 @@
 import copy
+import logging
 from types import SimpleNamespace
 
 import discord
 import pytest
 
 from commands.Events import config, eventSystem, helperFunctions
+from utils import replies
 
 GUILD, CHANNEL = 10, 30
 NO = config.NO_EMOTE
@@ -137,7 +139,7 @@ def admin(store):
 
 async def test_a_new_channel_opens_on_games_turned_off(admin, store):
     await admin.open()
-    assert admin.embed.title == "🎮 Minigame Configuration"
+    assert admin.embed.title == "🎮 Minigame Settings"
     assert (
         admin.embed.description == f"**Channel:** <#{CHANNEL}>\n**Status:** Disabled\n"
     )
@@ -213,7 +215,9 @@ async def test_toggle_games_flips_each_letter(admin, store):
     await admin.type("bc")
     assert store.channel["minigames_list"] == ["A", "C"]
     await admin.type("a1")
-    assert admin.said == [f"{NO} Invalid letter `1`."]
+    assert admin.said == [
+        f"{NO} `1` isn't the letter of a game. Use the letters shown in the list."
+    ]
     assert store.channel["minigames_list"] == ["A", "C"]
 
 
@@ -255,26 +259,26 @@ async def test_each_setting_opens_its_box_and_saves(
 
 
 REFUSALS = [
-    ("minigames", "Multiplier", "x", "Invalid number."),
-    ("minigames", "Multiplier", "0.001", "Multiplier must be between 0.01 and 99.99."),
-    ("minigames", "Multiplier", "100", "Multiplier must be between 0.01 and 99.99."),
-    ("chests", "Base Upgrade Chances", "x", "Invalid integer."),
-    ("chests", "Base Upgrade Chances", "-1", "Must be non-negative."),
-    ("chests", "Streak Bonus", "-1", "Must be non-negative."),
-    ("chests", "Spawn Requirement", "a", "Invalid integer(s)."),
-    ("chests", "Spawn Requirement", "1, 2, 3", "Provide 1 (exact) or 2 (min, max) positive integers."),
-    ("chests", "Spawn Requirement", "0", "Provide 1 (exact) or 2 (min, max) positive integers."),
-    ("chests", "Spawn Requirement", "6, 4", "Provide 1 (exact) or 2 (min, max) positive integers."),
-    ("chests", "Tier Names", "One", "Provide at least 2 tier names."),
-    ("chests", "Tier Rewards", "1, x", "Invalid integer list."),
-    ("chests", "Tier Rewards", "1", "Provide at least 2 reward values."),
-    ("chests", "Tier Upgrade Chances", "x", "Invalid decimal list."),
+    ("minigames", "Multiplier", "x", "Enter a number such as `1.5`."),
+    ("minigames", "Multiplier", "0.001", "The multiplier must be between 0.01 and 99.99."),
+    ("minigames", "Multiplier", "100", "The multiplier must be between 0.01 and 99.99."),
+    ("chests", "Base Upgrade Chances", "x", "Enter a whole number."),
+    ("chests", "Base Upgrade Chances", "-1", "The number can't be below zero."),
+    ("chests", "Streak Bonus", "-1", "The number can't be below zero."),
+    ("chests", "Spawn Requirement", "a", "Enter one whole number, or a lowest and a highest such as `4, 6`."),
+    ("chests", "Spawn Requirement", "1, 2, 3", "Enter one whole number above zero, or a lowest and a highest such as `4, 6`."),
+    ("chests", "Spawn Requirement", "0", "Enter one whole number above zero, or a lowest and a highest such as `4, 6`."),
+    ("chests", "Spawn Requirement", "6, 4", "Enter one whole number above zero, or a lowest and a highest such as `4, 6`."),
+    ("chests", "Tier Names", "One", "Enter at least 2 tier names, separated by commas."),
+    ("chests", "Tier Rewards", "1, x", "Enter whole numbers separated by commas, such as `2500, 7500`."),
+    ("chests", "Tier Rewards", "1", "Enter at least 2 reward values, separated by commas."),
+    ("chests", "Tier Upgrade Chances", "x", "Enter decimals separated by commas, such as `0.30, 0.15`."),
     ("chests", "Tier Upgrade Chances", "0.5, 1.1", "Each chance must be between 0 and 1."),
-    ("chests", "Tier Emotes", "x", "Provide at least 2 emotes."),
-    ("chests", "Tier Icons", "x", "Provide at least 2 icon URLs."),
-    ("sigils", "Earning Range", "9, 3", "Provide 1 (exact) or 2 (min, max) positive integers."),
-    ("sigils", "Messages per Batch", "", "Provide 1 (exact) or 2 (min, max) positive integers."),
-    ("sigils", "Max Daily Cap (Server)", "0", "Must be at least 1."),
+    ("chests", "Tier Emotes", "x", "Enter at least 2 emotes, separated by commas."),
+    ("chests", "Tier Icons", "x", "Enter at least 2 icon URLs, separated by commas."),
+    ("sigils", "Earning Range", "9, 3", "Enter one whole number above zero, or a lowest and a highest such as `4, 6`."),
+    ("sigils", "Messages per Batch", "", "Enter one whole number above zero, or a lowest and a highest such as `4, 6`."),
+    ("sigils", "Max Daily Cap (Server)", "0", "The number must be at least 1."),
 ]  # fmt: skip
 
 
@@ -299,7 +303,7 @@ async def test_chests_tab_lists_the_servers_tiers(admin, store):
     assert admin.labels()[3:] == ["Enable Chests"]
     await admin.press("Enable Chests")
     emotes = helperFunctions.GUILD_SETTINGS_FALLBACK["chests_emotes"]
-    assert admin.embed.title == "📦 Chest Configuration"
+    assert admin.embed.title == "📦 Chest Settings"
     assert admin.embed.description == (
         f"**Channel:** <#{CHANNEL}>\n**Status:** Enabled"
         "\n\n> The following settings apply **server-wide** across all enabled channels.\n\n"
@@ -365,7 +369,7 @@ async def test_a_roles_boost_is_set_changed_and_removed(admin, store):
     await admin.type("", side=True)
     assert admin.said == [
         f"{NO} Enter a whole number such as `80`, or `+20` to add.",
-        f"{NO} Value cannot be empty.",
+        f"{NO} Enter a boost value.",
     ]
     assert store.saves == []
 
@@ -384,29 +388,33 @@ async def test_a_roles_boost_is_set_changed_and_removed(admin, store):
 
     await admin.item("Remove Boost", admin.side.view).callback(admin.interaction(True))
     assert store.channel["chat_boosted_roles"] == ["502:+5"]
-    assert (
-        admin.side.content == f"{config.YES_EMOTE} Boost for <@&501> has been removed."
-    )
+    assert admin.side.content == f"{config.YES_EMOTE} I removed the boost for <@&501>."
     assert admin.side.view is None and admin.refreshed == 3
     assert "<@&501>" not in admin.embed.description
 
 
-async def test_the_command_is_for_managers_and_reports_its_error(admin):
+async def test_the_command_is_for_managers_and_reports_its_error(admin, caplog):
     command = eventSystem.EventSystem.events_settings
     sent = []
+
+    async def send_message(text, ephemeral):
+        sent.append((text, ephemeral))
+
     interaction = SimpleNamespace(
-        response=SimpleNamespace(
-            send_message=lambda text, ephemeral: sent.append((text, ephemeral))
-            or done()
-        )
+        command=None,
+        response=SimpleNamespace(is_done=lambda: False, send_message=send_message),
     )
-
-    async def done():
-        pass
-
     cog = eventSystem.EventSystem(SimpleNamespace())
-    await cog.events_settings_error(interaction, Exception("no"))
-    assert sent == [("```no```", True)]
+    with caplog.at_level(logging.ERROR):
+        await cog.events_settings_error(interaction, Exception("secret detail"))
+    assert sent == [(replies.WENT_WRONG, True)]
+    assert "secret detail" in caplog.text
+    missing = discord.app_commands.MissingPermissions(["manage_guild"])
+    await cog.events_settings_error(interaction, missing)
+    assert sent[1] == (
+        f"{NO} You need the **Manage Guild** permission to use this.",
+        True,
+    )
     assert command.checks and command.name == "settings"
 
 

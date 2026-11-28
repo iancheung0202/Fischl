@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -7,8 +8,9 @@ import discord
 import pytest
 
 from commands.Events import chat, chests, helperFunctions
-from commands.Events.config import NO_EMOTE
+from commands.Events.config import NO_EMOTE, YES_EMOTE
 from tests.games import GUILD, Channel, Message, client, member, mora, press, won
+from utils import replies
 
 # --- Daily chests ---
 
@@ -145,7 +147,7 @@ async def test_claim_pays_base_and_streak_once(client, cog, monkeypatch):
     game = await chest(client, cog, monkeypatch, yesterday)
     view = game.view
     assert "`4` day" in game.embed.description and "`+400`" in game.embed.description
-    assert (await press(client, game, 6, label="Claim")).said == [f"{NO_EMOTE} This isn't your chest!"]  # fmt: skip
+    assert (await press(client, game, 6, label="Claim")).said == [f"{NO_EMOTE} This isn't your chest. Keep chatting to earn your own."]  # fmt: skip
     monkeypatch.setattr(chests.random, "random", lambda: 0.99)
     first = await press(client, game, 5, label="Claim")
     game.view = view
@@ -195,7 +197,7 @@ async def test_unclaimed_chest_times_out(client, cog, monkeypatch):
     game = await chest(client, cog, monkeypatch)
     await game.view.on_timeout()
     assert game.embed.description.startswith(
-        "⏳ <@5> did not claim their chest in time."
+        "⏳ <@5> didn't claim their chest in time."
     )
     assert isinstance(game.view, chests.PersistentChestInfoView)
     assert cog.pending_chests == set() and await mora(client.pool) == {}
@@ -208,7 +210,7 @@ async def test_buttons_left_under_a_chest(client):
     assert ids[:2] == ["persistent_chest_info_view", "persistent_chest_delete"]
     explained = await press(client, game, 6, index=0)
     assert "Next reset at" in explained.said[0].description
-    assert (await press(client, game, 6, index=1)).said == [f"{NO_EMOTE} This isn't your chest!"]  # fmt: skip
+    assert (await press(client, game, 6, index=1)).said == [f"{NO_EMOTE} This isn't your chest. Keep chatting to earn your own."]  # fmt: skip
     await press(client, game, 5, index=1)
     assert game.deleted
 
@@ -443,8 +445,11 @@ async def test_crashed_minigame_is_reported_and_frees_the_channel(client, events
     await channel_settings(client.pool, minigames_list=["A"], minigames_frequency=50)
     channel = Channel()
     await events.on_message(heard(channel))
-    assert channel.last.embed.description == "Event crashed: `boom`"
-    assert channel.last.embed.footer.text == "Error has been logged and developer has been notified."  # fmt: skip
+    assert (
+        channel.last.embed.description
+        == "<:no:1036810470860013639> This minigame ran into a problem and had to stop."
+    )
+    assert channel.last.embed.footer.text == "The developer has been told about it."  # fmt: skip
     owner.send.assert_awaited_once_with(f"Event crashed: {channel.last.jump_url}")
     assert event.active_channels == set()
 
@@ -504,12 +509,12 @@ async def test_add_mora_is_for_its_admins_and_adds_the_exact_amount(client, even
     refused.add_reaction.assert_awaited_once_with(NO_EMOTE)
     await events.on_message(heard(channel, uid=event.OWNER, text="-addMora <@!7> 1500"))
     assert await mora(client.pool) == {7: 1500}
-    assert "Added exactly" in channel.last.content and "`1,500` to <@7>'s inventory." in channel.last.content  # fmt: skip
+    assert "I added" in channel.last.content and "`1,500` to <@7>'s inventory." in channel.last.content  # fmt: skip
     await events.on_message(heard(channel, text="please -addMora <@7> 500"))
     assert await mora(client.pool) == {7: 1500}
 
 
-async def test_add_xp_is_for_the_owner(client, events, monkeypatch):
+async def test_add_xp_is_for_the_owner(client, events, monkeypatch, caplog):
     from unittest.mock import AsyncMock
 
     from commands.Events import event
@@ -520,16 +525,24 @@ async def test_add_xp_is_for_the_owner(client, events, monkeypatch):
     await events.on_message(refused)
     refused.add_reaction.assert_awaited_once_with(NO_EMOTE)
     await events.on_message(heard(channel, uid=event.OWNER, text="-addXP 7 500"))
-    assert channel.last.content == "Mention a user!"
+    assert (
+        channel.last.content
+        == "<:no:1036810470860013639> Mention the member to give XP to."
+    )
     given = heard(channel, uid=event.OWNER, text="-addXP <@7> 500")
     given.mentions = [member(7)]
     await events.on_message(given)
-    assert channel.last.content.startswith("Added `500` XP to <@7>. Reached tier `")
+    assert channel.last.content.startswith(
+        f"{YES_EMOTE} I added `500` XP to <@7>. They are now at tier `"
+    )
     assert event.check_tier_rewards.await_args.kwargs["old_xp"] == 0
     bad = heard(channel, uid=event.OWNER, text="-addXP <@7> lots")
     bad.mentions = [member(7)]
-    await events.on_message(bad)
-    assert channel.last.content.startswith("Error: ")
+    with caplog.at_level(logging.ERROR):
+        await events.on_message(bad)
+    assert channel.last.content == replies.WENT_WRONG
+    assert "invalid literal" not in channel.last.content
+    assert "-addXP failed" in caplog.text and "invalid literal" in caplog.text
 
 
 async def summoned(client, cog, uid: int, minigame: str):
@@ -570,18 +583,15 @@ async def test_summon_uses_one_summon_and_starts_the_minigame(client, summon):
     await summons(client.pool, 5, 2)
     done = await summoned(client, summon, 5, "defeatTheBoss")
     embed = done.said[0]
-    assert embed.title == ":magnet: Minigame Summoned!"
-    assert (
-        embed.description
-        == "<@5> successfully started the **Defeat the Boss** minigame."
-    )
-    assert embed.footer.text == "You have 1 summon remaining"
+    assert embed.title == ":magnet: Minigame Summoned"
+    assert embed.description == "<@5> started the **Defeat the Boss** minigame."
+    assert embed.footer.text == "You have 1 summon left."
     assert summon.ran == [30] and await summons(client.pool, 5) == 1
 
 
 async def test_summon_refuses_unknown_minigames_and_empty_pockets(client, summon):
-    assert (await summoned(client, summon, 5, "nope")).said == [f"{NO_EMOTE} Invalid minigame selection!"]  # fmt: skip
-    assert (await summoned(client, summon, 5, "defeatTheBoss")).said == [f"{NO_EMOTE} You don't have any minigame summons left!"]  # fmt: skip
+    assert (await summoned(client, summon, 5, "nope")).said == [f"{NO_EMOTE} That isn't a minigame. Pick one from the list."]  # fmt: skip
+    assert (await summoned(client, summon, 5, "defeatTheBoss")).said == [f"{NO_EMOTE} You don't have any minigame summons left. Earn more on the Progression Track."]  # fmt: skip
     assert summon.ran == []
 
 
@@ -602,7 +612,7 @@ async def test_encore_keeps_the_summon(client, summon, monkeypatch):
     monkeypatch.setattr(event.random, "random", lambda: 0.49)
     await summons(client.pool, 5, 1)
     done = await summoned(client, summon, 5, "defeatTheBoss")
-    assert done.said[0].footer.text == "You have 1 summon remaining | 🎭 Encore! This summon is not consumed."  # fmt: skip
+    assert done.said[0].footer.text == "You have 1 summon left. | 🎭 Encore! This summon was not used up."  # fmt: skip
     assert await summons(client.pool, 5) == 1
     monkeypatch.setattr(event.random, "random", lambda: 0.5)
     await summoned(client, summon, 5, "defeatTheBoss")

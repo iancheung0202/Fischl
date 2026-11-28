@@ -172,7 +172,8 @@ class EventBlackjackGameView(discord.ui.View):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.user_id:
             await interaction.response.send_message(
-                "This isn't your game!", ephemeral=True
+                f"{NO_EMOTE} This isn't your game. Press **Play Blackjack** to start your own.",
+                ephemeral=True,
             )
             return False
         if self.game_over:
@@ -270,11 +271,11 @@ class EventBlackjackLobbyView(discord.ui.View):
     def refusal(self, uid: int):
         """Gives why a member may not start a game, or None when they may."""
         if time.time() > self.deadline:
-            return "The blackjack table is closed! No new games can be started."
+            return "The blackjack table is closed. No new games can be started."
         if uid in self.active_players:
-            return "You already have an active game!"
+            return "You already have a game in progress."
         if uid in self.all_participants:
-            return "You've already played your game for this event!"
+            return "You've already played your game for this event."
 
     async def deal(self, interaction, game) -> None:
         """Shows a member their first two cards, settling at once on a natural blackjack."""

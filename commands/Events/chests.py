@@ -37,6 +37,7 @@ from commands.Events.helperFunctions import (
 from commands.Events.quests import update_quest
 
 COOLDOWN = 5
+NOT_YOUR_CHEST = f"{NO_EMOTE} This isn't your chest. Keep chatting to earn your own."
 ADD_SUMMON = """
     UPDATE minigame_progression
     SET minigame_summons = minigame_summons + 1, updated_at = CURRENT_TIMESTAMP
@@ -96,7 +97,7 @@ class UpgradeButton(discord.ui.Button):
             return await interaction.response.defer()
         if view.clicks_remaining <= 0:
             return await interaction.response.send_message(
-                "No upgrades left!", ephemeral=True
+                f"{NO_EMOTE} This chest has no upgrades left.", ephemeral=True
             )
         view.clicks_remaining -= 1
         upgraded = view.upgrade()
@@ -197,9 +198,7 @@ class MoraChestView(discord.ui.View):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id == self.user_id:
             return True
-        await interaction.response.send_message(
-            f"{NO_EMOTE} This isn't your chest!", ephemeral=True
-        )
+        await interaction.response.send_message(NOT_YOUR_CHEST, ephemeral=True)
         return False
 
     async def on_timeout(self):
@@ -211,7 +210,7 @@ class MoraChestView(discord.ui.View):
                 content=f"<@{self.user_id}>",
                 view=PersistentChestInfoView(),
                 embed=discord.Embed(
-                    description=f"⏳ <@{self.user_id}> did not claim their chest in time. You can earn a new chest tomorrow!",
+                    description=f"⏳ <@{self.user_id}> didn't claim their chest in time. A new chest can be earned tomorrow.",
                     color=discord.Color.light_grey(),
                 ),
             )
@@ -332,9 +331,7 @@ class PersistentChestInfoView(discord.ui.View):
     async def persistent_chest_delete(self, interaction: discord.Interaction, button):
         if str(interaction.user.id) in interaction.message.content:
             return await interaction.message.delete()
-        await interaction.response.send_message(
-            f"{NO_EMOTE} This isn't your chest!", ephemeral=True
-        )
+        await interaction.response.send_message(NOT_YOUR_CHEST, ephemeral=True)
 
 
 class DailyChestSystem:

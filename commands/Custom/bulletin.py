@@ -5,6 +5,8 @@ from discord import app_commands
 from discord.ext import commands
 
 from commands.Custom import winnerStore as store
+from commands.Utility.database import register_in
+from utils.replies import NO, YES
 
 BULLETIN = 1281655927791030293
 LEADERBOARD_CHANNEL = 1312858564695687310
@@ -64,16 +66,16 @@ def leaderboard(winner, link):
 def deleted_invite(message):
     """Gives the mod-log embed for a deleted invite link."""
     embed = discord.Embed(
-        title="Auto Moderation - External Server Invites", color=discord.Color.red()
+        title="Auto Moderation: Invite to Another Server", color=discord.Color.red()
     )
     embed.add_field(
-        name="User:",
+        name="Member",
         value=f"{message.author.mention} `({message.author.id})`",
         inline=False,
     )
-    embed.add_field(name="Channel(s):", value=message.channel.mention, inline=False)
+    embed.add_field(name="Channel", value=message.channel.mention, inline=False)
     embed.add_field(name="Message Content", value=message.content, inline=False)
-    embed.set_footer(text="Message deleted")
+    embed.set_footer(text="Message deleted.")
     return embed
 
 
@@ -89,14 +91,15 @@ class CustomCommands(commands.Cog):
 
     @app_commands.command(
         name="send-leaderboard",
-        description="Posts the weekly leaderboard (Meropide Bulletin only)",
+        description="Post the weekly leaderboard",
     )
     @app_commands.describe(
-        text_user="User with the most messages",
-        link="The link of the leaderboard image",
+        text_user="The member with the most messages",
+        link="The link to the leaderboard image",
     )
     @app_commands.checks.has_permissions(administrator=True)
     @app_commands.guild_only()
+    @app_commands.guilds(BULLETIN)
     async def send_leaderboard(
         self,
         interaction: discord.Interaction,
@@ -106,7 +109,7 @@ class CustomCommands(commands.Cog):
         guild, pool = interaction.guild, interaction.client.pool
         if guild.id != BULLETIN:
             return await interaction.response.send_message(
-                content="This command can only be used in the **Meropide Bulletin** server.",
+                content=f"{NO} This command only works in the **Meropide Bulletin** server.",
                 ephemeral=True,
             )
         embeds = leaderboard(text_user, link)
@@ -120,7 +123,7 @@ class CustomCommands(commands.Cog):
         await text_user.add_roles(role)
         await store.crown(pool, guild.id, text_user.id)
         await interaction.response.send_message(
-            content=f"The following embed is sent to <#{LEADERBOARD_CHANNEL}>:",
+            content=f"{YES} I posted this leaderboard in <#{LEADERBOARD_CHANNEL}>.",
             embeds=embeds,
         )
         await pool.execute(
@@ -132,9 +135,9 @@ class CustomCommands(commands.Cog):
             WINNER_MORA,
         )
         await interaction.followup.send(
-            "<:yes:1036811164891480194> Added exactly <:MORA:1364030973611610205> "
-            f"`100,000` to <@{text_user.id}>'s inventory. \n-# This is not boosted "
-            "and doesn't count towards quest progression.",
+            f"{YES} I added <:MORA:1364030973611610205> `100,000` to "
+            f"<@{text_user.id}>'s inventory.\n-# This is not boosted and doesn't "
+            "count towards quests.",
             ephemeral=True,
         )
 
@@ -167,7 +170,8 @@ class CustomCommands(commands.Cog):
             return
         await message.delete()
         await message.channel.send(
-            f"{author.mention}, no invite links!", delete_after=300
+            f"{author.mention}, invite links to other servers aren't allowed here.",
+            delete_after=300,
         )
         await guild.get_channel(MOD_LOG).send(embed=deleted_invite(message))
 
@@ -180,15 +184,18 @@ class CustomCommands(commands.Cog):
             rules = (await channel.fetch_message(RULES_MESSAGE)).embeds
             if index >= len(rules):
                 await message.channel.send(
-                    "❌ That rule number doesn’t exist.", delete_after=10
+                    f"{NO} There is no rule with that number.", delete_after=10
                 )
                 return False
             await message.channel.send(embed=rules[index])
         except Exception as e:
-            await message.channel.send("⚠️ Failed to fetch the rule.", delete_after=10)
+            await message.channel.send(
+                f"{NO} I couldn't fetch that rule. Please try again.", delete_after=10
+            )
             print(f"Error fetching rule: {e}")
         return True
 
 
 async def setup(bot):
     await bot.add_cog(CustomCommands(bot))
+    await register_in(bot, BULLETIN)

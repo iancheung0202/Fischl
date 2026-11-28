@@ -3,7 +3,13 @@ import random
 import discord
 
 from commands.Events.config import MORA_EMOTE, NO_EMOTE, TTOL_EMOJIS, YES_EMOTE
-from commands.Events.games.common import count, prize, user_and_title
+from commands.Events.games.common import (
+    ALREADY_GUESSED,
+    TOO_FEW,
+    count,
+    prize,
+    user_and_title,
+)
 from commands.Events.games.guess import GuessView, refusal
 
 TITLE = "Two Truths, One Lie"
@@ -37,7 +43,7 @@ class TwoTruthAndALieModal(discord.ui.Modal, title="Enter your two truths and on
         seat = self.seat
         if seat.submitted:
             return await interaction.response.send_message(
-                f"{NO_EMOTE} This game session has expired!", ephemeral=True
+                f"{NO_EMOTE} You've already sent your statements.", ephemeral=True
             )
         seat.submitted = True
         seat.stop()
@@ -68,7 +74,9 @@ class TwoTruthAndALieModal(discord.ui.Modal, title="Enter your two truths and on
         await seat.message.edit(
             embed=discord.Embed(title=TITLE, description=seat.intro), view=None
         )
-        await interaction.response.send_message(f"{YES_EMOTE} Success", ephemeral=True)
+        await interaction.response.send_message(
+            f"{YES_EMOTE} Your statements are in.", ephemeral=True
+        )
         await count(seat.client, seat.channel, seat.uid, won=False)
         view = GuessView(
             seat.client,
@@ -79,9 +87,9 @@ class TwoTruthAndALieModal(discord.ui.Modal, title="Enter your two truths and on
                 (place == lie, {"emoji": emoji})
                 for place, emoji in enumerate(TTOL_EMOJIS[:3])
             ],
-            already=f"{NO_EMOTE} You have guessed once already. No second try!",
+            already=ALREADY_GUESSED,
             barred=seat.uid,
-            barred_text="You can't answer your own question smh",
+            barred_text=f"{NO_EMOTE} You can't guess on your own statements.",
             timed_out=None,
         )
         view.message = await seat.channel.send(embed=embed, view=view)
@@ -109,7 +117,8 @@ class HotSeatView(discord.ui.View):
     async def enter(self, interaction: discord.Interaction, button):
         if interaction.user.id != self.uid:
             return await interaction.response.send_message(
-                "You can't click this button!", ephemeral=True
+                f"{NO_EMOTE} Only the chosen member can use this button.",
+                ephemeral=True,
             )
         if not self.opened:
             self.opened = True
@@ -133,9 +142,7 @@ async def twoTruthsAndALie(channel, client):
             user = message.author
             break
     if user is None:
-        return await channel.send(
-            embed=refusal("Not enough unique users for the game.")
-        )
+        return await channel.send(embed=refusal(TOO_FEW))
     name = await user_and_title(user.id, channel.guild.id, client.pool)
     intro = f"{name} will be entering their **three statements**. First to determine which statement is a lie wins {MORA_EMOTE} `{reward}`!"
     view = HotSeatView(client, channel, user.id, reward, intro)

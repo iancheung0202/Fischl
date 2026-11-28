@@ -39,6 +39,7 @@ from commands.Events.helperFunctions import (
     update_shop_item_stock_by_name,
 )
 from utils.commands import SlashCommand
+from utils.replies import NOT_YOURS, failed
 
 XIANYUN = 1344543366372655164
 REBUY_WAIT = 60 * 60 * 24 * 45
@@ -244,7 +245,7 @@ class ConfirmPurchaseView(discord.ui.View):
                 if isinstance(item, discord.ui.Button):
                     item.disabled = True
             embed = current_embed.copy()
-            embed.set_footer(text="Purchase cancelled due to timeout")
+            embed.set_footer(text="Purchase cancelled, the buttons timed out.")
             await current_message.edit(embed=embed, view=self)
         except (discord.NotFound, IndexError, AttributeError):
             pass
@@ -273,7 +274,7 @@ class ConfirmPurchaseView(discord.ui.View):
                 return await refuse(
                     interaction,
                     "<:keksweat:1381225834110652497> Miss Xianyun wants to give someone else a chance!",
-                    f"You have already purchased **{name}** recently. You can only buy this item again <t:{again}:R>.",
+                    f"You bought **{name}** recently. You can buy it again <t:{again}:R>.",
                 )
 
         try:
@@ -283,16 +284,16 @@ class ConfirmPurchaseView(discord.ui.View):
         if role is not None and role in user.roles:
             return await refuse(
                 interaction,
-                f"{HMM_EMOTE} Oops!",
-                f"You already have the {role.mention} role. Unlike some titles, you can only purchase roles **once**.",
+                f"{HMM_EMOTE} Already Owned",
+                f"You already have the {role.mention} role. Unlike some titles, a role can only be bought **once**.",
             )
 
         item = await get_shop_item_by_name(pool, guild.id, name)
         if item is None:
             return await refuse(
                 interaction,
-                "Error",
-                "This item could not be found in the shop anymore.",
+                "Item Not Found",
+                "This item is no longer in the shop.",
             )
 
         currency_type = item[5] if len(item) > 5 else "guild_mora"
@@ -305,14 +306,14 @@ class ConfirmPurchaseView(discord.ui.View):
             return await refuse(
                 interaction,
                 f"{NO_STOCK_EMOTE} Out of Stock",
-                f"**{mention(name)}** has run out of stock! Ask an admin to restock.",
+                f"**{mention(name)}** is out of stock. Ask an admin to restock it.",
             )
 
         if not await check_balance(pool, user.id, guild.id, cost, currency_type):
             return await refuse(
                 interaction,
-                f"{SHRUG_EMOTE} Insufficient {currency_display}",
-                f"You don't have enough {currency_display} for **{mention(name)}**. Please check your balance using {SlashCommand(BALANCE_COMMAND)}.",
+                f"{SHRUG_EMOTE} Not Enough {currency_display}",
+                f"You don't have enough {currency_display} for **{mention(name)}**. Check your balance with {SlashCommand(BALANCE_COMMAND)}.",
             )
 
         if role is not None:
@@ -324,8 +325,8 @@ class ConfirmPurchaseView(discord.ui.View):
         ):
             return await refuse(
                 interaction,
-                f"{HMM_EMOTE} Oops",
-                f"You already own **{mention(name)}**! This title does not allow multiple purchases. If you believe this is a mistake, contact a server admin.",
+                f"{HMM_EMOTE} Already Owned",
+                f"You already own **{mention(name)}**, and this title can only be bought once. If you think this is a mistake, contact a server admin.",
             )
 
         timestamp = int(time.mktime(datetime.datetime.now().timetuple()))
@@ -341,10 +342,10 @@ class ConfirmPurchaseView(discord.ui.View):
         else:
             xp = int(cost * SIGILS_TO_XP_RATIO)
         embed = discord.Embed(
-            title=f"{HAPPY_EMOTE} Successful Purchase",
+            title=f"{HAPPY_EMOTE} Purchase Complete",
             description=(
-                f"Congratulations! You have paid {currency_display} **{cost:,}** and now own **{mention(name)}**. "
-                f"\n> {CONFUSED_EMOTE} You have also earned **`{xp:,}` XP** from this purchase!"
+                f"Congratulations! You paid {currency_display} **{cost:,}** and now own **{mention(name)}**."
+                f"\n> {CONFUSED_EMOTE} You also earned **`{xp:,}` XP** from this purchase!"
             ),
             color=discord.Color.green(),
         )
@@ -356,14 +357,12 @@ class ConfirmPurchaseView(discord.ui.View):
         )
         await save_link(interaction, link, name, timestamp)
 
-    @discord.ui.button(label="Purchase Item", style=discord.ButtonStyle.green)
+    @discord.ui.button(label="Buy Item", style=discord.ButtonStyle.green)
     async def purchaseItem(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ):
         if interaction.user.id != self.allowed_user_id:
-            await interaction.response.send_message(
-                "You can't perform this action.", ephemeral=True
-            )
+            await interaction.response.send_message(NOT_YOURS, ephemeral=True)
             return
 
         try:
@@ -375,13 +374,13 @@ class ConfirmPurchaseView(discord.ui.View):
         if global_purchase_queue.qsize() > 0:
             embed = discord.Embed(
                 title="Purchase Queued",
-                description=f"Your purchase is in queue. Please wait while we validate your purchase {LOADING_EMOTE}",
+                description=f"Your purchase is in the queue. Please wait while I check it {LOADING_EMOTE}",
                 color=discord.Color.orange(),
             )
         else:
             embed = discord.Embed(
                 title="Processing Purchase",
-                description=f"Validating your purchase {LOADING_EMOTE}",
+                description=f"Checking your purchase {LOADING_EMOTE}",
                 color=discord.Color.gold(),
             )
         await interaction.edit_original_response(embed=embed)
@@ -397,9 +396,7 @@ class ConfirmPurchaseView(discord.ui.View):
         self, interaction: discord.Interaction, button: discord.ui.Button
     ):
         if interaction.user.id != self.allowed_user_id:
-            await interaction.response.send_message(
-                "You can't perform this action.", ephemeral=True
-            )
+            await interaction.response.send_message(NOT_YOURS, ephemeral=True)
             return
         await interaction.message.delete()
 
@@ -420,10 +417,8 @@ class Buy(commands.Cog):
             except asyncio.CancelledError:
                 pass
 
-    @app_commands.command(
-        name="buy", description="Purchase an item from the guild shop"
-    )
-    @app_commands.describe(item="The item you wish to purchase")
+    @app_commands.command(name="buy", description="Buy an item from the server shop")
+    @app_commands.describe(item="The item you want to buy")
     @app_commands.autocomplete(item=purchase_autocomplete)
     @app_commands.checks.cooldown(1, 10.0, key=lambda interaction: interaction.user.id)
     async def buy(self, interaction: discord.Interaction, item: str) -> None:
@@ -433,8 +428,8 @@ class Buy(commands.Cog):
         found_item = next((reward for reward in rewards if reward[0] == item), None)
         if found_item is None:
             embed = discord.Embed(
-                title="Error",
-                description=f"{interaction.user.mention}, **{item}** is not a valid item!",
+                title="Item Not Found",
+                description=f"**{item}** isn't in this server's shop. Pick an item from the list that appears as you type.",
                 color=discord.Color.red(),
             )
             await interaction.followup.send(embed=embed, ephemeral=True)
@@ -449,30 +444,17 @@ class Buy(commands.Cog):
         )
         embed = discord.Embed(
             title=f"{THINK_EMOTE} Confirm Purchase",
-            description=f"Are you sure you want to purchase **{mention(item)}** for {price}?",
+            description=f"Do you want to buy **{mention(item)}** for {price}?",
             color=discord.Color.gold(),
         )
-        embed.set_footer(text="Purchase buttons will timeout in 30 seconds")
+        embed.set_footer(text="These buttons time out in 30 seconds.")
         view = ConfirmPurchaseView(item, interaction.user.id)
         view.message = await interaction.followup.send(embed=embed, view=view)
 
     @buy.error
     async def buy_error(self, interaction: discord.Interaction, error):
-        if isinstance(error, app_commands.CommandOnCooldown):
-            embed = discord.Embed(
-                title="Cooldown",
-                description=f"You're on cooldown. Please try this command again in {error.retry_after:.2f} seconds.",
-                color=discord.Color.red(),
-            )
-            await interaction.response.send_message(embed=embed, ephemeral=True)
-        else:
-            embed = discord.Embed(
-                title="Error",
-                description="An unexpected error occurred. Please try again later.",
-                color=discord.Color.red(),
-            )
-            await interaction.response.send_message(embed=embed, ephemeral=True)
-            raise error
+        """Tells the member about the cooldown, or that the purchase failed."""
+        await failed(interaction, error)
 
 
 async def setup(bot: commands.Bot) -> None:

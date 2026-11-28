@@ -1,10 +1,11 @@
 import asyncio
+import logging
 import random
 import time
 
 import discord
 
-from commands.Events.config import MONEYDANCE_EMOTE, MORA_EMOTE
+from commands.Events.config import MONEYDANCE_EMOTE, MORA_EMOTE, NO_EMOTE
 from commands.Events.helperFunctions import (
     addMora,
     ensure_progression_user,
@@ -13,6 +14,10 @@ from commands.Events.helperFunctions import (
 )
 from commands.Events.quests import update_quest
 from commands.Events.trackData import get_current_track, is_elite_active
+
+TOO_FEW = "Not enough members have chatted here recently for this game."
+NOT_PLAYING = f"{NO_EMOTE} You're not part of this game."
+ALREADY_GUESSED = f"{NO_EMOTE} You've already guessed. You only get one try."
 
 OWNER = 692254240290242601
 ADD_XP = """
@@ -106,8 +111,11 @@ async def delete_soon(message) -> None:
 
 async def report_crash(client, channel, reason) -> None:
     """Tells the channel an event crashed and sends the owner a link to that message."""
-    embed = discord.Embed(description=f"Event crashed: `{reason}`")
-    embed.set_footer(text="Error has been logged and developer has been notified.")
+    logging.error("Event crashed in channel %s: %s", channel.id, reason)
+    embed = discord.Embed(
+        description=f"{NO_EMOTE} This minigame ran into a problem and had to stop."
+    )
+    embed.set_footer(text="The developer has been told about it.")
     message = await channel.send(embed=embed)
     owner = await client.fetch_user(OWNER)
     await owner.send(f"Event crashed: {message.jump_url}")

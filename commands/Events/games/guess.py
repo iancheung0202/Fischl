@@ -5,7 +5,14 @@ import time
 import discord
 
 from commands.Events.config import MEMORY_GAME_EMOJIS, MORA_EMOTE, NO_EMOTE
-from commands.Events.games.common import count, earn, prize, user_and_title
+from commands.Events.games.common import (
+    ALREADY_GUESSED,
+    TOO_FEW,
+    count,
+    earn,
+    prize,
+    user_and_title,
+)
 
 TIMED_OUT = "⏳ This game session has timed out"
 
@@ -58,7 +65,7 @@ class GuessView(discord.ui.View):
         self.reward = reward
         self.won = won
         self.wrong = rules.get("wrong", f"Wrong! {NO_EMOTE}")
-        self.already = rules.get("already", f"{NO_EMOTE} You already guessed!")
+        self.already = rules.get("already", ALREADY_GUESSED)
         self.timed_out = rules.get("timed_out", TIMED_OUT)
         self.barred = rules.get("barred")
         self.barred_text = rules.get("barred_text")
@@ -112,9 +119,7 @@ async def matchThePFP(channel, client):
     reward = await prize(client, channel, 3000, 5000)
     users = await recent_authors(channel, client, 200, 3)
     if len(users) < 3:
-        return await channel.send(
-            embed=refusal("Not enough unique users for the game.")
-        )
+        return await channel.send(embed=refusal(TOO_FEW))
     target = random.choice(users)
     avatar = (target.avatar or target.default_avatar).url
 
@@ -167,12 +172,12 @@ def join_question(guild, members: list) -> tuple:
     mode = random.choice(["earlier", "later", "specific"])
     if mode == "earlier":
         return (
-            f"Which user has been in **{guild.name}** longer?",
+            f"Which member has been in **{guild.name}** longer?",
             min(members, key=lambda member: member.joined_at),
         )
     if mode == "later":
         return (
-            f"Which user is newer in **{guild.name}**?",
+            f"Which member is newer in **{guild.name}**?",
             max(members, key=lambda member: member.joined_at),
         )
     right = random.choice(members)
@@ -183,14 +188,10 @@ async def knowYourMembers(channel, client):
     reward = await prize(client, channel, 3000, 5000)
     writers = await recent_writers(channel, client)
     if len(writers) < 2:
-        return await channel.send(
-            embed=refusal("Not enough unique recent messaging users for the game.")
-        )
+        return await channel.send(embed=refusal(TOO_FEW))
     members = await still_here(channel.guild, writers)
     if len(members) < 2:
-        return await channel.send(
-            embed=refusal("Not enough valid members for the game.")
-        )
+        return await channel.send(embed=refusal(TOO_FEW))
     selected = random.sample(members, 2)
     question, right = join_question(channel.guild, selected)
     joined = "\n".join(
@@ -256,12 +257,12 @@ async def memoryGame(channel, client):
         reward,
         won,
         [(emoji == asked, {"emoji": str(emoji)}) for emoji in emojis],
-        already=f"{NO_EMOTE} You have guessed once already. No second try!",
+        already=ALREADY_GUESSED,
     )
     view.message = await channel.send(
         embed=discord.Embed(
             title="Memory Game",
-            description=f"Now, which of the following emote was in **Column {column}**? **You can only guess once!**\n\nFirst to guess correctly wins {MORA_EMOTE} `{reward}`.",
+            description=f"Now, which of these emotes was in **Column {column}**? **You can only guess once!**\n\nFirst to guess correctly wins {MORA_EMOTE} `{reward}`.",
             color=discord.Color.light_grey(),
         ),
         view=view,

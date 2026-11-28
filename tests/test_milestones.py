@@ -5,6 +5,7 @@ import discord
 import pytest
 
 from commands.Events import config, milestones
+from utils import replies
 
 GUILD = 10
 MORA = config.CURRENCY_INFO["guild_mora"]["emoji"]
@@ -163,7 +164,8 @@ def test_an_unknown_currency_shows_server_mora():
 async def test_no_milestones(store):
     interaction, embed, view = await opened(store)
     interaction.response.defer.assert_awaited_once_with(thinking=True)
-    assert embed.title == "This server has no milestones set up yet."
+    assert embed.title == "No Milestones Yet"
+    assert embed.description == "An admin can add the first one with **Add Milestone**."
     assert embed.footer.text == "Page 1 of 1"
     assert labels(view) == [
         "Add Milestone",
@@ -281,7 +283,10 @@ async def test_filtering_by_a_currency_nobody_uses(store):
     await menu.callback(interaction)
     edited = interaction.response.edit_message.await_args.kwargs
     sigil = config.CURRENCY_INFO["global_sigils"]["emoji"]
-    assert edited["embed"].title == f"No milestones found for {sigil}."
+    assert edited["embed"].title == "No Milestones Found"
+    assert edited["embed"].description == (
+        f"No milestone uses {sigil}. Pick another currency in the filter."
+    )
     assert edited["view"].currency_filter == "global_sigils"
     assert child(edited["view"], milestones.MilestoneSort).options[1].default
     menu._values = ["All currencies"]
@@ -299,7 +304,7 @@ async def test_only_the_author_may_press(store):
     stranger = press(SimpleNamespace(id=99, guild_permissions=SimpleNamespace()))
     assert await view.interaction_check(stranger) is False
     stranger.response.send_message.assert_awaited_once_with(
-        f"{NO} You are not the author of this command", ephemeral=True
+        replies.NOT_YOURS, ephemeral=True
     )
 
 
@@ -353,7 +358,8 @@ async def test_a_title_milestone_and_a_missing_one(store):
     interaction = press()
     await menu.callback(interaction)
     interaction.response.send_message.assert_awaited_once_with(
-        f"{NO} Milestone not found.", ephemeral=True
+        f"{NO} That milestone no longer exists. Run `/milestones` again.",
+        ephemeral=True,
     )
 
 
@@ -386,7 +392,7 @@ async def test_adding_fails_when_nothing_was_stored(store, monkeypatch):
     interaction = press()
     await child(view, milestones.MilestoneAddButton).callback(interaction)
     interaction.response.send_message.assert_awaited_once_with(
-        f"{NO} Failed to create milestone.", ephemeral=True
+        f"{NO} I couldn't create the milestone. Please try again.", ephemeral=True
     )
 
 
@@ -423,7 +429,8 @@ async def test_a_bad_threshold_is_turned_down(store, text):
     interaction, _ = await submit(view, "threshold", text)
     sent = interaction.response.send_message.await_args.kwargs
     assert (
-        sent["embed"].description == f"{NO} Threshold must be a valid positive integer."
+        sent["embed"].description
+        == f"{NO} The threshold must be a whole number above zero."
     )
     assert sent["embed"].color == discord.Color.red() and sent["ephemeral"] is True
     assert store.calls == [] and store.rows[0][2] == 5
@@ -443,7 +450,7 @@ async def test_a_new_threshold_rechecks_holders(store):
     assert edited["embed"].fields[0].value == f"{MORA} `2,500`"
     assert edited["view"].parent_message is None
     interaction.followup.send.assert_awaited_once_with(
-        f"{config.YES_EMOTE} Milestone rechecked: awarded to 2 member(s) and removed from 3 member(s) who no longer qualify.",
+        f"{config.YES_EMOTE} I rechecked the milestone: awarded to 2 member(s) and removed from 3 member(s) who no longer qualify.",
         ephemeral=True,
     )
 
@@ -466,15 +473,15 @@ async def test_a_failed_recheck_notice_is_ignored(store):
     )
     await submit(view, "threshold", "9", interaction)
     assert interaction.followup.send.await_args.args == (
-        f"{config.YES_EMOTE} Milestone rechecked: removed from 1 member(s) who no longer qualify.",
+        f"{config.YES_EMOTE} I rechecked the milestone: removed from 1 member(s) who no longer qualify.",
     )
 
 
 @pytest.mark.parametrize(
     "text, reason",
     [
-        ("  ", "Name cannot be empty."),
-        ("501", "That role ID doesn't exist in this server!"),
+        ("  ", "The name can't be empty."),
+        ("501", "There is no role with that ID in this server."),
     ],
 )
 async def test_a_bad_name_is_turned_down(store, text, reason):
@@ -553,20 +560,20 @@ async def test_deleting_asks_first_then_takes_it_from_everyone(store):
     await child(view, milestones.DeleteMilestoneButton).callback(ask)
     sent = ask.response.send_message.await_args.kwargs
     assert sent["embed"].description == (
-        "Are you sure you want to delete this milestone? This cannot be undone."
+        "Delete this milestone and take it from every member who earned it? This can't be undone."
     )
     assert sent["embed"].color == discord.Color.red() and sent["ephemeral"] is True
     confirm = sent["view"]
     assert confirm.timeout == 30
     assert [(b.label, b.style) for b in confirm.children] == [
-        ("Yes", discord.ButtonStyle.danger)
+        ("Delete", discord.ButtonStyle.danger)
     ]
     interaction = press()
     await confirm.confirm_delete.callback(interaction)
     assert [row[1] for row in store.rows] == ["Sage"]
     assert store.calls == [("revoke", "Hero")]
     interaction.response.edit_message.assert_awaited_once_with(
-        content=f"{config.YES_EMOTE} Milestone has been deleted. Removed it from 4 member(s) who had it.",
+        content=f"{config.YES_EMOTE} I deleted the milestone. I also took it from 4 member(s) who had it.",
         embed=None,
         view=None,
     )
@@ -585,7 +592,7 @@ async def test_deleting_when_nobody_held_it_and_the_list_is_gone(store):
     confirm = ask.response.send_message.await_args.kwargs["view"]
     await confirm.confirm_delete.callback(interaction)
     interaction.response.edit_message.assert_awaited_once_with(
-        content=f"{config.YES_EMOTE} Milestone has been deleted.", embed=None, view=None
+        content=f"{config.YES_EMOTE} I deleted the milestone.", embed=None, view=None
     )
 
 
@@ -595,11 +602,11 @@ async def test_an_unfinished_milestone_cannot_be_left(store):
     interaction = press()
     await child(view, milestones.BackToMilestonesButton).callback(interaction)
     sent = interaction.response.send_message.await_args.kwargs
-    assert sent["embed"].title == "Cannot return to milestones yet"
+    assert sent["embed"].title == "This Milestone Isn't Finished Yet"
     assert sent["embed"].description == (
-        f"{NO} Reward title/role ID is required\n"
-        f"{NO} Threshold must be a positive number\n"
-        f"{NO} Currency type is invalid"
+        f"{NO} Set a reward title or role ID.\n"
+        f"{NO} Set a threshold above zero.\n"
+        f"{NO} Choose a currency."
     )
     assert sent["embed"].color == discord.Color.red() and sent["ephemeral"] is True
     assert store.calls == []
@@ -620,7 +627,7 @@ async def test_going_back_fills_the_description_and_rechecks(store):
     assert edited["embed"].title == "Mondstadt's Server Milestones"
     assert edited["view"].message == "message"
     interaction.followup.send.assert_awaited_once_with(
-        f"{config.YES_EMOTE} Milestone saved and awarded to 1 existing qualifying member(s).",
+        f"{config.YES_EMOTE} I saved the milestone: awarded to 1 member(s) who already qualify.",
         ephemeral=True,
     )
 
@@ -633,6 +640,6 @@ async def test_going_back_from_a_deleted_milestone_shows_the_list(store):
     await child(view, milestones.BackToMilestonesButton).callback(interaction)
     assert store.calls == []
     assert interaction.response.edit_message.await_args.kwargs["embed"].title == (
-        "This server has no milestones set up yet."
+        "No Milestones Yet"
     )
     interaction.followup.send.assert_not_awaited()

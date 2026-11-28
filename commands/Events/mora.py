@@ -90,7 +90,9 @@ from commands.Events.quests import (
 from commands.Events.seasons import get_current_season
 from commands.Events.shop import is_role
 from commands.Events.trackData import get_current_track, is_elite_active
+from commands.Utility.database import HOME, register_in
 from utils.commands import SlashCommand
+from utils.replies import NOT_YOURS
 
 FIXSTREAK_OWNER_ID = 692254240290242601
 STREAK_RESTORE_COST_PER_DAY = 10000
@@ -425,7 +427,7 @@ async def quests_embed(client, member: discord.Member, channel_id: int, custom_c
         description="\n".join(lines),
         color=custom_color or discord.Color.green(),
     )
-    embed.set_footer(text="Tip: Quests reset at the same time chests do")
+    embed.set_footer(text="Tip: Quests reset at the same time chests do.")
     return embed
 
 
@@ -493,7 +495,7 @@ async def settings_embed(pool, member: discord.Member, channel, custom_color):
     )
     embed = discord.Embed(
         title=f"{member.display_name}'s Settings in {guild.name}",
-        description="A feature works only when both **you** and a **channel** both have it enabled.",
+        description="A feature works only when both **you** and the **channel** have it enabled.",
         color=custom_color or discord.Color.blurple(),
     )
     embed.add_field(
@@ -542,16 +544,16 @@ class RestoreStreakModal(discord.ui.Modal, title="Restore Your Streak"):
         raw = str(self.days.value).strip().replace(",", "")
         if not raw.isdigit():
             return await interaction.response.send_message(
-                f"{NO_EMOTE} Please enter a whole number!", ephemeral=True
+                f"{NO_EMOTE} Enter a whole number of days.", ephemeral=True
             )
         restored = int(raw)
         if restored <= 0:
             return await interaction.response.send_message(
-                f"{NO_EMOTE} You need to restore at least `1` day!", ephemeral=True
+                f"{NO_EMOTE} You need to restore at least `1` day.", ephemeral=True
             )
         if restored > self.max_restorable:
             return await interaction.response.send_message(
-                f"{NO_EMOTE} You can only restore up to {days(self.max_restorable)}!",
+                f"{NO_EMOTE} You can restore up to {days(self.max_restorable)}.",
                 ephemeral=True,
             )
 
@@ -559,7 +561,7 @@ class RestoreStreakModal(discord.ui.Modal, title="Restore Your Streak"):
         balance = await get_guild_mora(pool, self.user_id, self.guild_id)
         short = (
             f"{NO_EMOTE} Restoring {days(restored)} costs {MORA_EMOTE} `{cost:,}`, "
-            f"but you only have {MORA_EMOTE} `{int(balance):,}`!"
+            f"but you only have {MORA_EMOTE} `{int(balance):,}`."
         )
         if balance < cost:
             return await interaction.response.send_message(short, ephemeral=True)
@@ -569,7 +571,7 @@ class RestoreStreakModal(discord.ui.Modal, title="Restore Your Streak"):
         )
         if not broken or longest <= current:
             return await interaction.response.send_message(
-                f"{NO_EMOTE} Your streak isn't broken anymore, there's nothing to restore!",
+                f"{NO_EMOTE} Your streak isn't broken anymore, so there's nothing to restore.",
                 ephemeral=True,
             )
 
@@ -590,7 +592,7 @@ class RestoreStreakModal(discord.ui.Modal, title="Restore Your Streak"):
         )
 
         embed = discord.Embed(
-            title=f"{YES_EMOTE} Streak Restored!",
+            title=f"{YES_EMOTE} Streak Restored",
             description=(
                 f"{EMOTE_STREAK} **New Streak:** {days(streak)}\n"
                 f"{EMOTE_MAX_STREAK} **Max Streak:** {days(longest)}\n"
@@ -628,9 +630,7 @@ class RestoreStreakView(discord.ui.View):
         self, interaction: discord.Interaction, button: discord.ui.Button
     ):
         if interaction.user.id != self.user_id:
-            await interaction.response.send_message(
-                "You can't use this button!", ephemeral=True
-            )
+            await interaction.response.send_message(NOT_YOURS, ephemeral=True)
             return
         await interaction.response.send_modal(RestoreStreakModal(self))
 
@@ -659,9 +659,7 @@ class ToggleView(discord.ui.View):
             or interaction.data.get("custom_id") == self.purchase_button.custom_id
         ):
             return True
-        await interaction.response.send_message(
-            "You can't use this button!", ephemeral=True
-        )
+        await interaction.response.send_message(NOT_YOURS, ephemeral=True)
         return False
 
     async def on_timeout(self) -> None:
@@ -705,7 +703,8 @@ class ToggleView(discord.ui.View):
         )
         if not result:
             await interaction.followup.send(
-                "No data available! Start playing to see your stats.", ephemeral=True
+                f"{NO_EMOTE} There are no stats to show yet. Win a minigame or claim a chest first.",
+                ephemeral=True,
             )
             return
 
@@ -817,7 +816,7 @@ class ToggleView(discord.ui.View):
         )
         await self.show(interaction, "settings", embed)
         await interaction.followup.send(
-            f"{YES_EMOTE} {label} is now **{'disabled' if off else 'enabled'}**!",
+            f"{YES_EMOTE} {label} is now **{'disabled' if off else 'enabled'}**.",
             ephemeral=True,
         )
 
@@ -871,7 +870,7 @@ class ToggleView(discord.ui.View):
         if self.state == "domain" and not own:
             self.select = self.locked_select(
                 f"Viewing {KINGDOM_NAME} (Read Only)",
-                "Only the owner can upgrade",
+                "Only the owner can upgrade.",
                 "kingdom_upgrade_select_disabled",
             )
         elif self.state == "domain":
@@ -885,12 +884,12 @@ class ToggleView(discord.ui.View):
         elif self.state == "settings" and not own:
             self.select = self.locked_select(
                 "Viewing Settings (Read Only)",
-                "Only the owner can edit",
+                "Only the owner can edit.",
                 "settings_select_disabled",
             )
         elif self.state == "settings":
             self.select = Select(
-                placeholder="Select a setting to modify...",
+                placeholder="Choose a setting to turn on or off...",
                 options=[
                     discord.SelectOption(label=name, value=key)
                     for key, (_, name, _) in SETTINGS.items()
@@ -926,7 +925,7 @@ def inventory_text(items: list) -> str:
         for name, (count, since) in groups[pinned].items()
     ]
     if not lines:
-        return f"No {SlashCommand('shop')} items purchased yet"
+        return f"Nothing bought yet. Browse the {SlashCommand('shop')} and buy with {SlashCommand('buy')}."
 
     text, shown = "", 0
     for line in lines:
@@ -947,7 +946,7 @@ def milestones_text(milestones: list, items: list) -> str:
         key=lambda milestone: milestone[2],
     )
     if not reached:
-        return f"No {SlashCommand('milestones')} earned yet"
+        return f"No {SlashCommand('milestones')} earned yet. Keep earning {CURRENCY_NAME} to reach one."
     return "".join(
         f"- {f'<@&{reward}>' if is_role(reward) else reward} - *Earned at {MORA_EMOTE} `{threshold:,}` <t:{earned[reward]}:R>*\n"
         for _, reward, threshold, *_ in reached
@@ -973,9 +972,9 @@ class Mora(commands.Cog):
         self.bot = bot
 
     @app_commands.command(
-        name=BALANCE_COMMAND, description=f"Check a user's {CURRENCY_NAME} inventory"
+        name=BALANCE_COMMAND, description=f"Check a member's {CURRENCY_NAME} inventory"
     )
-    @app_commands.describe(user="Specify any user other than yourself if needed")
+    @app_commands.describe(user="The member to look at (yourself if left empty)")
     async def mora(self, interaction: discord.Interaction, user: discord.Member = None):
         await interaction.response.defer(thinking=True)
         user = user or interaction.user
@@ -1025,11 +1024,11 @@ class Mora(commands.Cog):
 
         items = await get_user_inventory(pool, user.id, guild.id)
         embed.add_field(
-            name="Guild Inventory", value=inventory_text(items), inline=False
+            name="Server Inventory", value=inventory_text(items), inline=False
         )
         milestones = await get_milestones_list(pool, guild.id)
         embed.add_field(
-            name="Guild Milestones",
+            name="Server Milestones",
             value=milestones_text(milestones, items),
             inline=False,
         )
@@ -1083,16 +1082,16 @@ class Mora(commands.Cog):
         view.message = await interaction.followup.send(embed=embed, view=view)
         if not customized:
             await interaction.followup.send(
-                f"💡 Tip: Customize your inventory however you like (custom background, profile frame, titles) with {SlashCommand('customize')}!",
+                f"💡 Tip: Give your inventory a custom background, profile frame and titles with {SlashCommand('customize')}.",
                 ephemeral=True,
             )
 
     @app_commands.command(
-        name="gift", description=f"Gift {CURRENCY_NAME} to another user"
+        name="gift", description=f"Gift {CURRENCY_NAME} to another member"
     )
     @app_commands.describe(
-        user=f"User to gift {CURRENCY_NAME} to",
-        amount=f"Amount of {CURRENCY_NAME} to gift",
+        user=f"The member to gift {CURRENCY_NAME} to",
+        amount=f"The amount of {CURRENCY_NAME} to gift (tax is added on top)",
     )
     async def gift(
         self, interaction: discord.Interaction, user: discord.Member, amount: int
@@ -1105,15 +1104,15 @@ class Mora(commands.Cog):
         stats = await get_user_stats(pool, guild_id, donor.id)
         problem = None
         if stats.get("gift_tax") is None:
-            problem = "⏳ You haven't unlocked gifting for this season yet. Unlock it at Tier `5` in the free track!"
+            problem = f"{NO_EMOTE} You haven't unlocked gifting this season yet. It unlocks at Tier `5` of the Free Track."
         elif amount <= 0:
-            problem = f"{NO_EMOTE} Amount must be positive and non-zero!"
+            problem = f"{NO_EMOTE} The amount must be more than zero."
         elif amount < 100:
-            problem = f"{NO_EMOTE} The minimum amount to gift is {MORA_EMOTE} `100`!"
+            problem = f"{NO_EMOTE} The smallest gift is {MORA_EMOTE} `100`."
         elif donor == user:
-            problem = f"{NO_EMOTE} You can't gift {MORA_EMOTE} to yourself!"
+            problem = f"{NO_EMOTE} You can't gift {MORA_EMOTE} to yourself."
         elif user.bot:
-            problem = f"{NO_EMOTE} Why would you waste your {MORA_EMOTE} on a non-human being?"
+            problem = f"{NO_EMOTE} You can't gift {MORA_EMOTE} to a bot."
         if problem:
             return await interaction.followup.send(problem)
 
@@ -1126,7 +1125,7 @@ class Mora(commands.Cog):
             pool, donor.id, total_cost, channel_id, guild_id, client
         ):
             return await interaction.followup.send(
-                f"You need {MORA_EMOTE} `{total_cost}` ({amount} + {tax_rate}% tax) to make this gift! \n-# You currently only have {MORA_EMOTE} `{donor_mora}`."
+                f"{NO_EMOTE} This gift costs {MORA_EMOTE} `{total_cost:,}` ({MORA_EMOTE} `{amount:,}` plus {tax_rate}% tax), but you only have {MORA_EMOTE} `{int(donor_mora):,}`."
             )
 
         await addMora(
@@ -1140,15 +1139,15 @@ class Mora(commands.Cog):
             title="<a:2_star:1366158196213022800> Gift Sent",
             description=(
                 f"**Sender:** {donor.mention}\n"
-                f"**Total Deducted:** {MORA_EMOTE} `{total_cost:,}`\n"
-                f"-# Fischl also collected {MORA_EMOTE} `{tax:,}` ({tax_rate}%) in taxes\n\n"
+                f"**Paid:** {MORA_EMOTE} `{total_cost:,}`\n"
+                f"-# Gift {MORA_EMOTE} `{amount:,}` + {tax_rate}% gift tax {MORA_EMOTE} `{tax:,}`\n\n"
                 f"**Recipient:** {user.mention}\n"
-                f"**Total Received:** {MORA_EMOTE} `{amount:,}`"
+                f"**Received:** {MORA_EMOTE} `{amount:,}`"
             ),
             color=0x2ECC71,
         )
         embed.set_footer(
-            text="Sharing is caring! You just made your friend's day a little brighter!"
+            text="Sharing is caring! You just made someone's day a little brighter!"
         )
         await interaction.followup.send(
             content=f"{user.mention} has been blessed by {donor.mention}! <a:2_star:1366158196213022800>",
@@ -1197,10 +1196,10 @@ class Mora(commands.Cog):
         if not broken or restorable == 0:
             return await interaction.followup.send(embed=embed)
         embed.add_field(
-            name="💔 Streak Broken!",
+            name="💔 Streak Broken",
             value=(
                 f"You can restore up to {days(restorable)} "
-                f"back towards your max streak.\n"
+                f"towards your max streak.\n"
                 f"-# Costs {MORA_EMOTE} `{STREAK_RESTORE_COST_PER_DAY:,}` per day restored."
             ),
             inline=False,
@@ -1209,13 +1208,14 @@ class Mora(commands.Cog):
         view.message = await interaction.followup.send(embed=embed, view=view)
 
     @app_commands.command(
-        name="fixstreak", description="[Owner Only] Manually fix a user's chest streak"
+        name="fixstreak", description="Fix a member's chest streak by hand"
     )
+    @app_commands.guilds(HOME)
     @app_commands.describe(
-        user="The user whose streak to fix",
+        user="The member whose streak to fix",
         new_streak="The new current streak to set",
         new_max_streak="The new max streak to set",
-        mora_to_deduct=f"Optional amount of {CURRENCY_NAME} to deduct from the user",
+        mora_to_deduct=f"Optional amount of {CURRENCY_NAME} to deduct from the member",
     )
     async def fixstreak(
         self,
@@ -1226,24 +1226,26 @@ class Mora(commands.Cog):
         mora_to_deduct: int = None,
     ):
         if interaction.user.id != FIXSTREAK_OWNER_ID:
-            return
+            return await interaction.response.send_message(
+                f"{NO_EMOTE} Only the bot owner can use this command.", ephemeral=True
+            )
         await interaction.response.defer(ephemeral=True)
         pool, guild_id = interaction.client.pool, interaction.guild.id
 
         if new_streak < 0 or new_max_streak < 0:
             return await interaction.followup.send(
-                f"{NO_EMOTE} Streak values can't be negative!", ephemeral=True
+                f"{NO_EMOTE} Streak values can't be negative.", ephemeral=True
             )
         if mora_to_deduct is not None and mora_to_deduct < 0:
             return await interaction.followup.send(
-                f"{NO_EMOTE} Mora to deduct can't be negative!", ephemeral=True
+                f"{NO_EMOTE} The Mora to deduct can't be negative.", ephemeral=True
             )
         if mora_to_deduct:
             balance = await get_guild_mora(pool, user.id, guild_id)
             if balance < mora_to_deduct:
                 return await interaction.followup.send(
                     f"{NO_EMOTE} {user.mention} only has {MORA_EMOTE} `{int(balance):,}`, "
-                    f"can't deduct {MORA_EMOTE} `{mora_to_deduct:,}`!",
+                    f"so I can't deduct {MORA_EMOTE} `{mora_to_deduct:,}`.",
                     ephemeral=True,
                 )
             await addMora(
@@ -1267,7 +1269,7 @@ class Mora(commands.Cog):
         embed = discord.Embed(
             title=f"{YES_EMOTE} Streak Fixed",
             description=(
-                f"**User:** {user.mention}\n"
+                f"**Member:** {user.mention}\n"
                 f"{EMOTE_STREAK} **New Streak:** {days(new_streak)}\n"
                 f"{EMOTE_MAX_STREAK} **New Max Streak:** {days(new_max_streak)}{deducted}"
             ),
@@ -1278,3 +1280,4 @@ class Mora(commands.Cog):
 
 async def setup(bot: commands.Bot) -> None:
     await bot.add_cog(Mora(bot))
+    await register_in(bot, HOME)

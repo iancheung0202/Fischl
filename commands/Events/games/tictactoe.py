@@ -2,8 +2,8 @@ import time
 
 import discord
 
-from commands.Events.config import CIRCLE_EMOJI, CROSS_EMOJI, MORA_EMOTE
-from commands.Events.games.common import count, earn, prize, took_part
+from commands.Events.config import CIRCLE_EMOJI, CROSS_EMOJI, MORA_EMOTE, NO_EMOTE
+from commands.Events.games.common import NOT_PLAYING, count, earn, prize, took_part
 from commands.Events.games.guess import recent_authors
 
 LINES = (
@@ -26,7 +26,7 @@ class TicTacTokButton(discord.ui.Button):
         if interaction.user.id != view.current_player:
             mine = interaction.user.id in view.players
             return await interaction.response.send_message(
-                "It's not your turn!" if mine else "You are not part of this game!",
+                f"{NO_EMOTE} It's not your turn." if mine else NOT_PLAYING,
                 ephemeral=True,
             )
         self.disabled = True
@@ -75,7 +75,7 @@ class TicTacTokView(discord.ui.View):
             for uid, member in self.players.items()
         )
         embed = discord.Embed(
-            title="Tik Tac Tok",
+            title="Tic Tac Tok",
             description=f"First to match 3 symbols in a line wins {MORA_EMOTE} `{self.reward}`.\n\n{listed}",
             color=discord.Color.blurple(),
         )
@@ -109,7 +109,7 @@ class TicTacTokView(discord.ui.View):
         text, earned = await earn(client, channel, winner, self.reward)
         await self.close(
             interaction,
-            f"🎉 <@{winner}> won the Tik Tac Tok match and earned {MORA_EMOTE} `{text}`!",
+            f"🎉 <@{winner}> won the Tic Tac Tok match and earned {MORA_EMOTE} `{text}`!",
         )
         await count(client, channel, winner, earned, self.start_time, duel=True)
 

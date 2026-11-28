@@ -31,9 +31,11 @@ async def test_maths_pays_the_first_right_answer_once(client):
     wrong = next(i for i, child in enumerate(game.view.children) if not child.right)
 
     missed = await press(client, game, 5, index=wrong)
-    assert missed.said == ["That is incorrect!"]
+    assert missed.said == ["Wrong! <:no:1036810470860013639>"]
     again = await press(client, game, 5, index=right)
-    assert again.said == ["You have already guessed!"]
+    assert again.said == [
+        "<:no:1036810470860013639> You've already guessed. You only get one try."
+    ]
 
     await asyncio.gather(
         press(client, game, 6, index=right), press(client, game, 7, index=right)
@@ -79,11 +81,13 @@ async def test_tictactoe_turns_win_and_payment(client):
     await tictactoe.ticTacTok(channel, client)
     game = channel.last
     assert game.content.endswith("<@5>'s turn!")
-    assert game.embed.title == "Tik Tac Tok"
+    assert game.embed.title == "Tic Tac Tok"
 
-    assert (await press(client, game, 6, index=0)).said == ["It's not your turn!"]
+    assert (await press(client, game, 6, index=0)).said == [
+        "<:no:1036810470860013639> It's not your turn."
+    ]
     assert (await press(client, game, 9, index=0)).said == [
-        "You are not part of this game!"
+        "<:no:1036810470860013639> You're not part of this game."
     ]
     for player, square in ((5, 0), (6, 3), (5, 1), (6, 4)):
         await press(client, game, player, index=square)
@@ -91,7 +95,7 @@ async def test_tictactoe_turns_win_and_payment(client):
     await asyncio.gather(
         press(client, game, 5, index=2), press(client, game, 5, index=8)
     )
-    assert game.content.startswith("🎉 <@5> won the Tik Tac Tok match")
+    assert game.content.startswith("🎉 <@5> won the Tic Tac Tok match")
     assert await mora(client.pool) == {5: game.view.reward}
     styles = [child.style for child in game.view.children]
     assert styles[:3] == [discord.ButtonStyle.success] * 3
@@ -130,7 +134,7 @@ async def test_boss_pays_every_attacker_with_the_bonuses(client, monkeypatch):
     await asyncio.gather(*(press(client, game, 6, label="Attack!") for _ in range(30)))
     assert view.current_hp == 0 and view.total_damage == 3000
     late = await press(client, game, 7, label="Attack!")
-    assert late.said == ["The boss is already defeated!"]
+    assert late.said == ["<:no:1036810470860013639> The boss is already defeated."]
     assert "BOSS DEFEATED" in game.embed.description
     assert view.attack.disabled
 
@@ -161,7 +165,7 @@ async def test_pfp_needs_three_recent_members(client):
     channel = Channel([member(5), member(6), member(5)])
     await guess.matchThePFP(channel, client)
     assert channel.texts() == [
-        f"{guess.NO_EMOTE} Not enough unique users for the game."
+        f"{guess.NO_EMOTE} Not enough members have chatted here recently for this game."
     ]
 
 
@@ -178,14 +182,14 @@ async def test_pfp_tells_members_with_one_name_apart(client, monkeypatch):
     missed = await press(client, game, 8, index=0)
     assert missed.said == [f"Wrong! {guess.NO_EMOTE}"]
     assert (await press(client, game, 8, index=1)).said == [
-        f"{guess.NO_EMOTE} You already guessed!"
+        f"{guess.NO_EMOTE} You've already guessed. You only get one try."
     ]
     await press(client, game, 9, index=1)
     assert await mora(client.pool) == {9: game.view.reward}
     assert game.embed.description.startswith("<@9> ")
     assert "guessed **Twin** correctly" in game.embed.description
     assert (await press(client, game, 10, index=1)).said == [
-        f"{guess.NO_EMOTE} You already guessed!"
+        f"{guess.NO_EMOTE} You've already guessed. You only get one try."
     ]
     assert await mora(client.pool) == {9: game.view.reward}
 
@@ -211,7 +215,7 @@ async def test_know_your_members_asks_about_join_dates(client, monkeypatch):
     channel.guild.fetch_member = fetch
     await guess.knowYourMembers(channel, client)
     assert channel.texts() == [
-        f"{guess.NO_EMOTE} Not enough valid members for the game."
+        f"{guess.NO_EMOTE} Not enough members have chatted here recently for this game."
     ]
 
     def joined(uid):
@@ -226,7 +230,7 @@ async def test_know_your_members_asks_about_join_dates(client, monkeypatch):
     await guess.knowYourMembers(channel, client)
     game = channel.last
     assert game.embed.description.startswith(
-        "Which user has been in **Server** longer?"
+        "Which member has been in **Server** longer?"
     )
     right = next(child for child in game.view.children if child.right)
     assert right.label == "member5"
@@ -238,7 +242,7 @@ async def test_know_your_members_asks_about_join_dates(client, monkeypatch):
 async def test_know_your_members_needs_two_writers(client):
     channel = Channel([member(5)])
     await guess.knowYourMembers(channel, client)
-    assert "Not enough unique recent messaging users" in channel.texts()[0]
+    assert "Not enough members have chatted here recently" in channel.texts()[0]
 
 
 async def test_memory_game_hides_the_emotes_then_asks(client, monkeypatch):
@@ -281,9 +285,11 @@ async def test_riddle_pays_the_first_right_answer_once(
     assert NAMES[view.answer] in game.embed.description
     wrong = next(label for label in labels if label != view.answer)
 
-    assert (await press(client, game, 5, label=wrong)).said == ["That is incorrect!"]
+    assert (await press(client, game, 5, label=wrong)).said == [
+        "Wrong! <:no:1036810470860013639>"
+    ]
     assert (await press(client, game, 5, label=view.answer)).said == [
-        "You have already answered!"
+        "<:no:1036810470860013639> You've already guessed. You only get one try."
     ]
     await asyncio.gather(
         press(client, game, 6, label=view.answer),
@@ -319,7 +325,7 @@ async def test_riddle_reports_a_sheet_it_cannot_read(client, monkeypatch):
     client.fetch_user = AsyncMock()
     channel = Channel()
     await quiz.genshinEmojiRiddle(channel, client)
-    assert channel.texts() == ["Event crashed: `Failed to fetch minigame data (HTTP 503)`"]  # fmt: skip
+    assert channel.texts() == ["<:no:1036810470860013639> This minigame ran into a problem and had to stop."]  # fmt: skip
     client.fetch_user.return_value.send.assert_awaited_once()
 
 
@@ -437,7 +443,7 @@ async def test_dice_pays_the_closest_and_doubles_an_exact_roll(client, monkeypat
     second = await press(client, game, 5, label="Roll Dice")
     assert "Your total: **7**" in second.said[0].description
     third = await press(client, game, 5, label="Roll Dice")
-    assert third.said == [f"{NO_EMOTE} You've already rolled twice!"]
+    assert third.said == [f"{NO_EMOTE} You've already rolled twice."]
     await press(client, game, 6, label="Roll Dice")
     await press(client, game, 6, label="Roll Dice")
     await press(client, game, 7, label="Roll Dice")

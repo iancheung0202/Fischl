@@ -9,8 +9,8 @@ from commands.Events.games.guess import GuessView
 
 MAX_SUBMISSIONS = 5
 SUBMISSION_WINDOW = 60
-EXPIRED = f"{NO_EMOTE} This game session has expired!"
-SUBMITTED = f"{NO_EMOTE} You've already submitted a phrase!"
+EXPIRED = f"{NO_EMOTE} This game is no longer taking phrases."
+SUBMITTED = f"{NO_EMOTE} You've already submitted a phrase."
 TIMED_OUT = "⌛ This game session has timed out"
 
 
@@ -121,7 +121,7 @@ class WhoSaidItView(discord.ui.View):
             won,
             [(uid == author, {"label": await self.name(uid)}) for uid in authors],
             barred=author,
-            barred_text=f"{NO_EMOTE} Unfortunately, your phrase is chosen, so you are not allowed to guess! Don't spoil the fun!",
+            barred_text=f"{NO_EMOTE} Your phrase was the one chosen, so you can't guess this round.",
             timed_out=TIMED_OUT,
             fast_win=False,
         )

@@ -1,8 +1,20 @@
+import importlib.util
+import os
+
 import discord
 
 try:
     from utils.commands import SlashCommand
+    from utils.replies import NO, YES
 except ImportError:
+    # The website loads this file by path and has its own `utils` package.
+    _path = os.path.join(
+        os.path.dirname(__file__), os.pardir, os.pardir, "utils", "replies.py"
+    )
+    _spec = importlib.util.spec_from_file_location("fischl_replies", _path)
+    _replies = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(_replies)
+    NO, YES = _replies.NO, _replies.YES
 
     class SlashCommand:
         def __init__(self, name):
@@ -18,8 +30,8 @@ MORA_EMOTE = "<:MORA:1364030973611610205>"
 SIGIL_CURRENCY_NAME = "Sigils"
 SIGIL_EMOTE = "<a:sigils:1402736987902967850>"
 
-YES_EMOTE = "<:yes:1036811164891480194>"
-NO_EMOTE = "<:no:1036810470860013639>"
+YES_EMOTE = YES
+NO_EMOTE = NO
 YES_EMOTE_2 = "<:BunnyYes:1224838535979204748>"
 NO_EMOTE_2 = "<:BunnyNo:1224838553218060349>"
 RESOLVED_EMOTE = "<:resolved:1364813186028797984>"
@@ -99,16 +111,16 @@ SHOP_SORT_OPTIONS = [
 ]
 SHOP_CURRENCY_FILTERS = [
     ("All currencies", "<:FischlRiot:1335609183885590629>"),
-    (f"Guild {CURRENCY_NAME}", GUILD_MORA_EMOTE),
+    (f"Server {CURRENCY_NAME}", GUILD_MORA_EMOTE),
     (f"Global {CURRENCY_NAME}", GLOBAL_MORA_EMOTE),
-    (f"Guild {SIGIL_CURRENCY_NAME}", GUILD_SIGIL_EMOTE),
+    (f"Server {SIGIL_CURRENCY_NAME}", GUILD_SIGIL_EMOTE),
     (f"Global {SIGIL_CURRENCY_NAME}", GLOBAL_SIGIL_EMOTE),
 ]
 CURRENCY_INFO = {
     "guild_mora": {
         "emoji": GUILD_MORA_EMOTE,
-        "label": f"Guild {CURRENCY_NAME}",
-        "filter_label": f"Guild {CURRENCY_NAME}",
+        "label": f"Server {CURRENCY_NAME}",
+        "filter_label": f"Server {CURRENCY_NAME}",
     },
     "global_mora": {
         "emoji": GLOBAL_MORA_EMOTE,
@@ -117,8 +129,8 @@ CURRENCY_INFO = {
     },
     "guild_sigils": {
         "emoji": GUILD_SIGIL_EMOTE,
-        "label": f"Guild {SIGIL_CURRENCY_NAME}",
-        "filter_label": f"Guild {SIGIL_CURRENCY_NAME}",
+        "label": f"Server {SIGIL_CURRENCY_NAME}",
+        "filter_label": f"Server {SIGIL_CURRENCY_NAME}",
     },
     "global_sigils": {
         "emoji": GLOBAL_SIGIL_EMOTE,
@@ -174,15 +186,15 @@ def build_chest_description(gc: dict = None) -> str:
     spawn_high = spawn_req[1] if len(spawn_req) > 1 else spawn_req[0]
     lines = [
         f"## How the {MORA_CHEST_NAME} Works 🎁",
-        f"{DOT_EMOTE} Earn a chest per day after sending **{spawn_low} to {spawn_high} effortful messages** in minigame channels.",
-        f"{DOT_EMOTE} Messages must be spaced out and not repetitive/spammy.",
+        f"{DOT_EMOTE} Earn one chest per day after sending **{spawn_low} to {spawn_high} effortful messages** in minigame channels.",
+        f"{DOT_EMOTE} Messages must be spaced out and not repetitive.",
         (
             f"{DOT_EMOTE} A chest starts as **{tier_names[0] if tier_names else '?'}**, containing {MORA_EMOTE} `{tier_rewards[0]:,}`."
             if tier_rewards
             else ""
         ),
         f"{DOT_EMOTE} You get a minimum of **{base_upgrades} chances** to upgrade your chest.",
-        f"{DOT_EMOTE} You must claim your chest within **{MORA_CHEST_TIMEOUT // 60} minutes** or it will be wasted.",
+        f"{DOT_EMOTE} You must claim your chest within **{MORA_CHEST_TIMEOUT // 60} minutes** or it is lost.",
         f"{DOT_EMOTE} After claiming, wait until the next **UTC +0 midnight** to earn a new chest.",
         f"### Rewards (Base {CURRENCY_NAME}) 🏆",
     ]
@@ -208,14 +220,14 @@ def build_chest_description(gc: dict = None) -> str:
 
 VIEW_FULL_TRACK = f"| **[View Full Track](https://fischl.app/profile)**"
 TIPS = [
-    "Send effortful messages to earn daily mora chests 📦",
-    f"Reach {SlashCommand('milestones')} to earn titles/roles! Check it out! 💎",
-    f"Use {SlashCommand('customize')} to add a custom inventory background image & pin titles 🌆",
-    f"Hug your favorite person(s) using {SlashCommand('hug')} 🫂",
-    f"Check your inventory with {SlashCommand('mora')} with all your stats 🎉",
+    "Send effortful messages to earn daily Mora chests 📦",
+    f"Reach {SlashCommand('milestones')} to earn titles and roles 💎",
+    f"Use {SlashCommand('customize')} to add a custom inventory background and pin titles 🌆",
+    f"Hug your favorite people with {SlashCommand('hug')} 🫂",
+    f"Check your inventory and all your stats with {SlashCommand('mora')} 🎉",
     f"Use {SlashCommand('gift')} to send Mora to your friends or even strangers! 🎁",
-    f"Get FREE mora & summons via [expeditions](https://fischl.app/profile) 📈",
-    f"Admins can customize using {SlashCommand('events settings')}, {SlashCommand('shop')} and {SlashCommand('milestones')} easily ⚙️**",
+    "Get free Mora and summons from [expeditions](https://fischl.app/profile) 📈",
+    f"Admins can set everything up with {SlashCommand('events settings')}, {SlashCommand('shop')} and {SlashCommand('milestones')} ⚙️",
 ]
 
 KINGDOM_NAME = "Kingdom"
@@ -339,7 +351,7 @@ class PurchaseEliteTrack(discord.ui.Button):
             color=0xFA0AF6,
         )
         embed.set_footer(
-            text="Login with Discord on the website and select a server to get started."
+            text="Log in with Discord on the website and select a server to get started."
         )
         embed.set_thumbnail(
             url="https://media.discordapp.net/attachments/1106727534479032341/1381827880488669327/elite_track.png?ex=6848eeff&is=68479d7f&hm=079b87a3cac4fdcc8c3fd3fbe615bbf1380651da2e5119c748c5e78ffaa2e752&=&format=webp&quality=lossless&width=840&height=840"
@@ -406,14 +418,14 @@ QUEST_DESCRIPTIONS = {
     "gift_mora": "Gift Mora",
     "collect_chests": "Collect chests",
     "earn_big_mora": "Earn 10k+ Mora in one go",
-    "gift_mora_unique": f"{SlashCommand('gift')} Mora to different users",
+    "gift_mora_unique": f"{SlashCommand('gift')} Mora to different members",
     "summon_minigame": f"{SlashCommand('summon')} a minigame",
     "customize_profile": f"{SlashCommand('customize')} your profile",
-    "purchase_items": f"Purchase {SlashCommand('shop')} items with {SlashCommand('buy')}",
+    "purchase_items": f"Buy {SlashCommand('shop')} items with {SlashCommand('buy')}",
     "unlock_drop_packs": "Unlock Mora Drop packs",
     "upgrade_buildings": "Upgrade your Kingdom buildings 🏰",
-    "gift_mora_poorer": f"{SlashCommand('gift')} Mora to users with less Mora",
-    "hug_user": f"{SlashCommand('hug')} other users",
+    "gift_mora_poorer": f"{SlashCommand('gift')} Mora to members with less Mora",
+    "hug_user": f"{SlashCommand('hug')} other members",
     "win_minigames_under_5s": "Win minigames in under 5 seconds",
 }
 QUEST_XP_REWARDS = {"daily": 250, "weekly": 500, "monthly": 1500}
@@ -1896,7 +1908,7 @@ MINIGAME_TITLES = [
     "Grand Auction House",
     "Bank Heist",
     "Simple Math Game",
-    "Tik Tac Tok",
+    "Tic Tac Tok",
 ]  # also present in event.py
 # 1 --> self.minigame_mapping
 # 2 --> letter_to_event = dict(zip(LETTER_LIST, events))

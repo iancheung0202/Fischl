@@ -119,7 +119,7 @@ class RefreshStaffViewCelestial(discord.ui.View):
     ):
         await self.redraw(interaction)
         await interaction.response.send_message(
-            f"{REFRESH} The staff list is successfully refreshed!", ephemeral=True
+            f"{REFRESH} The staff list is refreshed.", ephemeral=True
         )
 
 

@@ -1,6 +1,7 @@
 """Profile card looks: /customize with its preview and confirm step, and /preview for frames."""
 
 import asyncio
+import logging
 import os
 import re
 
@@ -30,6 +31,8 @@ from commands.Events.helperFunctions import (
 )
 from commands.Events.quests import update_quest
 from commands.Events.trackData import is_elite_active
+from utils.commands import SlashCommand
+from utils.replies import NOT_YOURS, WENT_WRONG
 
 PREVIEW_CHANNEL = 1026968305208131645
 CARD_SIZE = (720, 256)
@@ -267,9 +270,7 @@ class ConfirmCustomizationView(discord.ui.View):
     ):
         uid = interaction.user.id
         if uid != self.user_id:
-            return await interaction.response.send_message(
-                f"{NO_EMOTE} You can't confirm this customization!", ephemeral=True
-            )
+            return await interaction.response.send_message(NOT_YOURS, ephemeral=True)
         if self.static_bg_provided:
             remove(f"{INVENTORY_BG_PATH}/{uid}.png")
             try:
@@ -277,9 +278,11 @@ class ConfirmCustomizationView(discord.ui.View):
                     f"{INVENTORY_BG_PATH}/{uid}-temp.png",
                     f"{INVENTORY_BG_PATH}/{uid}.png",
                 )
-            except Exception as e:
+            except Exception:
+                logging.exception("Saving a static background failed")
                 return await interaction.response.send_message(
-                    f"{NO_EMOTE} Failed to save background: {e}", ephemeral=True
+                    f"{NO_EMOTE} I couldn't save your background. Please run {SlashCommand('customize')} again.",
+                    ephemeral=True,
                 )
 
         pool = interaction.client.pool
@@ -294,9 +297,10 @@ class ConfirmCustomizationView(discord.ui.View):
                 os.rename(
                     self.animated_bg_path, f"{ANIMATED_INVENTORY_BG_PATH}/{animated}"
                 )
-            except Exception as e:
+            except Exception:
+                logging.exception("Saving an animated background failed")
                 return await interaction.response.send_message(
-                    f"{NO_EMOTE} Failed to save animated background: {e}",
+                    f"{NO_EMOTE} I couldn't save your animated background. Please run {SlashCommand('customize')} again.",
                     ephemeral=True,
                 )
         await upsert_cosmetics(
@@ -311,20 +315,20 @@ class ConfirmCustomizationView(discord.ui.View):
 
         changes = []
         if self.static_bg_provided:
-            changes.append("static background")
+            changes.append("Static background")
         if self.animated_bg_path:
-            changes.append("animated background upload")
+            changes.append("Animated background")
         if self.profile_frame:
-            changes.append(f"profile frame to **{self.profile_frame.split('.')[0]}**")
+            changes.append(
+                f"Profile frame set to **{self.profile_frame.split('.')[0]}**"
+            )
         if self.font_name:
-            changes.append(f"font to **{self.font_name}**")
-        description = (
-            f"{interaction.user.mention}, your customization has been confirmed!"
-        )
+            changes.append(f"Font set to **{self.font_name}**")
+        description = f"{interaction.user.mention}, your customization is saved."
         if changes:
             description += "\n\nChanges applied:\n- " + "\n- ".join(changes)
         else:
-            description += " (No visual changes were made)"
+            description += " No visual changes were made."
         await update_quest(
             self.user_id,
             self.guild_id,
@@ -334,7 +338,7 @@ class ConfirmCustomizationView(discord.ui.View):
         )
         await interaction.response.edit_message(
             embed=discord.Embed(
-                title=f"{YES_EMOTE} Customization Complete",
+                title=f"{YES_EMOTE} Customization Saved",
                 description=description,
                 color=discord.Color.green(),
             ),
@@ -346,14 +350,12 @@ class ConfirmCustomizationView(discord.ui.View):
         self, interaction: discord.Interaction, button: discord.ui.Button
     ):
         if interaction.user.id != self.user_id:
-            return await interaction.response.send_message(
-                f"{NO_EMOTE} You can't cancel this customization!", ephemeral=True
-            )
+            return await interaction.response.send_message(NOT_YOURS, ephemeral=True)
         self.discard()
         await interaction.response.edit_message(
             embed=discord.Embed(
                 title=f"{NO_EMOTE} Customization Cancelled",
-                description=f"{interaction.user.mention}, no changes were applied.",
+                description=f"{interaction.user.mention}, nothing was changed.",
                 color=discord.Color.red(),
             ),
             view=None,
@@ -370,10 +372,10 @@ class Customize(commands.Cog):
         name="customize", description="Customize your inventory and profile"
     )
     @app_commands.describe(
-        background="Your desired inventory background (auto cropped and scaled to 720x256px)",
-        pin_inventory="Guild inventory reward to pin (displayed next to your name in mini-games)",
-        profile_frame="Your desried inventory profile frame (static or animated)",
-        profile_title="Free Track: Select owned titles from autocomplete; Elite Track: Enter any custom title",
+        background="Your inventory background (cropped and scaled to 720x256px)",
+        pin_inventory="Server inventory item to pin (shown next to your name in minigames)",
+        profile_frame="Your inventory profile frame (static or animated)",
+        profile_title="Free Track: pick a title you own from the list. Elite Track: type any custom title",
         animated_background="Elite Track only: upload a GIF to use as your animated inventory background",
         custom_accent_color="Elite Track only: your custom accent color in hex code (e.g. #ff0000)",
         profile_font="Elite Track only: your profile card font preset",
@@ -400,42 +402,40 @@ class Customize(commands.Cog):
         instant = (custom_accent_color, profile_title, pin_inventory, profile_font)
         previewed = (background, animated_background, profile_frame, profile_font)
         if not any(instant + previewed):
-            return await say(
-                f"{NO_EMOTE} Please specify at least one customization option!"
-            )
+            return await say(f"{NO_EMOTE} Choose at least one option to customize.")
         if background and animated_background:
             return await say(
-                f"{NO_EMOTE} You can't set both a static and animated background at the same time!"
+                f"{NO_EMOTE} You can't set a static and an animated background at the same time. Choose one."
             )
         cosmetics = await cosmetics_of(interaction)
 
         if profile_font:
             if profile_font not in FONT_PRESETS:
                 return await say(
-                    f"{NO_EMOTE} Invalid font preset. Choose one of the available presets."
+                    f"{NO_EMOTE} That font isn't available. Pick one from the list."
                 )
             if profile_font != "Default" and not (
                 await elite(interaction) and cosmetics.get("selected_font_unlocked")
             ):
                 return await say(
-                    f"{NO_EMOTE} You have not unlocked **custom font preset** on the Elite Track!"
+                    f"{NO_EMOTE} You haven't unlocked **custom font presets** on the Elite Track yet."
                 )
 
         if custom_accent_color:
             if not (cosmetics["embed_color"] if cosmetics else False):
                 return await say(
-                    f"{NO_EMOTE} You have not unlocked **custom accent color** on the Elite Track!"
+                    f"{NO_EMOTE} You haven't unlocked a **custom accent color** on the Elite Track yet."
                 )
             hex_color = custom_accent_color.strip().lstrip("#")
             if len(hex_color) != 6:
                 return await say(
-                    f"{NO_EMOTE} Invalid hex format! Use 6-digit hex code (e.g. #ff0000)"
+                    f"{NO_EMOTE} That isn't a hex color. Use a 6-digit code such as `#ff0000`."
                 )
             try:
                 color = int(hex_color, 16)
             except ValueError:
                 return await say(
-                    f"{NO_EMOTE} Invalid hex characters! Use 0-9 and A-F only"
+                    f"{NO_EMOTE} That isn't a hex color. Use only 0-9 and A-F, such as `#ff0000`."
                 )
             await upsert_cosmetics(
                 interaction.client.pool,
@@ -446,7 +446,7 @@ class Customize(commands.Cog):
             await say(
                 embed=discord.Embed(
                     title=f"{YES_EMOTE} Custom Accent Color Updated",
-                    description=f"{interaction.user.mention}, your accent color has been set to `#{hex_color}`!",
+                    description=f"{interaction.user.mention}, your accent color is now `#{hex_color}`.",
                     color=color,
                 )
             )
@@ -484,14 +484,14 @@ class Customize(commands.Cog):
             if unpinned is None:
                 embed = discord.Embed(
                     title=f"{HMM_EMOTE} No Pinned Item",
-                    description=f"{interaction.user.mention}, you don't have any items pinned!",
+                    description=f"{interaction.user.mention}, you don't have an item pinned.",
                     color=discord.Color.blue(),
                 )
             else:
                 await unpin_all_items(*who)
                 embed = discord.Embed(
                     title="📌 Item Unpinned",
-                    description=f"**{mention(unpinned)}** is now unpinned!",
+                    description=f"**{mention(unpinned)}** is now unpinned.",
                     color=discord.Color.green(),
                 )
             await interaction.followup.send(embed=embed)
@@ -500,8 +500,8 @@ class Customize(commands.Cog):
         if not any(item[0] == str(pin_inventory) for item in inventory):
             await interaction.followup.send(
                 embed=discord.Embed(
-                    title=f"{NO_EMOTE} Invalid Item",
-                    description=f"**{mention(pin_inventory)}** isn't in your inventory!",
+                    title=f"{NO_EMOTE} Item Not Owned",
+                    description=f"**{mention(pin_inventory)}** isn't in your inventory. Pick an item from the list.",
                     color=discord.Color.red(),
                 )
             )
@@ -510,7 +510,7 @@ class Customize(commands.Cog):
         await interaction.followup.send(
             embed=discord.Embed(
                 title="📌 Item Pinned",
-                description=f"**{mention(pin_inventory)}** is now pinned! It will appear alongside your name every time you win a game.",
+                description=f"**{mention(pin_inventory)}** is now pinned. It appears next to your name every time you win a minigame.",
                 color=discord.Color.green(),
             )
         )
@@ -528,23 +528,23 @@ class Customize(commands.Cog):
         titles = cosmetics["titles"] if cosmetics else []
         if title_value == "unset":
             chosen, custom = None, None
-            message = "Your title has been unset."
+            message = f"{YES_EMOTE} Your title was removed."
         elif title_value in {entry[0] for entry in titles if len(entry) >= 2}:
             chosen, custom = title_value, None
             name = next(entry[1] for entry in titles if entry[0] == title_value)
-            message = f"Title set to: **{name}**"
+            message = f"{YES_EMOTE} Your title is now **{name}**."
         elif cosmetics.get("selected_custom_title_unlocked") and await is_elite_active(
             pool, uid, gid
         ):
             chosen, custom = None, title_value.strip()
             if not custom:
                 return await interaction.followup.send(
-                    f"{NO_EMOTE} Custom title cannot be empty!", ephemeral=True
+                    f"{NO_EMOTE} A custom title can't be empty.", ephemeral=True
                 )
-            message = f"Custom title set to: **{custom}**"
+            message = f"{YES_EMOTE} Your custom title is now **{custom}**."
         else:
             return await interaction.followup.send(
-                f"{NO_EMOTE} You cannot use custom titles, as you haven't unlocked them on the Elite Track. You can still select owned titles from the autocomplete.",
+                f"{NO_EMOTE} You haven't unlocked custom titles on the Elite Track yet. You can still pick a title you own from the list.",
                 ephemeral=True,
             )
         await upsert_cosmetics(
@@ -579,12 +579,10 @@ class Customize(commands.Cog):
                 elite_active and cosmetics.get("selected_animated_background_unlocked")
             ):
                 return await refuse(
-                    "You have not unlocked **custom animated GIF background** on the Elite Track!"
+                    "You haven't unlocked a **custom animated GIF background** on the Elite Track yet."
                 )
             if not animated_background.filename.lower().endswith(".gif"):
-                return await refuse(
-                    "Animated backgrounds must be uploaded as GIF files!"
-                )
+                return await refuse("An animated background must be a GIF file.")
             animated = f"{ANIMATED_INVENTORY_BG_PATH}/{uid}-temp.gif"
             await process_animated_background_upload(animated_background, animated)
         else:
@@ -593,14 +591,18 @@ class Customize(commands.Cog):
             )
             animated = resolve_animated_background_path(stored)
             if stored and animated is None:
-                return await refuse("Animated background file not found!")
+                return await refuse(
+                    "I couldn't find your animated background. Please upload it again."
+                )
 
         if profile_frame:
             name = profile_frame.split(".")[0]
             if profile_frame not in list(cosmetics.get("frames", [])):
-                return await refuse(f"You don't own **{name}** profile frame!")
+                return await refuse(f"You don't own the **{name}** profile frame.")
             if not os.path.exists(f"{FRAMES_DIRECTORY}/{profile_frame}"):
-                return await refuse(f"File for **{name}** not found!")
+                return await refuse(
+                    f"The **{name}** profile frame isn't available right now."
+                )
 
         static = None
         if background:
@@ -609,9 +611,10 @@ class Customize(commands.Cog):
                 await background.save(static)
                 async with DRAW_LOCK:
                     await asyncio.to_thread(save_static_background, static)
-            except Exception as e:
+            except Exception:
+                logging.exception("Processing a static background failed")
                 return await interaction.followup.send(
-                    f"{NO_EMOTE} Background processing failed: {e}"
+                    f"{NO_EMOTE} I couldn't process that image. Please try another PNG or JPEG file."
                 )
         saved = f"{INVENTORY_BG_PATH}/{uid}.png"
         filename = await createProfileCard(
@@ -634,11 +637,11 @@ class Customize(commands.Cog):
         )
         embed = discord.Embed(
             title="🎨 Customization Preview",
-            description=f"Final preview for {interaction.user.mention}'s customization:",
+            description=f"{interaction.user.mention}, this is how your card will look. Confirm to save it.",
             color=discord.Color.gold(),
         ).set_image(url=preview.attachments[0].proxy_url)
         if pin_processed:
-            embed.set_footer(text="Note: Your pin changes were already applied")
+            embed.set_footer(text="Your pinned item was already saved.")
         await interaction.followup.send(
             embed=embed,
             view=ConfirmCustomizationView(
@@ -654,9 +657,7 @@ class Customize(commands.Cog):
     @app_commands.command(
         name="preview", description="Preview a profile frame on your profile card"
     )
-    @app_commands.describe(
-        profile_frame="The profile frame to preview (e.g., 'Golden Ring.png')"
-    )
+    @app_commands.describe(profile_frame="The profile frame to preview")
     @app_commands.autocomplete(profile_frame=all_frames_autocomplete)
     async def preview(
         self, interaction: discord.Interaction, profile_frame: str
@@ -665,7 +666,7 @@ class Customize(commands.Cog):
         name = profile_frame.split(".")[0]
         if not os.path.exists(f"{FRAMES_DIRECTORY}/{profile_frame}"):
             return await interaction.followup.send(
-                f"{NO_EMOTE} Profile frame **{name}** not found!"
+                f"{NO_EMOTE} There is no profile frame called **{name}**. Pick one from the list."
             )
         cosmetics = await cosmetics_of(interaction)
         elite_active = await elite(interaction)
@@ -691,21 +692,20 @@ class Customize(commands.Cog):
                 )
                 embed = discord.Embed(
                     title="🖼️ Profile Frame Preview",
-                    description=f"Preview of **{name} {kind}** on {interaction.user.mention}'s profile card",
+                    description=f"Preview of **{name} {kind}** on {interaction.user.mention}'s profile card.",
                     color=discord.Color.blue(),
                 )
                 embed.set_image(url=sent.attachments[0].proxy_url)
-                embed.set_footer(text="This is just a preview with placeholder values")
+                embed.set_footer(text="This is a preview with placeholder values.")
                 await interaction.followup.send(embed=embed)
             else:
                 await interaction.followup.send(
-                    f"{NO_EMOTE} Preview of **{name}** frame:",
+                    f"Preview of the **{name}** frame.",
                     file=discord.File(filename),
                 )
-        except Exception as e:
-            await interaction.followup.send(
-                f"{NO_EMOTE} Failed to generate preview: {e}"
-            )
+        except Exception:
+            logging.exception("Drawing a profile frame preview failed")
+            await interaction.followup.send(WENT_WRONG)
 
 
 async def setup(bot: commands.Bot) -> None:

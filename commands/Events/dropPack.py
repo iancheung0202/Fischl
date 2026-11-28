@@ -22,6 +22,8 @@ from commands.Events.helperFunctions import (
     get_channel_mora_multiplier,
 )
 
+NOT_YOUR_PACK = f"{NO_EMOTE} This isn't your drop pack. Earn XP to unlock your own."
+
 
 def generate_drops(multiplier=1.0):
     """Rolls two to six drops, each with a size and its mora."""
@@ -60,9 +62,7 @@ class DropPackView(View):
         self, interaction: discord.Interaction, button: discord.ui.Button
     ):
         if interaction.user.id != self.user_id:
-            await interaction.response.send_message(
-                "This pack isn't yours!", ephemeral=True
-            )
+            await interaction.response.send_message(NOT_YOUR_PACK, ephemeral=True)
             return
 
         if self.current_index >= len(self.drops):
@@ -153,9 +153,7 @@ class DropPackDelete(discord.ui.Button):
 
     async def callback(self, interaction: discord.Interaction):
         if str(interaction.user.id) not in interaction.message.content:
-            await interaction.response.send_message(
-                f"{NO_EMOTE} This isn't your drop pack!", ephemeral=True
-            )
+            await interaction.response.send_message(NOT_YOUR_PACK, ephemeral=True)
         else:
             await interaction.message.delete()
 
@@ -174,11 +172,11 @@ async def create_drop_pack(
         title = f"{'Elite ' if is_elite else ''}New Bonus Drop Pack"
         description = (
             f"<@{user_id}>, you've earned a bonus drop pack for "
-            "accumulating +2500 XP beyond tier 31! \nClick below to reveal your drops now!"
+            "earning 2,500 XP beyond tier 31!\nClick below to reveal your drops."
         )
     else:
         title = f"{'Elite Reward: ' if is_elite else ''}New Drop Pack"
-        description = f"<@{user_id}>, you've reached tier `{tier}` and unlocked a drop pack! \nClick below to reveal your drops now!"
+        description = f"<@{user_id}>, you've reached tier `{tier}` and unlocked a drop pack!\nClick below to reveal your drops."
 
     embed = discord.Embed(
         title=title, description=description, color=0xFA0ADD if is_elite else 0xFFD700
@@ -187,7 +185,7 @@ async def create_drop_pack(
 
     view = DropPackView(guild_id, user_id, drops, xp_bonus)
     message = await channel.send(
-        content=f"<@{user_id}>, claim this pack <t:{int(time.time()) + 180}:R>!",
+        content=f"<@{user_id}>, this pack expires <t:{int(time.time()) + 180}:R>. Open it before then.",
         embed=embed,
         view=view,
     )

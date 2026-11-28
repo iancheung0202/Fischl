@@ -22,7 +22,7 @@ class RollDiceView(discord.ui.View):
         rolls = self.user_rolls.setdefault(interaction.user.id, [])
         if len(rolls) >= 2:
             return await interaction.response.send_message(
-                f"{NO_EMOTE} You've already rolled twice!", ephemeral=True
+                f"{NO_EMOTE} You've already rolled twice.", ephemeral=True
             )
         rolled = random.randint(1, 6)
         rolls.append(rolled)
@@ -36,7 +36,7 @@ class RollDiceView(discord.ui.View):
             text = (
                 f"You rolled: **{rolled}**\n"
                 f"Your total: **{sum(rolls)}**\n"
-                f"{YES_EMOTE} You've completed your two rolls! Wait patiently for the results!"
+                f"{YES_EMOTE} You've used both rolls. The results are coming up."
             )
         await interaction.response.send_message(
             embed=discord.Embed(description=text, color=discord.Color.green()),

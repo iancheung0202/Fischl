@@ -8,9 +8,11 @@ import pytest
 from PIL import Image
 
 from commands.Events import config, customize
+from utils import replies
 
 NO = config.NO_EMOTE
 YES = config.YES_EMOTE
+BAD_IMAGE = f"{NO} I couldn't process that image. Please try another PNG or JPEG file."
 USER, GUILD, CHANNEL = 20, 10, 30
 SAMPLE = ("69,420", "69", "6,767", "67", "69,420", "69", "6,767", "67")
 
@@ -167,10 +169,10 @@ def test_the_commands_keep_their_names_and_options():
     ]
     assert all(not p.required for p in command.parameters)
     assert [str(p.description) for p in command.parameters] == [
-        "Your desired inventory background (auto cropped and scaled to 720x256px)",
-        "Guild inventory reward to pin (displayed next to your name in mini-games)",
-        "Your desried inventory profile frame (static or animated)",
-        "Free Track: Select owned titles from autocomplete; Elite Track: Enter any custom title",
+        "Your inventory background (cropped and scaled to 720x256px)",
+        "Server inventory item to pin (shown next to your name in minigames)",
+        "Your inventory profile frame (static or animated)",
+        "Free Track: pick a title you own from the list. Elite Track: type any custom title",
         "Elite Track only: upload a GIF to use as your animated inventory background",
         "Elite Track only: your custom accent color in hex code (e.g. #ff0000)",
         "Elite Track only: your profile card font preset",
@@ -292,15 +294,13 @@ def test_an_animated_background_is_found_by_path_or_name(world):
 async def test_nothing_chosen_and_both_backgrounds_are_refused(world):
     it, _ = await run(world)
     it.response.defer.assert_awaited_once_with(thinking=True)
-    assert sent(it) == [
-        (f"{NO} Please specify at least one customization option!", False)
-    ]
+    assert sent(it) == [(f"{NO} Choose at least one option to customize.", False)]
     it, _ = await run(
         world, background=Upload("a.png", b""), animated_background=Upload("a.gif", b"")
     )
     assert sent(it) == [
         (
-            f"{NO} You can't set both a static and animated background at the same time!",
+            f"{NO} You can't set a static and an animated background at the same time. Choose one.",
             False,
         )
     ]
@@ -310,9 +310,9 @@ async def test_nothing_chosen_and_both_backgrounds_are_refused(world):
 @pytest.mark.parametrize(
     "font, elite, unlocked, text",
     [
-        ("Nope", True, True, "Invalid font preset. Choose one of the available presets."),
-        ("Arimo", False, True, "You have not unlocked **custom font preset** on the Elite Track!"),
-        ("Arimo", True, False, "You have not unlocked **custom font preset** on the Elite Track!"),
+        ("Nope", True, True, "That font isn't available. Pick one from the list."),
+        ("Arimo", False, True, "You haven't unlocked **custom font presets** on the Elite Track yet."),
+        ("Arimo", True, False, "You haven't unlocked **custom font presets** on the Elite Track yet."),
     ],
 )  # fmt: skip
 async def test_a_font_needs_the_elite_track(world, font, elite, unlocked, text):
@@ -343,7 +343,7 @@ async def test_a_font_is_previewed_then_saved_on_confirm(world):
     embed, view = call.kwargs["embed"], call.kwargs["view"]
     assert embed.to_dict() == {
         "title": "🎨 Customization Preview",
-        "description": f"Final preview for <@{USER}>'s customization:",
+        "description": f"<@{USER}>, this is how your card will look. Confirm to save it.",
         "color": discord.Color.gold().value,
         "image": {"url": "https://proxy/card.png"},
         "type": "rich",
@@ -374,10 +374,10 @@ async def test_a_font_is_previewed_then_saved_on_confirm(world):
     ]
     done = press.response.edit_message.await_args.kwargs
     assert done["view"] is None
-    assert done["embed"].title == f"{YES} Customization Complete"
+    assert done["embed"].title == f"{YES} Customization Saved"
     assert done["embed"].description == (
-        f"<@{USER}>, your customization has been confirmed!"
-        "\n\nChanges applied:\n- font to **Arimo**"
+        f"<@{USER}>, your customization is saved."
+        "\n\nChanges applied:\n- Font set to **Arimo**"
     )
     assert done["embed"].color == discord.Color.green()
 
@@ -390,9 +390,9 @@ async def test_the_default_font_needs_nothing(world):
 @pytest.mark.parametrize(
     "given, unlocked, text",
     [
-        ("#ff0000", False, "You have not unlocked **custom accent color** on the Elite Track!"),
-        ("fff", True, "Invalid hex format! Use 6-digit hex code (e.g. #ff0000)"),
-        ("gggggg", True, "Invalid hex characters! Use 0-9 and A-F only"),
+        ("#ff0000", False, "You haven't unlocked a **custom accent color** on the Elite Track yet."),
+        ("fff", True, "That isn't a hex color. Use a 6-digit code such as `#ff0000`."),
+        ("gggggg", True, "That isn't a hex color. Use only 0-9 and A-F, such as `#ff0000`."),
     ],
 )  # fmt: skip
 async def test_a_bad_accent_colour_is_refused(world, given, unlocked, text):
@@ -413,9 +413,7 @@ async def test_an_accent_colour_is_saved_at_once(world):
     ((embed, ephemeral),) = sent(it)
     assert not ephemeral
     assert embed.title == f"{YES} Custom Accent Color Updated"
-    assert (
-        embed.description == f"<@{USER}>, your accent color has been set to `#12AbCd`!"
-    )
+    assert embed.description == f"<@{USER}>, your accent color is now `#12AbCd`."
     assert embed.color.value == 0x12ABCD
     assert world.calls == [
         ("cosmetics", GUILD, USER, {"selected_embed_color_hex": "12AbCd"}),
@@ -436,7 +434,7 @@ async def test_a_title_is_unset(world):
     it, _ = await run(world, profile_title="unset")
     ((embed, ephemeral),) = sent(it)
     assert ephemeral
-    assert embed.description == "Your title has been unset."
+    assert embed.description == f"{YES} Your title was removed."
     assert embed.color == discord.Color.green()
     assert world.calls[0] == (
         "cosmetics",
@@ -450,14 +448,14 @@ async def test_a_title_is_unset(world):
 async def test_an_owned_title_is_chosen(world):
     world.cosmetics = {"titles": [["t1", "Hero"], ["t1", "Second"], ["t4"]]}
     it, _ = await run(world, profile_title="t1")
-    assert sent(it)[0][0].description == "Title set to: **Hero**"
+    assert sent(it)[0][0].description == f"{YES} Your title is now **Hero**."
     assert world.calls[0][3] == {"selected_title": "t1", "selected_custom_title": None}
 
 
 async def test_a_custom_title_needs_the_elite_track(world):
     refusal = (
-        f"{NO} You cannot use custom titles, as you haven't unlocked them on the Elite Track."
-        " You can still select owned titles from the autocomplete.",
+        f"{NO} You haven't unlocked custom titles on the Elite Track yet."
+        " You can still pick a title you own from the list.",
         True,
     )
     for elite, unlocked in ((False, True), (True, False)):
@@ -476,14 +474,14 @@ async def test_a_custom_title_is_set_without_its_outer_spaces(world):
     world.elite = True
     world.cosmetics = {"titles": [], "selected_custom_title_unlocked": True}
     it, _ = await run(world, profile_title="  Mine  ")
-    assert sent(it)[0][0].description == "Custom title set to: **Mine**"
+    assert sent(it)[0][0].description == f"{YES} Your custom title is now **Mine**."
     assert world.calls[0][3] == {
         "selected_title": None,
         "selected_custom_title": "Mine",
     }
     world.calls.clear()
     it, _ = await run(world, profile_title="   ")
-    assert sent(it) == [(f"{NO} Custom title cannot be empty!", True)]
+    assert sent(it) == [(f"{NO} A custom title can't be empty.", True)]
     assert [call[0] for call in world.calls] == ["quest"]
 
 
@@ -492,7 +490,7 @@ async def test_unpinning_with_nothing_pinned(world):
     ((embed, ephemeral),) = sent(it)
     assert not ephemeral
     assert embed.title == f"{config.HMM_EMOTE} No Pinned Item"
-    assert embed.description == f"<@{USER}>, you don't have any items pinned!"
+    assert embed.description == f"<@{USER}>, you don't have an item pinned."
     assert embed.color == discord.Color.blue()
     assert [call[0] for call in world.calls] == ["quest"]
 
@@ -503,7 +501,7 @@ async def test_unpinning_names_the_item(world, pinned, shown):
     it, _ = await run(world, pin_inventory="unpin")
     embed = sent(it)[0][0]
     assert embed.title == "📌 Item Unpinned"
-    assert embed.description == f"**{shown}** is now unpinned!"
+    assert embed.description == f"**{shown}** is now unpinned."
     assert embed.color == discord.Color.green()
     assert world.calls[0] == ("unpin", USER, GUILD)
 
@@ -512,8 +510,11 @@ async def test_pinning_an_item_that_is_not_owned(world):
     world.inventory = [("Cool", "d", 1, GUILD, 0, False)]
     it, _ = await run(world, pin_inventory="456")
     embed = sent(it)[0][0]
-    assert embed.title == f"{NO} Invalid Item"
-    assert embed.description == "**<@&456>** isn't in your inventory!"
+    assert embed.title == f"{NO} Item Not Owned"
+    assert (
+        embed.description
+        == "**<@&456>** isn't in your inventory. Pick an item from the list."
+    )
     assert embed.color == discord.Color.red()
     assert [call[0] for call in world.calls] == ["quest"]
 
@@ -524,7 +525,7 @@ async def test_pinning_an_owned_item(world):
     embed = sent(it)[0][0]
     assert embed.title == "📌 Item Pinned"
     assert embed.description == (
-        "**Cool** is now pinned! It will appear alongside your name every time you win a game."
+        "**Cool** is now pinned. It appears next to your name every time you win a minigame."
     )
     assert world.calls[0] == ("pin", USER, GUILD, "Cool")
 
@@ -533,7 +534,7 @@ async def test_the_preview_notes_a_pin_already_made(world):
     world.inventory = [("Cool", "d", 1, GUILD, 0, False)]
     it, _ = await run(world, pin_inventory="Cool", profile_font="Default")
     assert it.followup.send.await_args.kwargs["embed"].footer.text == (
-        "Note: Your pin changes were already applied"
+        "Your pinned item was already saved."
     )
     it, _ = await run(world, pin_inventory="Other", profile_font="Default")
     assert it.followup.send.await_args.kwargs["embed"].footer.text is None
@@ -542,9 +543,11 @@ async def test_the_preview_notes_a_pin_already_made(world):
 async def test_a_frame_must_be_owned_and_on_disk(world):
     world.cosmetics = {"frames": ["Ring.png"]}
     it, _ = await run(world, profile_frame="Jade.gif")
-    assert sent(it) == [(f"{NO} You don't own **Jade** profile frame!", True)]
+    assert sent(it) == [(f"{NO} You don't own the **Jade** profile frame.", True)]
     it, _ = await run(world, profile_frame="Ring.png")
-    assert sent(it) == [(f"{NO} File for **Ring** not found!", True)]
+    assert sent(it) == [
+        (f"{NO} The **Ring** profile frame isn't available right now.", True)
+    ]
     assert world.calls == [] and world.cards == []
 
 
@@ -564,7 +567,7 @@ async def test_a_frame_is_previewed_then_saved_on_confirm(world):
         "selected_font": "Arimo",
     }
     assert press.response.edit_message.await_args.kwargs["embed"].description.endswith(
-        "Changes applied:\n- profile frame to **Ring**"
+        "Changes applied:\n- Profile frame set to **Ring**"
     )
 
 
@@ -601,7 +604,12 @@ async def test_a_lost_animated_background_stops_the_preview(world):
     world.elite = True
     world.cosmetics = {"selected_animated_background": "Gone"}
     it, _ = await run(world, profile_font="Default")
-    assert sent(it) == [(f"{NO} Animated background file not found!", True)]
+    assert sent(it) == [
+        (
+            f"{NO} I couldn't find your animated background. Please upload it again.",
+            True,
+        )
+    ]
     assert world.cards == []
 
 
@@ -619,7 +627,7 @@ async def test_a_static_background_is_cut_dimmed_and_kept_on_confirm(world):
     other = interaction(user=99)
     await view.confirm_callback.callback(other)
     other.response.send_message.assert_awaited_once_with(
-        f"{NO} You can't confirm this customization!", ephemeral=True
+        replies.NOT_YOURS, ephemeral=True
     )
     assert os.path.exists(temp)
 
@@ -629,7 +637,7 @@ async def test_a_static_background_is_cut_dimmed_and_kept_on_confirm(world):
     assert os.path.exists(path(world, "INVENTORY_BG_PATH", f"{USER}.png"))
     assert world.calls[0][3]["selected_animated_background"] is None
     assert press.response.edit_message.await_args.kwargs["embed"].description.endswith(
-        "Changes applied:\n- static background"
+        "Changes applied:\n- Static background"
     )
 
 
@@ -656,35 +664,38 @@ async def test_a_static_background_is_cut_from_its_middle(world, size, kept):
 async def test_a_broken_static_background_is_reported(world):
     it, _ = await run(world, background=Upload("a.png", b"not a picture"))
     ((text, ephemeral),) = sent(it)
-    assert text.startswith(f"{NO} Background processing failed: ")
+    assert text == BAD_IMAGE
     assert not ephemeral and world.cards == []
 
 
-async def test_a_background_that_cannot_be_dimmed_is_left_cut(world):
+async def test_a_background_that_cannot_be_dimmed_is_left_cut(world, caplog):
     buffer = io.BytesIO()
     Image.new("P", (300, 300)).save(buffer, "PNG")
     it, _ = await run(world, background=Upload("a.png", buffer.getvalue()))
     ((text, _),) = sent(it)
-    assert text == f"{NO} Background processing failed: image has wrong mode"
+    assert text == BAD_IMAGE and "wrong mode" in caplog.text
     with Image.open(path(world, "INVENTORY_BG_PATH", f"{USER}-temp.png")) as image:
         assert image.size == (720, 256)
 
 
-async def test_confirm_reports_a_background_that_is_gone(world):
+async def test_confirm_reports_a_background_that_is_gone(world, caplog):
     it, _ = await run(world, background=Upload("a.png", picture((720, 256))))
     view = it.followup.send.await_args.kwargs["view"]
     os.remove(path(world, "INVENTORY_BG_PATH", f"{USER}-temp.png"))
     press = interaction()
     await view.confirm_callback.callback(press)
     text = press.response.send_message.await_args.args[0]
-    assert text.startswith(f"{NO} Failed to save background: ")
+    assert (
+        text == f"{NO} I couldn't save your background. Please run `/customize` again."
+    )
+    assert "Saving a static background failed" in caplog.text
     assert press.response.send_message.await_args.kwargs == {"ephemeral": True}
     assert world.calls == []
 
 
 async def test_an_animated_background_needs_the_elite_track_and_a_gif(world):
     refusal = (
-        f"{NO} You have not unlocked **custom animated GIF background** on the Elite Track!",
+        f"{NO} You haven't unlocked a **custom animated GIF background** on the Elite Track yet.",
         True,
     )
     upload = Upload("a.gif", picture((80, 40), "GIF", 2))
@@ -699,9 +710,7 @@ async def test_an_animated_background_needs_the_elite_track_and_a_gif(world):
     it, _ = await run(
         world, animated_background=Upload("a.png", picture((80, 40), "GIF", 2))
     )
-    assert sent(it) == [
-        (f"{NO} Animated backgrounds must be uploaded as GIF files!", True)
-    ]
+    assert sent(it) == [(f"{NO} An animated background must be a GIF file.", True)]
     assert world.cards == [] and world.calls == []
 
 
@@ -727,11 +736,11 @@ async def test_an_animated_background_is_cut_dimmed_and_kept_on_confirm(world):
     assert os.path.exists(path(world, "ANIMATED_INVENTORY_BG_PATH", f"{USER}.gif"))
     assert world.calls[0][3]["selected_animated_background"] == f"{USER}.gif"
     assert press.response.edit_message.await_args.kwargs["embed"].description.endswith(
-        "Changes applied:\n- animated background upload"
+        "Changes applied:\n- Animated background"
     )
 
 
-async def test_confirm_reports_an_animated_background_that_is_gone(world):
+async def test_confirm_reports_an_animated_background_that_is_gone(world, caplog):
     world.elite = True
     world.cosmetics = {"selected_animated_background_unlocked": True}
     it, _ = await run(
@@ -741,9 +750,10 @@ async def test_confirm_reports_an_animated_background_that_is_gone(world):
     os.remove(view.animated_bg_path)
     press = interaction()
     await view.confirm_callback.callback(press)
-    assert press.response.send_message.await_args.args[0].startswith(
-        f"{NO} Failed to save animated background: "
+    assert press.response.send_message.await_args.args[0] == (
+        f"{NO} I couldn't save your animated background. Please run `/customize` again."
     )
+    assert "Saving an animated background failed" in caplog.text
     assert world.calls == []
 
 
@@ -758,7 +768,7 @@ async def test_cancel_and_timeout_delete_the_waiting_uploads(world):
             other = interaction(user=99)
             await view.cancel_callback.callback(other)
             other.response.send_message.assert_awaited_once_with(
-                f"{NO} You can't cancel this customization!", ephemeral=True
+                replies.NOT_YOURS, ephemeral=True
             )
             assert os.path.exists(temp)
             press = interaction()
@@ -766,7 +776,7 @@ async def test_cancel_and_timeout_delete_the_waiting_uploads(world):
             done = press.response.edit_message.await_args.kwargs
             assert done["view"] is None
             assert done["embed"].title == f"{NO} Customization Cancelled"
-            assert done["embed"].description == f"<@{USER}>, no changes were applied."
+            assert done["embed"].description == f"<@{USER}>, nothing was changed."
             assert done["embed"].color == discord.Color.red()
         assert not os.path.exists(temp)
         assert world.calls == []
@@ -788,7 +798,7 @@ async def test_confirm_with_nothing_to_apply(world):
     press = interaction()
     await view.confirm_callback.callback(press)
     assert press.response.edit_message.await_args.kwargs["embed"].description == (
-        f"<@{USER}>, your customization has been confirmed! (No visual changes were made)"
+        f"<@{USER}>, your customization is saved. No visual changes were made."
     )
 
 
@@ -802,7 +812,12 @@ async def preview(world, frame, channel=True, it=None):
 async def test_previewing_a_frame_that_does_not_exist(world):
     it, _ = await preview(world, "Ring.png")
     it.response.defer.assert_awaited_once_with(thinking=True)
-    assert sent(it) == [(f"{NO} Profile frame **Ring** not found!", False)]
+    assert sent(it) == [
+        (
+            f"{NO} There is no profile frame called **Ring**. Pick one from the list.",
+            False,
+        )
+    ]
 
 
 @pytest.mark.parametrize(
@@ -819,10 +834,10 @@ async def test_previewing_a_frame(world, frame, shown):
     assert not ephemeral
     assert embed.to_dict() == {
         "title": "🖼️ Profile Frame Preview",
-        "description": f"Preview of **{shown}** on <@{USER}>'s profile card",
+        "description": f"Preview of **{shown}** on <@{USER}>'s profile card.",
         "color": discord.Color.blue().value,
         "image": {"url": "https://proxy/card.png"},
-        "footer": {"text": "This is just a preview with placeholder values"},
+        "footer": {"text": "This is a preview with placeholder values."},
         "type": "rich",
         "flags": 0,
     }
@@ -850,17 +865,18 @@ async def test_a_frame_preview_without_the_preview_channel_sends_the_file(world)
     open(path(world, "FRAMES_DIRECTORY", "Ring.png"), "wb").close()
     it, _ = await preview(world, "Ring.png", channel=False)
     call = it.followup.send.await_args
-    assert call.args == (f"{NO} Preview of **Ring** frame:",)
+    assert call.args == ("Preview of the **Ring** frame.",)
     assert isinstance(call.kwargs["file"], discord.File)
 
 
-async def test_a_failed_frame_preview_is_reported(world, monkeypatch):
+async def test_a_failed_frame_preview_is_reported(world, monkeypatch, caplog):
     open(path(world, "FRAMES_DIRECTORY", "Ring.png"), "wb").close()
     monkeypatch.setattr(
         customize, "createProfileCard", AsyncMock(side_effect=RuntimeError("no font"))
     )
     it, _ = await preview(world, "Ring.png")
-    assert sent(it) == [(f"{NO} Failed to generate preview: no font", False)]
+    assert sent(it) == [(replies.WENT_WRONG, False)]
+    assert "no font" in caplog.text
 
 
 async def test_an_animated_background_is_cut_from_its_middle(world):

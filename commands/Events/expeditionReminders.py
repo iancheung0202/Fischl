@@ -35,7 +35,7 @@ def returned(runs, guild, gid):
         title="🧭 Your expedition has returned!",
         description=(
             f"**{names}** came back from **{guild.name if guild else 'your realm'}** with "
-            f"{MORA_EMOTE} **{mora:,}** mora and **{summons}** summon{'s' if summons != 1 else ''} waiting.\n"
+            f"{MORA_EMOTE} **{mora:,}** Mora and **{summons}** summon{'s' if summons != 1 else ''} waiting.\n"
             f"[Collect rewards & send them out again](https://fischl.app/profile/{gid})"
         ),
         color=0xFA0ADD,

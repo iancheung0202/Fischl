@@ -374,7 +374,7 @@ async def test_returned_expeditions_are_dmed_once(game, monkeypatch):
             "title": "🧭 Your expedition has returned!",
             "color": 0xFA0ADD,
             "description": (
-                f"**Fischl, Oz** came back from **Castle** with {config.MORA_EMOTE} **2,000** mora and **2** summons waiting.\n"
+                f"**Fischl, Oz** came back from **Castle** with {config.MORA_EMOTE} **2,000** Mora and **2** summons waiting.\n"
                 "[Collect rewards & send them out again](https://fischl.app/profile/5)"
             ),
         },
@@ -384,7 +384,7 @@ async def test_returned_expeditions_are_dmed_once(game, monkeypatch):
             "title": "🧭 Your expedition has returned!",
             "color": 0xFA0ADD,
             "description": (
-                f"**Mona** came back from **your realm** with {config.MORA_EMOTE} **7** mora and **1** summon waiting.\n"
+                f"**Mona** came back from **your realm** with {config.MORA_EMOTE} **7** Mora and **1** summon waiting.\n"
                 "[Collect rewards & send them out again](https://fischl.app/profile/6)"
             ),
         },
@@ -561,7 +561,8 @@ async def test_hug_and_hug_back(game, monkeypatch):
     first = press(game, 1)
     await cog.hug.callback(cog, first, member(1))
     first.response.send_message.assert_awaited_once_with(
-        "I appreciate your self love, but you can't hug yourself!", ephemeral=True
+        "<:no:1036810470860013639> You can't hug yourself. Pick another member.",
+        ephemeral=True,
     )
     game.channel.send.assert_not_awaited()
 
@@ -577,7 +578,7 @@ async def test_hug_and_hug_back(game, monkeypatch):
         assert sent["embed"].image.url == "attachment://hug.gif"
         assert sent["embed"].color.value == 0xD596C4
         hug.response.send_message.assert_awaited_once_with(
-            content="Hug sent!", ephemeral=True
+            content="<:yes:1036811164891480194> Hug sent.", ephemeral=True
         )
         quest.assert_awaited_with(1, GUILD, CHANNEL, {"hug_user": 1}, game)
     view = sent["view"]
@@ -586,7 +587,8 @@ async def test_hug_and_hug_back(game, monkeypatch):
     stranger = press(game, 1)
     await view.hug_back.callback(stranger)
     stranger.response.send_message.assert_awaited_once_with(
-        "Only the hugged user can hug back!", ephemeral=True
+        "<:no:1036810470860013639> Only the member who was hugged can hug back.",
+        ephemeral=True,
     )
     back = press(game, 2)
     await view.hug_back.callback(back)
@@ -597,7 +599,7 @@ async def test_hug_and_hug_back(game, monkeypatch):
         == ":people_hugging: <@2> hugged <@1>! That's the first time!"
     )
     back.response.send_message.assert_awaited_once_with(
-        content="Hug sent back!", ephemeral=True
+        content="<:yes:1036811164891480194> Hug sent back.", ephemeral=True
     )
     view.message.edit.assert_awaited_once_with(view=view)
     assert view.hug_back.disabled
@@ -608,14 +610,10 @@ async def test_hug_and_hug_back(game, monkeypatch):
     monkeypatch.setattr(social.os, "listdir", lambda path: ["notes.txt"])
     none = press(game, 1)
     await cog.hug.callback(cog, none, member(2))
-    none.response.send_message.assert_awaited_once_with(
-        "Hug GIF `None` not found!", ephemeral=True
-    )
+    none.response.send_message.assert_awaited_once_with(social.NO_GIFS, ephemeral=True)
     none = press(game, 2)
     await view.hug_back.callback(none)
-    none.response.send_message.assert_awaited_once_with(
-        "Hug GIFs not found!", ephemeral=True
-    )
+    none.response.send_message.assert_awaited_once_with(social.NO_GIFS, ephemeral=True)
 
 
 async def test_upgrading_a_building(game, monkeypatch):
@@ -626,12 +624,12 @@ async def test_upgrading_a_building(game, monkeypatch):
     names = [config.BUILDINGS[key]["name"] for key in (castle, other)]
     assert await domain.upgrade_building(USER, GUILD, other, interaction) == (
         False,
-        f"**{names[1]}** cannot exceed {names[0]} Level (0)! Upgrade your {names[0]} first.",
+        f"**{names[1]}** can't go above your {names[0]} level (0). Upgrade your {names[0]} first.",
     )
     cost = config.calculate_cost(0)
     assert await domain.upgrade_building(USER, GUILD, castle, interaction) == (
         False,
-        f"Insufficient balance! You need at least {config.MORA_EMOTE} `{cost:,}` to upgrade!",
+        f"You need {config.MORA_EMOTE} `{cost:,}` for this upgrade.",
     )
     quest.assert_not_awaited()
     await game.pool.execute(
@@ -643,7 +641,7 @@ async def test_upgrading_a_building(game, monkeypatch):
     )
     assert await domain.upgrade_building(USER, GUILD, castle, interaction) == (
         True,
-        f"Upgraded **{names[0]}** to Level 1!\nYou now have {config.MORA_EMOTE} `5` remaining.",
+        f"**{names[0]}** is now Level 1.\nYou have {config.MORA_EMOTE} `5` left.",
     )
     quest.assert_awaited_once_with(USER, GUILD, CHANNEL, {"upgrade_buildings": 1}, game)
     assert await helperFunctions.get_building_level(game.pool, GUILD, USER, castle) == 1
@@ -702,7 +700,7 @@ async def test_leaderboard_pages(game, monkeypatch, capsys):
     ]
     assert pages[0].title == "Global Kingdom Rankings"
     assert pages[0].description.startswith(
-        "An all-time ranking of users across all servers based on their total Kingdom Level.\n\n"
+        "An all-time ranking of members across all servers based on their total Kingdom Level.\n\n"
         "1. <@1> - 🏰 `999` *(Emperor)*\n"
     )
     assert pages[1].description.endswith(
@@ -713,7 +711,7 @@ async def test_leaderboard_pages(game, monkeypatch, capsys):
     (page,) = interaction.followup.send.call_args[1]["view"]
     assert (page.title, page.description, page.color.value) == (
         "Castle's Kingdom Rankings",
-        "No data available",
+        "Nobody is on this leaderboard yet. Play a minigame to be the first.",
         0x999999,
     )
     assert capsys.readouterr().out.startswith("[lb error] down\n")
@@ -739,15 +737,15 @@ async def test_add_sub_command(game, monkeypatch):
     for message, reply in (
         (
             said("-addSub 1 2 3", author=5),
-            f"{config.NO_EMOTE} You don't have permission to use this command.",
+            f"{config.NO_EMOTE} Only the bot owner can use this command.",
         ),
         (
             said("-addSub 1 2"),
-            f"{config.NO_EMOTE} Usage: `-addSub userID serverID timestamp`",
+            f"{config.NO_EMOTE} Use it as `-addSub userID serverID timestamp`.",
         ),
         (
             said("-addSub a 2 3"),
-            f"{config.NO_EMOTE} Invalid arguments. Make sure IDs are numbers and timestamp is a float.",
+            f"{config.NO_EMOTE} The two IDs and the timestamp must be numbers.",
         ),
     ):
         await cog.on_message(message)
@@ -770,13 +768,13 @@ async def test_add_sub_command(game, monkeypatch):
         "title": f"{config.MONEYDANCE_EMOTE} Elite Track Activated!",
         "color": 0xFA0ADD,
         "description": (
-            "🎉 You now have sweet perks in **Castle**! Enjoy friend!\n"
+            "🎉 You now have sweet perks in **Castle**! Enjoy!\n"
             "⏰ Expires on <t:1900000000> (<t:1900000000:R>)\n\n"
             "***You've also automatically received these elite rewards from previous tiers:***\n\nTier 1\nTier 2"
         ),
     }
     game.channel.send.assert_awaited_with(
-        f"{config.YES_EMOTE} Subscription added for <@{USER}> in server `{GUILD}`"
+        f"{config.YES_EMOTE} I added the subscription for <@{USER}> in server `{GUILD}`."
     )
 
 

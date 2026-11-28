@@ -29,6 +29,7 @@ from commands.Events.helperFunctions import (
 )
 from utils.commands import SlashCommand
 from utils.pagination import BasePaginationView, BaseSortSelect
+from utils.replies import NOT_YOURS
 
 # A reward is [name, description, cost, multiple, stock, currency, pending stock, pending time];
 # the name is a title or a role ID, and a stock of -1 means unlimited.
@@ -78,8 +79,8 @@ def shop_page(guild):
         title=f"{guild.name}'s Server Shop",
         description=(
             f"{REPLY_EMOTE} *To check your balances and inventory, use {SlashCommand(BALANCE_COMMAND)}.*\n"
-            f"{REPLY_EMOTE} *To purchase an item, use {SlashCommand('buy')}.*\n"
-            f"{REPLY_EMOTE} *A 🔄 emoji indicates that the title can be purchased multiple times.*\n"
+            f"{REPLY_EMOTE} *To buy an item, use {SlashCommand('buy')}.*\n"
+            f"{REPLY_EMOTE} *A 🔄 means the item can be bought more than once.*\n"
         ),
         color=discord.Color.gold(),
     )
@@ -113,7 +114,12 @@ async def get_shop_embeds(
 ):
     """Gives the shop's pages, five rewards each, and the rewards in the order shown."""
     if empty_condition:
-        return [discord.Embed(title="This server has no purchasable items.")], []
+        return [
+            discord.Embed(
+                title="This Shop Is Empty",
+                description="An admin can add the first item with **Add Reward**.",
+            )
+        ], []
 
     if currency_filter != "all":
         filtered = [
@@ -122,7 +128,10 @@ async def get_shop_embeds(
         if not filtered:
             currency_display = get_currency_display(currency_filter)
             return [
-                discord.Embed(title=f"No items found costing {currency_display}.")
+                discord.Embed(
+                    title="No Items Found",
+                    description=f"Nothing in this shop costs {currency_display}. Pick another currency in the filter.",
+                )
             ], []
         item_list = filtered
 
@@ -345,7 +354,8 @@ class ShopItemSelect(discord.ui.Select):
         )
         if not item:
             return await interaction.response.send_message(
-                f"{NO_EMOTE} Item not found.", ephemeral=True
+                f"{NO_EMOTE} That item is no longer in the shop. Run {SlashCommand('shop')} again.",
+                ephemeral=True,
             )
         await show_detail(interaction, item, self.initial_author, interaction.message)
 
@@ -406,7 +416,8 @@ class ShopAddRewardButton(discord.ui.Button):
         item = await get_shop_item_by_name(pool, gid, temp_name)
         if not item:
             return await interaction.response.send_message(
-                f"{NO_EMOTE} Failed to create reward.", ephemeral=True
+                f"{NO_EMOTE} I couldn't create the reward. Please try again.",
+                ephemeral=True,
             )
         await show_detail(interaction, item, self.initial_author, interaction.message)
 
@@ -440,9 +451,7 @@ class RewardDetailView(discord.ui.View):
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if self.initial_author and self.initial_author != interaction.user:
-            await interaction.response.send_message(
-                f"{NO_EMOTE} You are not the author of this command", ephemeral=True
-            )
+            await interaction.response.send_message(NOT_YOURS, ephemeral=True)
             return False
         return True
 
@@ -537,9 +546,9 @@ class EditFieldModal(discord.ui.Modal):
         self.time_input = None
         if field_name == "stock":
             self.time_input = discord.ui.TextInput(
-                label="Schedule Unix Timestamp (optional)",
+                label="Apply at Unix Timestamp (optional)",
                 style=discord.TextStyle.short,
-                placeholder="Leave blank to apply immediately",
+                placeholder="Leave blank to apply now",
                 required=False,
                 max_length=15,
             )
@@ -565,7 +574,7 @@ class EditFieldModal(discord.ui.Modal):
             except ValueError:
                 return await self.turn_down(
                     interaction,
-                    "Stock must be -1 (unlimited) or a non-negative integer.",
+                    "Stock must be `-1` (unlimited), `0` or a positive whole number.",
                 )
         if timestamp_str:
             try:
@@ -574,7 +583,8 @@ class EditFieldModal(discord.ui.Modal):
                 )
             except (ValueError, IndexError):
                 return await self.turn_down(
-                    interaction, "Invalid timestamp. Provide a valid Unix timestamp."
+                    interaction,
+                    "That isn't a Unix timestamp. Enter one such as `1767225600`.",
                 )
         else:
             await update_shop_item_stock_by_name(pool, gid, self.item_name, stock_val)
@@ -592,12 +602,12 @@ class EditFieldModal(discord.ui.Modal):
                     raise ValueError
             except (ValueError, IndexError):
                 return await self.turn_down(
-                    interaction, "Cost must be a valid positive integer."
+                    interaction, "The cost must be a whole number above zero."
                 )
             await update_shop_item_cost(pool, gid, self.item_name, str(parsed))
         else:
             if self.field_name == "name" and not new_value:
-                return await self.turn_down(interaction, "Name cannot be empty.")
+                return await self.turn_down(interaction, "The name can't be empty.")
             await update_shop_item_field(
                 pool, gid, self.item_name, self.field_name, new_value
             )
@@ -629,7 +639,8 @@ class ToggleMultipleButton(discord.ui.Button):
         current = await get_shop_item_by_name(pool, gid, name)
         if not current:
             return await interaction.response.send_message(
-                f"{NO_EMOTE} Reward not found.", ephemeral=True
+                f"{NO_EMOTE} That reward is no longer in the shop. Run {SlashCommand('shop')} again.",
+                ephemeral=True,
             )
         await update_shop_item_field(pool, gid, name, "multiple", not current[3])
         await show_saved(interaction, name, self.initial_author)
@@ -646,9 +657,7 @@ class DeleteRewardButton(discord.ui.Button):
     async def callback(self, interaction: discord.Interaction):
         name = shown_reward(interaction, self.item_name)
         await interaction.response.send_message(
-            embed=refuse(
-                f"Are you sure you want to delete **{name}**? This cannot be undone."
-            ),
+            embed=refuse(f"Delete **{name}** from the shop? This can't be undone."),
             view=ConfirmDeleteView(name, self.initial_author, interaction.message),
             ephemeral=True,
         )
@@ -663,7 +672,7 @@ class ConfirmDeleteView(discord.ui.View):
         self.initial_author = initial_author
         self.parent_message = parent_message
 
-    @discord.ui.button(label="Yes", style=discord.ButtonStyle.danger)
+    @discord.ui.button(label="Delete", style=discord.ButtonStyle.danger)
     async def confirm_delete(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ):
@@ -672,7 +681,7 @@ class ConfirmDeleteView(discord.ui.View):
         )
         embed, view = await listing(interaction, self.initial_author)
         await interaction.response.edit_message(
-            content=f"{YES_EMOTE} Reward **{self.item_name}** has been deleted.",
+            content=f"{YES_EMOTE} I deleted **{self.item_name}** from the shop.",
             embed=None,
             view=None,
         )
@@ -692,13 +701,13 @@ def missing_parts(item):
     name = str(item[0]).strip()
     errors = []
     if not name or name.startswith("_new_"):
-        errors.append("Reward title/role ID is required")
+        errors.append("Set a reward title or role ID.")
     if not str(item[1]).strip():
-        errors.append("Description is required")
+        errors.append("Add a description.")
     if cost <= 0:
-        errors.append("Cost must be a positive number")
+        errors.append("Set a cost above zero.")
     if currency_of(item) not in CURRENCY_INFO:
-        errors.append("Currency type is invalid")
+        errors.append("Choose a currency.")
     return errors
 
 
@@ -723,7 +732,7 @@ class BackToShopButton(discord.ui.Button):
             return await interaction.response.send_message(
                 embed=refuse(
                     "\n".join(f"{NO_EMOTE} {e}" for e in errors),
-                    "Cannot return to shop yet",
+                    "This Reward Isn't Finished Yet",
                 ),
                 ephemeral=True,
             )
@@ -739,7 +748,7 @@ class Shop(commands.Cog):
         self.bot = bot
 
     @app_commands.command(
-        name="shop", description="View the guild shop (Admins can edit here too)"
+        name="shop", description="View the server shop (admins can edit it here too)"
     )
     async def shop(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(thinking=True)

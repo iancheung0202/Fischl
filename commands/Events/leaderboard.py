@@ -91,7 +91,7 @@ BOARDS = {
         "icons": (GLOBAL_SIGIL_EMOTE, GUILD_SIGIL_EMOTE),
         "colors": (0x9B59B6, 0x9B59B6),
         "title": f"{SIGIL_CURRENCY_NAME} Leaderboard",
-        "metric": "their total sigils earned",
+        "metric": "their total Sigils earned",
     },
 }
 
@@ -130,7 +130,7 @@ def pages_of(board, is_global, entries, interaction):
     icon, color = board["icons"][not is_global], board["colors"][not is_global]
     title = ("Global " if is_global else f"{guild.name}'s ") + board["title"]
     scope = "across all servers" if is_global else "in this server"
-    intro = f"An all-time ranking of users {scope} based on {board['metric']}."
+    intro = f"An all-time ranking of members {scope} based on {board['metric']}."
     rank = rank_of(entries, viewer)
 
     lines = []
@@ -151,7 +151,11 @@ def pages_of(board, is_global, entries, interaction):
         embed.set_footer(text=footer(rank, start // 10 + 1))
         pages.append(embed)
     return pages or [
-        discord.Embed(title=title, description="No data available", color=0x999999)
+        discord.Embed(
+            title=title,
+            description="Nobody is on this leaderboard yet. Play a minigame to be the first.",
+            color=0x999999,
+        )
     ]
 
 
@@ -161,10 +165,10 @@ class Leaderboard(commands.Cog):
 
     @app_commands.command(
         name="leaderboard",
-        description="Check various leaderboards related to chat events",
+        description="View the minigame leaderboards",
     )
     @app_commands.describe(
-        type="Type of leaderboard to view", scope="Scope of the leaderboard"
+        type="The leaderboard to view", scope="This server only, or all servers"
     )
     @app_commands.choices(
         type=[
@@ -178,7 +182,7 @@ class Leaderboard(commands.Cog):
         ],
         scope=[
             app_commands.Choice(name="Global", value="global"),
-            app_commands.Choice(name="Guild", value="server"),
+            app_commands.Choice(name="Server", value="server"),
         ],
     )
     async def lb(

@@ -3,10 +3,17 @@ import time
 import discord
 
 from commands.Events.config import MORA_EMOTE, NO_EMOTE
-from commands.Events.games.common import count, earn, prize, took_part, user_and_title
+from commands.Events.games.common import (
+    TOO_FEW,
+    count,
+    earn,
+    prize,
+    took_part,
+    user_and_title,
+)
 
 TITLE = "Double or Keep"
-EXPIRED = f"{NO_EMOTE} This game session has expired!"
+EXPIRED = f"{NO_EMOTE} This game has ended."
 
 
 def offer(reward: int, times: int) -> discord.Embed:
@@ -27,9 +34,7 @@ class ClaimButton(discord.ui.Button):
 
     async def callback(self, interaction: discord.Interaction):
         view = self.view
-        if await view.refused(
-            interaction, "You can't claim the reward for someone else!"
-        ):
+        if await view.refused(interaction, f"{NO_EMOTE} It's not your turn."):
             return
         await view.finish(interaction, view.current_user, "has claimed the current")
 
@@ -37,7 +42,7 @@ class ClaimButton(discord.ui.Button):
 class UserSelect(discord.ui.Select):
     def __init__(self, users, current_user):
         super().__init__(
-            placeholder="Select a user",
+            placeholder="Select a member",
             min_values=1,
             max_values=1,
             options=[
@@ -155,9 +160,7 @@ async def doubleOrKeep(channel, client):
     users = await recent_members(channel, 20)
     if len(users) < 2:
         return await channel.send(
-            embed=discord.Embed(
-                description=f"{NO_EMOTE} Not enough unique recent messaging users for the game."
-            )
+            embed=discord.Embed(description=f"{NO_EMOTE} {TOO_FEW}")
         )
     await channel.send(
         content=users[0].mention,
