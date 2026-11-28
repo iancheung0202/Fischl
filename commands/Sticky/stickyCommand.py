@@ -6,6 +6,9 @@ from discord.ext import commands
 
 from commands.Sticky import stickyStore as store
 from utils.commands import SlashCommand
+from utils.replies import NO, YES, confirm, failed, say
+
+LIMIT = 2000  # characters Discord allows in one message
 
 
 async def refresh(bot):
@@ -39,8 +42,8 @@ class Sticky(commands.GroupCog, name="sticky"):
         name="enable", description="Enable sticky messages in a channel"
     )
     @app_commands.describe(
-        message="The message content to be stuck",
-        channel="The channel to enable sticky messages in (Current channel if not provided)",
+        message="The text to keep at the bottom of the channel",
+        channel="The channel to enable sticky messages in (current channel if not provided)",
     )
     @app_commands.checks.bot_has_permissions(manage_messages=True)
     @app_commands.checks.has_permissions(manage_messages=True)
@@ -54,13 +57,24 @@ class Sticky(commands.GroupCog, name="sticky"):
         if channel is None:
             channel = interaction.channel
 
+        if len(message) > LIMIT:
+            return await say(
+                interaction,
+                f"{NO} A sticky message can be up to {LIMIT:,} characters long, and yours has {len(message):,}. Shorten it and try again.",
+            )
+        try:
+            msg = await channel.send(message)
+        except discord.Forbidden:
+            return await say(
+                interaction,
+                f"{NO} I can't send messages in {channel.mention}. Give me the **Send Messages** permission there and try again.",
+            )
         await unstick(self.bot, channel)
-        msg = await channel.send(message)
         await store.add(self.bot.pool, channel.id, msg.id, message)
 
         embed = discord.Embed(
-            title="Sticky message enabled!",
-            description=f"<:yes:1036811164891480194> This function allows a message to always stick to the bottom of the channel, which means no matter what, and how many messages are sent in the channel, this message is always going to be the last message in the channel. This is especially useful when you would like members to be notified what (not) to do in a channel instantly.\n\nIf you update the message content, you could use {SlashCommand('sticky enable')} again. If you no longer wish to use this function, use {SlashCommand('sticky disable')}.",
+            title="Sticky Message Enabled",
+            description=f"{YES} Your message now stays at the bottom of {channel.mention}. Use {SlashCommand('sticky enable')} again to change it, or {SlashCommand('sticky disable')} to remove it.",
             colour=0x00FF00,
         )
         embed.timestamp = datetime.datetime.now(datetime.timezone.utc)
@@ -68,53 +82,45 @@ class Sticky(commands.GroupCog, name="sticky"):
         await store.enable(self.bot.pool, channel.id)
         await refresh(self.bot)
 
-    @sticky_enable.error
-    async def sticky_enable_error(
-        self, interaction: discord.Interaction, error: Exception
-    ):
-        """Shows the user why enabling failed."""
-        await interaction.response.send_message(f"```{str(error)}```", ephemeral=True)
-
     @app_commands.command(
         name="disable", description="Disable sticky messages in a channel"
     )
     @app_commands.describe(
-        channel="The channel to disable sticky messages in (Current channel if not provided)"
+        channel="The channel to disable sticky messages in (current channel if not provided)"
     )
     @app_commands.checks.bot_has_permissions(manage_messages=True)
     @app_commands.checks.has_permissions(manage_messages=True)
     async def sticky_disable(
         self, interaction: discord.Interaction, channel: discord.TextChannel = None
     ) -> None:
-        """Removes the channel's oldest stuck message."""
+        """Removes the channel's oldest stuck message once the member confirms."""
         if channel is None:
             channel = interaction.channel
 
-        if await unstick(self.bot, channel):
-            embed = discord.Embed(
-                title="Sticky message disabled!",
-                description=f"Sad to see you go. If you change your mind at anytime, you could use {SlashCommand('sticky enable')} to enable sticky messages again.",
-                colour=0xFF0000,
-            )
-            embed.timestamp = datetime.datetime.now(datetime.timezone.utc)
-            await interaction.response.send_message(embed=embed, ephemeral=True)
-            await store.leave(self.bot.pool, channel.id)
-            await refresh(self.bot)
-        else:
-            embed = discord.Embed(
-                title="Sticky message is not enabled!",
-                description=f"What are you thinking? Sticky message is currently not even enabled in this channel. To enable the function, use {SlashCommand('sticky enable')}.",
-                colour=0xFFFF00,
-            )
-            embed.timestamp = datetime.datetime.now(datetime.timezone.utc)
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+        none = f"{NO} Sticky messages aren't set up in {channel.mention} yet. You can turn them on with {SlashCommand('sticky enable')}."
+        if await store.oldest(self.bot.pool, channel.id) is None:
+            return await say(interaction, none)
+        pressed = await confirm(
+            interaction,
+            f"Remove the sticky message in {channel.mention}? This deletes its saved text and the message itself.",
+            "Remove Sticky",
+        )
+        if pressed is None:
+            return
+        if not await unstick(self.bot, channel):
+            return await pressed.response.edit_message(content=none, view=None)
+        await pressed.response.edit_message(
+            content=f"{YES} The sticky message in {channel.mention} was removed. You can add a new one with {SlashCommand('sticky enable')}.",
+            view=None,
+        )
+        await store.leave(self.bot.pool, channel.id)
+        await refresh(self.bot)
 
+    @sticky_enable.error
     @sticky_disable.error
-    async def sticky_disable_error(
-        self, interaction: discord.Interaction, error: Exception
-    ):
-        """Shows the user why disabling failed."""
-        await interaction.response.send_message(f"```{str(error)}```", ephemeral=True)
+    async def sticky_error(self, interaction: discord.Interaction, error: Exception):
+        """Tells the member why the command failed, without the error text."""
+        await failed(interaction, error)
 
 
 async def setup(bot: commands.Bot) -> None:

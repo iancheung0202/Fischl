@@ -9,6 +9,8 @@ from discord.ext import commands as ext
 from commands.Help import help as help_page
 from commands.Sticky import stickyCommand, stickyEvent
 from commands.Sticky import stickyStore as store
+from utils import replies
+from utils.replies import NO, YES
 
 CHANNEL, OTHER = 111, 222
 
@@ -17,6 +19,7 @@ def channel(channel_id=CHANNEL):
     """A channel that remembers what it was sent and what was deleted in it."""
     found = MagicMock()
     found.id = channel_id
+    found.mention = f"<#{channel_id}>"
     found.deleted = []
     found.next_id = channel_id * 10
 
@@ -162,11 +165,15 @@ async def test_new_place_is_saved_even_when_the_wait_is_cancelled(env):
     assert await stuck(env.pool) == [(CHANNEL, 1111, "rules")]
 
 
-def interaction(env, here=None):
+def interaction(env, here=None, user=1):
     found = MagicMock()
     found.client = env.bot
     found.channel = here or env.channel
+    found.user.id = user
+    found.response.is_done.return_value = False
     found.response.send_message = AsyncMock()
+    found.response.edit_message = AsyncMock()
+    found.edit_original_response = AsyncMock()
     return found
 
 
@@ -184,14 +191,62 @@ def answer(found):
     return embed.title, embed.colour.value
 
 
+def refused(found):
+    """Gives the text of a refusal, which only the member may see."""
+    call = found.response.send_message.await_args
+    assert call.kwargs == {"ephemeral": True}
+    return call.args[0]
+
+
+async def disable(env, found=None, press="yes", meanwhile=None, target=None):
+    """Runs disable up to its confirm question and presses a button; gives the question, its view and the press."""
+    found = found or interaction(env)
+    task = asyncio.create_task(commands(env).disable(found, target))
+    while not found.response.send_message.await_count:
+        await asyncio.sleep(0.01)
+    call = found.response.send_message.await_args
+    assert call.kwargs["ephemeral"] is True
+    view, pressed = call.kwargs["view"], interaction(env)
+    if meanwhile:
+        await meanwhile()
+    if press:
+        await getattr(view, press).callback(pressed)
+    else:
+        view.stop()
+    await task
+    return call.args[0], view, pressed
+
+
+def edited(pressed):
+    """Gives what the confirm question was replaced with."""
+    call = pressed.response.edit_message.await_args
+    assert call.kwargs["view"] is None
+    return call.kwargs["content"]
+
+
+NOT_SET_UP = (
+    f"{NO} Sticky messages aren't set up in <#111> yet. You can turn them on with "
+    "`/sticky enable`."
+)
+REMOVED = (
+    f"{YES} The sticky message in <#111> was removed. You can add a new one with "
+    "`/sticky enable`."
+)
+
+
 async def test_enable_sticks_the_message_and_watches_the_channel(env):
     found = interaction(env)
     await commands(env).enable(found, "rules")
     env.channel.send.assert_awaited_once_with("rules")
     assert await stuck(env.pool) == [(CHANNEL, 1111, "rules")]
     assert env.cog.enabled == {CHANNEL}
-    assert answer(found) == ("Sticky message enabled!", 0x00FF00)
-    assert found.response.send_message.call_args.kwargs["ephemeral"] is True
+    assert answer(found) == ("Sticky Message Enabled", 0x00FF00)
+    sent = found.response.send_message.call_args.kwargs
+    assert sent["ephemeral"] is True
+    assert sent["embed"].description == (
+        f"{YES} Your message now stays at the bottom of <#111>. Use `/sticky enable` "
+        "again to change it, or `/sticky disable` to remove it."
+    )
 
 
 async def test_enable_again_replaces_the_oldest_message(env):
@@ -215,52 +270,149 @@ async def test_enable_answers_even_when_the_reload_fails(env, monkeypatch):
     monkeypatch.setattr(env.cog, "load", AsyncMock(side_effect=OSError))
     found = interaction(env)
     await commands(env).enable(found, "rules")
-    assert answer(found) == ("Sticky message enabled!", 0x00FF00)
+    assert answer(found) == ("Sticky Message Enabled", 0x00FF00)
 
 
-async def test_disable_removes_the_oldest_message_and_stops_watching(env):
+async def test_enable_refuses_a_message_too_long_to_send(env):
     await watch(env, (5, "rules"))
     found = interaction(env)
-    await commands(env).disable(found)
+    await commands(env).enable(found, "x" * 2001)
+    assert refused(found) == (
+        f"{NO} A sticky message can be up to 2,000 characters long, and yours has "
+        "2,001. Shorten it and try again."
+    )
+    env.channel.send.assert_not_awaited()
+    assert env.channel.deleted == []
+    assert await stuck(env.pool) == [(CHANNEL, 5, "rules")]
+    await commands(env).enable(interaction(env), "x" * 2000)
+    assert env.channel.deleted == [5]
+
+
+async def test_enable_where_the_bot_cannot_send_says_so_and_keeps_the_old_one(env):
+    await watch(env, (5, "rules"))
+    env.channel.send.side_effect = discord.Forbidden(MagicMock(status=403), "no")
+    found = interaction(env)
+    await commands(env).enable(found, "new")
+    assert refused(found) == (
+        f"{NO} I can't send messages in <#111>. Give me the **Send Messages** "
+        "permission there and try again."
+    )
+    assert env.channel.deleted == []
+    assert await stuck(env.pool) == [(CHANNEL, 5, "rules")]
+
+
+async def test_disable_asks_first_then_removes_the_oldest_and_stops_watching(env):
+    await watch(env, (5, "rules"))
+    question, view, pressed = await disable(env)
+    assert question == (
+        "⚠️ Remove the sticky message in <#111>? This deletes its saved text and the "
+        "message itself."
+    )
+    assert (view.yes.label, view.yes.style) == (
+        "Remove Sticky",
+        discord.ButtonStyle.danger,
+    )
     assert env.channel.deleted == [5]
     assert await stuck(env.pool) == []
     assert env.cog.enabled == set()
-    assert answer(found) == ("Sticky message disabled!", 0xFF0000)
+    assert edited(pressed) == REMOVED
 
 
-async def test_disable_without_a_message_says_not_enabled(env):
+@pytest.mark.parametrize("press", ["no", None])
+async def test_disable_keeps_the_message_when_cancelled_or_left(env, press):
+    await watch(env, (5, "rules"))
+    found = interaction(env)
+    _, _, pressed = await disable(env, found, press)
+    said = edited(pressed) if press else found.edit_original_response.await_args
+    assert "nothing was changed" in str(said)
+    assert env.channel.deleted == []
+    assert await stuck(env.pool) == [(CHANNEL, 5, "rules")]
+    assert env.cog.enabled == {CHANNEL}
+
+
+async def test_disable_buttons_turn_other_members_away(env):
+    await watch(env, (5, "rules"))
+    found, other = interaction(env), interaction(env, user=2)
+    task = asyncio.create_task(commands(env).disable(found))
+    while not found.response.send_message.await_count:
+        await asyncio.sleep(0.01)
+    view = found.response.send_message.await_args.kwargs["view"]
+    assert not await view.interaction_check(other)
+    assert refused(other) == replies.NOT_YOURS
+    view.stop()
+    await task
+    assert await stuck(env.pool) == [(CHANNEL, 5, "rules")]
+
+
+async def test_disable_without_a_message_says_not_set_up_and_asks_nothing(env):
     await store.enable(env.pool, CHANNEL)
     await env.cog.load()
     found = interaction(env)
     await commands(env).disable(found)
-    assert answer(found) == ("Sticky message is not enabled!", 0xFFFF00)
+    assert refused(found) == NOT_SET_UP
     assert env.cog.enabled == {CHANNEL}
+
+
+async def test_disable_says_so_when_the_message_was_removed_while_asking(env):
+    await watch(env, (5, "rules"))
+    _, _, pressed = await disable(env, meanwhile=lambda: store.take(env.pool, CHANNEL))
+    assert edited(pressed) == NOT_SET_UP
+    assert env.cog.enabled == {CHANNEL}
+
+
+async def test_disable_for_another_channel_names_that_channel(env):
+    await watch(env, (5, "rules"))
+    here = channel(OTHER)
+    question, _, pressed = await disable(
+        env, interaction(env, here), target=env.channel
+    )
+    assert "in <#111>?" in question and edited(pressed) == REMOVED
+    assert env.channel.deleted == [5]
 
 
 async def test_channel_listed_twice_needs_two_disables(env):
     await watch(env, (5, "one"), (6, "two"))
     await env.pool.execute("UPDATE sticky_enabled SET times = 2")
-    await commands(env).disable(interaction(env))
+    await disable(env)
     assert env.cog.enabled == {CHANNEL}
     assert await stuck(env.pool) == [(CHANNEL, 6, "two")]
-    await commands(env).disable(interaction(env))
+    await disable(env)
     assert env.cog.enabled == set()
 
 
 async def test_disable_in_a_channel_that_was_not_listed_only_removes(env):
     await store.add(env.pool, CHANNEL, 5, "rules")
-    found = interaction(env)
-    await commands(env).disable(found)
-    assert answer(found) == ("Sticky message disabled!", 0xFF0000)
+    _, _, pressed = await disable(env)
+    assert edited(pressed) == REMOVED
     assert await stuck(env.pool) == []
 
 
-async def test_command_errors_are_shown_to_the_user(env):
+async def test_command_errors_never_show_the_error_text(env, caplog):
     found = interaction(env)
     cog = commands(env).cog
-    await cog.sticky_enable_error(found, Exception("no"))
-    await cog.sticky_disable_error(found, Exception("no"))
-    found.response.send_message.assert_awaited_with("```no```", ephemeral=True)
+    error = discord.app_commands.CommandInvokeError(MagicMock(), RuntimeError("no"))
+    await cog.sticky_error(found, error)
+    assert refused(found) == replies.WENT_WRONG
+    assert caplog.records[-1].exc_info[1] is error
+    assert cog.sticky_enable.on_error and cog.sticky_disable.on_error
+
+
+async def test_permission_errors_name_the_permission(env):
+    cog = commands(env).cog
+    found = interaction(env)
+    await cog.sticky_error(
+        found, discord.app_commands.MissingPermissions(["manage_messages"])
+    )
+    assert refused(found) == (
+        f"{NO} You need the **Manage Messages** permission to use this."
+    )
+    found = interaction(env)
+    await cog.sticky_error(
+        found, discord.app_commands.BotMissingPermissions(["manage_messages"])
+    )
+    assert refused(found) == (
+        f"{NO} I need the **Manage Messages** permission to do this."
+    )
 
 
 def test_commands_look_the_same():
@@ -272,6 +424,18 @@ def test_commands_look_the_same():
     assert shown == {
         "enable": ("Enable sticky messages in a channel", ["message", "channel"]),
         "disable": ("Disable sticky messages in a channel", ["channel"]),
+    }
+    described = {
+        (c.name, p.name): p.description for c in group.commands for p in c.parameters
+    }
+    assert described == {
+        ("enable", "message"): "The text to keep at the bottom of the channel",
+        ("enable", "channel"): (
+            "The channel to enable sticky messages in (current channel if not provided)"
+        ),
+        ("disable", "channel"): (
+            "The channel to disable sticky messages in (current channel if not provided)"
+        ),
     }
 
 
