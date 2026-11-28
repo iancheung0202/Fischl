@@ -89,7 +89,10 @@ async def test_confirm_gives_none_and_says_so_when_cancelled():
     it, press = interaction(), interaction()
     got, _ = await answer(it, lambda v: v.no.callback(press))
     assert got is None
-    assert "nothing was changed" in press.response.edit_message.await_args.kwargs["content"]
+    assert (
+        "nothing was changed"
+        in press.response.edit_message.await_args.kwargs["content"]
+    )
 
 
 @pytest.mark.asyncio
