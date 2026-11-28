@@ -2,7 +2,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-ABOUT = "🤖 Fischl is a multi-function Genshin-based bot with ticket system with a lot of utility-based slash commands."
+ABOUT = "🤖 Fischl is a server management bot made for HoYoverse communities, with tickets, co-op requests, partnerships, welcome messages, birthday wishes and chat minigames."
 
 
 def invite_view(bot_id):

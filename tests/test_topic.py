@@ -7,6 +7,7 @@ from commands.Utility import topic
 from commands.Utility import topicStore as store
 
 OWNER, REVIEW_CHANNEL, SUGGESTER = 692254240290242601, 1026867655468126249, 42
+YES, NO = "<:yes:1036811164891480194>", "<:no:1036810470860013639>"
 
 
 @pytest.fixture
@@ -25,6 +26,7 @@ def interaction(pool, user=OWNER):
     found.user.mention = f"<@{user}>"
     found.response.send_message = AsyncMock()
     found.response.send_modal = AsyncMock()
+    found.response.is_done = MagicMock(return_value=False)
     found.response.defer = AsyncMock()
     found.followup.send = AsyncMock()
     found.message.edit = AsyncMock()
@@ -50,16 +52,16 @@ async def test_ids_and_commands_look_the_same():
     get, add = topic.Topic.topic_get, topic.Topic.topic_add
     assert (get.name, get.description, get.guild_only) == (
         "topic",
-        "Get a random Genshin topic to chat on",
+        "Get a random Genshin topic to chat about",
         True,
     )
     assert (add.name, add.description, add.guild_only) == (
         "add-topic",
-        "Adds a topic to our bot's database",
+        "Suggest a new topic for /topic",
         False,
     )
     assert [(p.name, p.description) for p in add.parameters] == [
-        ("topic", "ONE topic at a time")
+        ("topic", "One topic per suggestion")
     ]
     view = topic.TopicAcceptRejectView()
     assert view.timeout is None
@@ -79,9 +81,7 @@ async def test_topic_posts_one_saved_topic(cog):
         found.response.defer.assert_awaited_once_with()
         embed = found.followup.send.call_args.kwargs["embed"]
         assert embed.colour.value == 0x00B0FF
-        assert embed.footer.text == (
-            '🆕 Use "/add-topic" to suggest freshly-baked topics to our developer!'
-        )
+        assert embed.footer.text == "🆕 Suggest a new topic with /add-topic."
         seen.add(embed.title)
     assert seen == {"one", "two", "three"}
 
@@ -112,7 +112,7 @@ async def test_add_topic_sends_the_suggestion_to_the_owner(cog, monkeypatch):
     )
     assert isinstance(kwargs["view"], topic.TopicAcceptRejectView)
     found.response.send_message.assert_awaited_once_with(
-        ":white_check_mark: Your topic suggestion has been sent for review!\n\n> new idea"
+        f"{YES} Your topic suggestion was sent for review.\n\n> new idea"
     )
     assert await saved(cog.bot.pool) == [("old one", SUGGESTER), ("old two", SUGGESTER)]
 
@@ -123,7 +123,7 @@ async def test_only_the_owner_may_accept_or_reject(cog):
         found = suggestion(interaction(cog.bot.pool, user=SUGGESTER))
         await button.callback(found)
         found.response.send_message.assert_awaited_once_with(
-            "Only the owner can do this.", ephemeral=True
+            f"{NO} Only the bot owner can review topic suggestions.", ephemeral=True
         )
         found.response.send_modal.assert_not_awaited()
         found.message.edit.assert_not_awaited()
@@ -134,7 +134,7 @@ async def test_accept_opens_the_topic_for_editing(cog):
     await topic.TopicAcceptRejectView().accept.callback(found)
     modal = found.response.send_modal.call_args.args[0]
     assert (modal.title, modal.topic_input.label) == ("Edit Topic", "Topic")
-    assert modal.topic_input.default == "Best element: fire?".split(": ")[0]
+    assert modal.topic_input.default == "Best element: fire?"
     assert (modal.suggester_id, modal.message) == (SUGGESTER, found.message)
 
 
@@ -149,6 +149,13 @@ async def test_reject_marks_the_suggestion(cog):
     )
     assert found.message.edit.call_args.kwargs["view"] is None
     found.response.defer.assert_awaited_once_with()
+
+
+async def test_reject_keeps_a_topic_with_a_colon_whole(cog):
+    found = suggestion(interaction(cog.bot.pool))
+    await topic.TopicAcceptRejectView().reject.callback(found)
+    embed = found.message.edit.call_args.kwargs["embed"]
+    assert embed.description == "Topic: Best element: fire?"
 
 
 async def submit(pool, text):
@@ -171,14 +178,16 @@ async def test_submitting_saves_the_edited_topic(cog):
         0x00FF00,
     )
     assert message.edit.call_args.kwargs["view"] is None
-    found.response.send_message.assert_awaited_once_with("Topic added!", ephemeral=True)
+    found.response.send_message.assert_awaited_once_with(
+        f"{YES} Topic added.", ephemeral=True
+    )
 
 
 async def test_submitting_a_saved_topic_again_is_refused(cog):
     await store.add(cog.bot.pool, "edited", 7)
     found, message = await submit(cog.bot.pool, "edited")
     found.response.send_message.assert_awaited_once_with(
-        "This topic already exists!", ephemeral=True
+        f"{NO} That topic is already saved.", ephemeral=True
     )
     message.edit.assert_not_awaited()
     assert await saved(cog.bot.pool) == [("edited", 7)]

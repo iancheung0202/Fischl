@@ -1,5 +1,4 @@
 import asyncio
-import datetime
 import io
 import re
 
@@ -8,11 +7,13 @@ from discord import app_commands
 from discord.ext import commands
 from PIL import Image, ImageChops, ImageColor, ImageDraw, ImageFont
 
+from commands.Utility.color import BAD_HEX
+from utils.replies import NO, say
+
 FONT = "./assets/ja-jp.ttf"
 SIZE = (3500, 250)
 BACKGROUND = (0, 0, 1)
-TOO_LONG = ":warning: Your text length must not be longer than **30 characters** or else in most cases we cannot fit your text in the image! Please try again by separating your text and do the command multiple times!"
-BAD_HEX = "Hey! It looks like you have given me an invalid hex code. \n\nHex code uses the letters A-F, in addition to the digits 0-9, for a total of 16 symbols. If you have trouble finding the hex code, you could visit [this website](https://https://htmlcolorcodes.com/) to get help."
+TOO_LONG = f"{NO} Your text can be at most 30 characters. Split it up and run the command once for each part."
 
 
 def draw(colour, phrase):
@@ -34,28 +35,16 @@ def draw(colour, phrase):
     return discord.File(file, filename="text.png")
 
 
-async def refuse(interaction, title, description, colour):
-    """Tells the member what was wrong with their input, then stops the command."""
-    embed = discord.Embed(title=title, description=description, colour=colour)
-    embed.set_author(name=interaction.user.name, icon_url=interaction.user.avatar.url)
-    embed.timestamp = datetime.datetime.now(datetime.timezone.utc)
-    embed.set_footer(text="Action terminated")
-    await interaction.followup.send(embed=embed, ephemeral=True)
-    raise Exception()
-
-
 class Text(commands.Cog):
     """The command that writes a phrase in the Genshin font."""
 
     def __init__(self, bot):
         self.bot = bot
 
-    @app_commands.command(
-        name="text", description="Generates texts with Genshin-styled font"
-    )
+    @app_commands.command(name="text", description="Write a phrase in the Genshin font")
     @app_commands.describe(
-        color="The hex code of the color of the text (Format: #ffffff)",
-        phrase="Words to be written",
+        color="Hex code of the text color, such as #ffffff",
+        phrase="The words to write, up to 30 characters",
     )
     async def text(
         self, interaction: discord.Interaction, color: str, phrase: str
@@ -63,12 +52,11 @@ class Text(commands.Cog):
         """Sends the phrase as a picture in the chosen colour."""
         await interaction.response.defer(ephemeral=True)
         if len(phrase) > 30:
-            await refuse(interaction, "Too long!", TOO_LONG, 0x93A7ED)
+            return await say(interaction, TOO_LONG)
         if color[0] != "#":
             color = "#" + color
         if not re.search(r"^#(?:[0-9a-fA-F]{3}){1,2}$", color):
-            red = discord.Color.red()
-            await refuse(interaction, "⚠️ Invalid hex code", BAD_HEX, red)
+            return await say(interaction, BAD_HEX)
 
         colour = ImageColor.getcolor(color, "RGB")
         file = await asyncio.to_thread(draw, colour, phrase)

@@ -3,6 +3,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from commands.Utility import posting
+from utils.replies import NO, YES, say
 
 # Per game: its full name, its redeem page, the link for one code, the button emoji.
 GAMES = {
@@ -26,7 +27,12 @@ GAMES = {
     ),
 }
 DEFAULT_IMAGE = "https://media.discordapp.net/attachments/957252297501577276/965133143365550090/unknown.png"
-MISMATCH = ":x: Number of codes `({})` and reward descriptions `({})` do not match. Please double check."
+MISMATCH = f"{NO} The number of codes ({{}}) and rewards ({{}}) don't match. Give one reward for each code, or leave `reward` empty."
+
+
+def parts(text):
+    """Splits a comma-separated option into its entries."""
+    return [part.strip() for part in text.split(",")]
 
 
 def announcement(game, codes, rewards):
@@ -34,11 +40,10 @@ def announcement(game, codes, rewards):
     name, page, link, emoji = GAMES[game]
     lines = ""
     view = discord.ui.View()
-    for code in codes:
-        reward = rewards[codes.index(code)].strip() if rewards else ""
-        code = code.strip()
-        label = f"**{reward}:** " if rewards else ""
-        lines += f"<:yes:1036811164891480194> {label}`{code}` | **[Direct Link]({link.format(code)})**\n"
+    for index, code in enumerate(codes):
+        reward = rewards[index] if rewards else ""
+        label = f"**{reward}:** " if reward else ""
+        lines += f"{YES} {label}`{code}` | **[Direct Link]({link.format(code)})**\n"
         view.add_item(
             discord.ui.Button(
                 label=reward or code,
@@ -49,8 +54,8 @@ def announcement(game, codes, rewards):
         )
     embed = discord.Embed(
         title=f"Latest {name} Redemption Codes",
-        description=f"""<:link:943068848058413106> ***[Redeem by clicking on the buttons below!]({page})***
-<:MelonBread_KeqingNote:1342924552392671254> **Note:** Codes expire quickly, so make sure to redeem them as soon as possible!
+        description=f"""<:link:943068848058413106> ***[Redeem with the buttons below.]({page})***
+<:MelonBread_KeqingNote:1342924552392671254> **Note:** Codes expire quickly, so redeem them soon.
 
 <:code1:1108803434141982751><:code2:1108803491171934218><:code3:1108803565331431454>
 {lines}""",
@@ -67,7 +72,7 @@ class SendCodes(commands.Cog):
 
     @app_commands.command(
         name="sendcodes",
-        description="Sends a message for redemption codes with links and buttons.",
+        description="Post redemption codes with redeem links and buttons",
     )
     @app_commands.choices(
         game=[
@@ -77,12 +82,12 @@ class SendCodes(commands.Cog):
         ]
     )
     @app_commands.describe(
-        game="The game that the codes belong",
-        codes="The redemption codes you wish to send, each separated by a comma",
-        role="The role you would like to ping alongside this message",
-        reward="Optional description the rewards, each separated by a comma",
-        separate_msg="Whether to send separate messages afterwards for copy & pasting (default: False)",
-        image="One optional image of the reward, inserted in the embed",
+        game="The game the codes are for",
+        codes="The redemption codes, separated by commas",
+        role="A role to ping with the message",
+        reward="What each code gives, separated by commas, in the same order as the codes",
+        separate_msg="Also send each code as its own message for easy copying",
+        image="An image of the rewards to show in the embed",
     )
     @app_commands.guild_only()
     async def sendcode(
@@ -96,13 +101,10 @@ class SendCodes(commands.Cog):
         image: discord.Attachment = None,
     ) -> None:
         """Posts the codes with a redeem button each, then plain copies if asked."""
-        codes = codes.split(",")
-        rewards = reward.split(",") if reward is not None else None
+        codes = parts(codes)
+        rewards = parts(reward) if reward is not None else None
         if rewards and len(codes) != len(rewards):
-            await interaction.response.send_message(
-                MISMATCH.format(len(codes), len(rewards)), ephemeral=True
-            )
-            return
+            return await say(interaction, MISMATCH.format(len(codes), len(rewards)))
 
         embed, view = announcement(game.value, codes, rewards)
         if image is None:
@@ -116,11 +118,11 @@ class SendCodes(commands.Cog):
             return
         if separate_msg:
             await interaction.channel.send(
-                "-# <:BunnyNerd:1224838490743767121> For copy and pasting ⬇️"
+                "-# <:BunnyNerd:1224838490743767121> Copy the codes below ⬇️"
             )
             for code in codes:
-                await interaction.channel.send(code.strip())
-        await interaction.response.send_message(posting.SENT, ephemeral=True)
+                await interaction.channel.send(code)
+        await say(interaction, posting.SENT)
 
 
 async def setup(bot):

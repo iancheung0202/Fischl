@@ -2,9 +2,11 @@ import datetime
 
 import discord
 
+from utils.replies import NO, YES, say
+
 STORAGE_CHANNEL = 1026968305208131645
-NO_PING = "<:no:1036810470860013639> You don't have permissions to mention `@everyone`, `@here`, or other roles!"
-SENT = "<:yes:1036811164891480194> Sent!"
+NO_PING = f"{NO} You need the **Mention Everyone** permission to ping a role with this."
+SENT = f"{YES} Sent."
 
 
 async def hosted(interaction, image, name):
@@ -29,7 +31,7 @@ async def post(interaction, headline, role, embed, view):
     """Posts an announcement in the channel, with a role ping if the member may."""
     if role is not None:
         if not interaction.user.guild_permissions.mention_everyone:
-            await interaction.response.send_message(NO_PING, ephemeral=True)
+            await say(interaction, NO_PING)
             return False
         headline = f"{role.mention} {headline}"
     await interaction.channel.send(

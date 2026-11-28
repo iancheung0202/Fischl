@@ -13,17 +13,17 @@ from commands.Birthday import birthdayStore
 from commands.CoOp import coOpStore
 from commands.Sticky import stickyStore
 from utils.commands import SlashCommand
+from utils.replies import NO, NOT_YOURS, YES, say
 
 BLANK = "<:blank:1036792889121980426>"
 REPLY = "<:reply:1036792837821435976>"
-YES = "<:yes:1036811164891480194>"
-NO = "<:no:1036810470860013639>"
 COLOR = 0x1DBCEB
 SUBCOMMAND = discord.AppCommandOptionType.subcommand
-NOT_AUTHOR = f"{NO} You are not the author of this command"
 DISABLED = f"{NO} Disabled"
 CATEGORY_COLOR = 0xFFFF00
-LOADING = "<a:loading:1026905298088243240>  Loading Server Configuration"
+LOADING = "<a:loading:1026905298088243240> Loading the server configuration."
+LOADED = f"{YES} Server configuration loaded."
+TIMED_OUT = "This menu has expired. Run /help again."
 LINKS = (
     (
         "Invite Bot",
@@ -41,14 +41,12 @@ PLAIN_MINIGAMES = (
     "milestones",
     "gift",
     "summon",
-    "chest",
     "preview",
 )
 MINIGAMES = (*PLAIN_MINIGAMES, "events")
 NOT_UTILITY = (
-    "reload",
-    "update_rewards",
     "send-leaderboard",
+    "fixstreak",
     "Edit Embed",
     "emotes",
     "database",
@@ -135,70 +133,70 @@ def categories():
         (
             "Tickets",
             "🎫",
-            f"The following slash commands are used to setup and deal with tickets. To start using tickets instantly, use {SlashCommand('ticket settings')} and the bot will guide you through the procedures of setting up your ticket system!",
+            f"Private channels where members talk to your staff. Start with {SlashCommand('ticket settings')}, then post a panel with a button or a dropdown.",
             named("ticket"),
             brief,
         ),
         (
             "Co-op System",
             "🎮",
-            f"The following commands are used to setup co-op system in your server. Use {SlashCommand('co-op setup')} to starting setting up the co-op system, and the bot will guide you through the procedures!",
+            f"Lets members ask for co-op help and ping the helpers of their region. Start with {SlashCommand('co-op setup')}.",
             named("co-op"),
             full,
         ),
         (
             "Partnership Panels",
             "🤝",
-            f"The following slash commands are for managing your server’s partnerships. When a user requests for partnership, a private thread is created, just like a ticket. Server representatives can be invited into the thread, and admins can easily add/remove partnered servers to the customizable and auto-updating partnership panels. Use {SlashCommand('partner setup')} to get started!",
+            f"Handles partnership requests in private threads and keeps your partner panels up to date. Start with {SlashCommand('partner setup')}.",
             named("partner"),
             brief,
         ),
         (
             "Sticky Messages",
             "🫧",
-            f"The following slash commands are for setting up sticky messages in different channels. Sticky messages will be stayed at the bottom of the channel no matter what messages are sent afterwards. This function is especially useful when you need give your members a heads up on how to use this chat channel or what they need to know before going ahead and sending any messages. Use {SlashCommand('sticky enable')} to setup sticky messages in a channel.",
+            f"Keeps a message at the bottom of a channel, however many messages are sent after it. Start with {SlashCommand('sticky enable')}.",
             named("sticky"),
             full,
         ),
         (
             "Welcomer",
             "👋",
-            f"The following slash commands are for setting up welcome messages in a server. If enabled, the bot will automatically greet new server members in a designated text channel. You can customize your own greetings to tailor to your server's needs. Use {SlashCommand('welcome settings')} to setup welcome messages.",
+            f"Greets new members in a channel you choose, with your own text and image. Start with {SlashCommand('welcome settings')}.",
             named("welcome"),
             full,
         ),
         (
             "Birthday Wishes",
             "🎂",
-            f"The following slash commands are for wishing users in your server a happy birthday. Member will receive personalized birthday wishes from their favorite characters in servers that have this system enabled. Use {SlashCommand('birthday enable')} to setup birthday wishes in the server.",
+            f"Wishes members a happy birthday with a message from a character. Start with {SlashCommand('birthday enable')}.",
             named("birthday"),
             full,
         ),
         (
             "Chat Minigames",
             "🎉",
-            f"The following slash commands are dedicated to random events that appear in a chat channel. Servers that have random events enabled will have exciting mini-games randomly spawned to the chat based on the chat activity and frequency you provided. Use {SlashCommand('events settings')} to setup and configure random chat events in the server.",
+            f"Minigames that appear in chat as members talk, with Mora to earn and spend. Start with {SlashCommand('events settings')}.",
             is_minigame,
             minigame,
         ),
         (
             "Booster Roles",
             "💎",
-            f"The following slash commands are for rewarding your server boosters with customizable roles and thank-you messages. When a member boosts the server, the bot will automatically send a personalized thank-you message in a designated channel, and the booster can create a custom role. Use {SlashCommand('boosterrole setup')} to setup booster roles in your server.",
+            f"Thanks members who boost the server and lets them make their own role. Start with {SlashCommand('boosterrole setup')}.",
             named("boosterrole"),
             full,
         ),
         (
             "Vanity/Tag Roles",
             "👤",
-            "We also offer features for vanity roles and tag roles. If enabled, the bot will reward your members with an exclusive role for advertising your server in their status *or* for equipping your server tag.",
+            f"Gives a role to members who put your server's invite in their status or wear your server tag. Start with {SlashCommand('vanity enable')} or {SlashCommand('tag enable')}.",
             named("vanity", "tag"),
             full,
         ),
         (
             "Utility Commands",
             "🛠️",
-            "The following slash commands are used for basic functions that many bots offer. These commands are accessible to everyone in the server.",
+            "Small commands that work without any setup.",
             is_utility,
             utility,
         ),
@@ -221,17 +219,17 @@ def overview():
     """Gives the embed that opens `/help`."""
     embed = discord.Embed(
         title="Fischl Help",
-        description="> <a:hoyoverse:1366950037728530472> Fischl is a powerful utility Discord bot **designed with all Hoyoverse communities in mind**. Trusted by numerous large servers, Fischl makes server management effortless with **easy-to-use systems** for *tickets, co-op matchmaking, partnerships, welcomes, birthdays, and fun minigames*. <:HuTaoWow:1253167030748840067>",
+        description="> <a:hoyoverse:1366950037728530472> Fischl is a server management bot **made for HoYoverse communities**, with tickets, co-op requests, partnerships, welcome messages, birthday wishes and chat minigames. <:HuTaoWow:1253167030748840067>",
         color=COLOR,
     )
     embed.add_field(
         name="<:genshin_impact:1103720959950725190> Support Server",
-        value="Head over to our **[support server](https://discord.gg/kaycd3fxHh)** if you have any suggestions, questions or bug reports! :writing_hand:",
+        value="Join the **[support server](https://discord.gg/kaycd3fxHh)** for questions, suggestions and bug reports. :writing_hand:",
         inline=True,
     )
     embed.add_field(
         name="<:slash:1037445915348324505> Command Usage",
-        value="This bot uses [slash commands](https://discord.com/blog/welcome-to-the-new-era-of-discord-apps). Type `/` or **select a category** below to see the list of available bot commands.",
+        value="Fischl uses [slash commands](https://discord.com/blog/welcome-to-the-new-era-of-discord-apps). Type `/`, or **pick a category** below to see its commands.",
         inline=True,
     )
     return embed
@@ -260,7 +258,7 @@ def statistics(client):
         value=(
             f"> App ID: `{client.application_id}`"
             f"\n> Last Reboot: <t:{uptime}:R>"
-            f"\n> Servers Count: `{len(client.guilds)}`"
+            f"\n> Server Count: `{len(client.guilds)}`"
             f"\n> API/Bot Latency: `{int(round(client.latency * 1000, 1))}ms`"
         ),
         inline=True,
@@ -390,7 +388,7 @@ async def configuration(pool, guild):
     """Gives the embed that says which systems the server has on, and where."""
     embed = discord.Embed(
         title="Server Configuration <a:config:1366940834628505650>",
-        description=f"You could view the server settings of the bot in this page instantly. The configuration for **{guild.name}** is as follows:",
+        description=f"The systems set up in **{guild.name}**.",
         color=COLOR,
     )
     systems = {
@@ -411,7 +409,7 @@ async def configuration(pool, guild):
 async def is_stranger(author, interaction):
     """Tells anyone but the member who ran `/help` that the panel is not theirs."""
     if author != interaction.user:
-        await interaction.response.send_message(NOT_AUTHOR, ephemeral=True)
+        await say(interaction, NOT_YOURS)
     return author != interaction.user
 
 
@@ -473,9 +471,7 @@ class HelpPanel(discord.ui.View):
                 continue
             child.disabled = True
             if isinstance(child, Select):
-                child.add_option(
-                    label="Disabled due to timeout", value="X", emoji=NO, default=True
-                )
+                child.add_option(label=TIMED_OUT, value="X", emoji=NO, default=True)
         if hasattr(self, "message"):
             try:
                 await self.message.edit(view=self)
@@ -532,9 +528,7 @@ class HelpPanel(discord.ui.View):
         await interaction.response.send_message(LOADING, ephemeral=True)
         embed = await configuration(interaction.client.pool, interaction.guild)
         await interaction.message.edit(content=None, embed=embed, view=self.fresh())
-        await interaction.edit_original_response(
-            content=f"{YES} Loaded Server Configuration"
-        )
+        await interaction.edit_original_response(content=LOADED)
 
 
 class Help(commands.Cog):

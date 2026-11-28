@@ -16,6 +16,7 @@ from commands.Utility import (
     sendwebevent,
     text,
 )
+from utils.replies import WENT_WRONG
 
 OWNER, IMAGE_CHANNEL = 692254240290242601, 1026968305208131645
 YES, NO = "<:yes:1036811164891480194>", "<:no:1036810470860013639>"
@@ -54,6 +55,7 @@ def interaction(user=5, may_ping=True):
     found.guild.icon.url = "https://cdn/icon.png"
     found.response.send_message = AsyncMock()
     found.response.edit_message = AsyncMock()
+    found.response.is_done = MagicMock(return_value=False)
     found.response.defer = AsyncMock()
     found.followup.send = AsyncMock()
     found.channel.send = AsyncMock()
@@ -137,7 +139,7 @@ async def test_invite():
                     "components": [
                         {
                             "type": 10,
-                            "content": "🤖 Fischl is a multi-function Genshin-based bot with ticket system with a lot of utility-based slash commands.",
+                            "content": "🤖 Fischl is a server management bot made for HoYoverse communities, with tickets, co-op requests, partnerships, welcome messages, birthday wishes and chat minigames.",
                         }
                     ],
                     "accessory": {
@@ -178,10 +180,10 @@ def picture(sent):
 
 def test_text_command():
     said = command_of(cog_of(text), "text")
-    assert said.description == "Generates texts with Genshin-styled font"
+    assert said.description == "Write a phrase in the Genshin font"
     assert options(said) == {
-        "color": "The hex code of the color of the text (Format: #ffffff)",
-        "phrase": "Words to be written",
+        "color": "Hex code of the text color, such as #ffffff",
+        "phrase": "The words to write, up to 30 characters",
     }
 
 
@@ -214,39 +216,30 @@ TEXT_DIGESTS = {
 }
 
 
+BAD_HEX = f"{NO} That isn't a hex code. Use 3 or 6 characters from 0-9 and A-F, such as `#ff0000` or `f00`."
+
+
+def deferred():
+    """An interaction a command has already deferred."""
+    found = interaction()
+    found.response.is_done.return_value = True
+    return found
+
+
 async def test_text_too_long():
-    cog, found = cog_of(text), interaction()
-    with pytest.raises(Exception):
-        await run(cog, "text", found, "#fff", "x" * 31)
-    (), sent = found.followup.send.call_args
-    assert sent["ephemeral"] is True
-    assert no_stamp(sent["embed"]) == {
-        "title": "Too long!",
-        "description": ":warning: Your text length must not be longer than **30 characters** or else in most cases we cannot fit your text in the image! Please try again by separating your text and do the command multiple times!",
-        "color": 0x93A7ED,
-        "author": {"name": "amy", "icon_url": "https://cdn/amy.png"},
-        "footer": {"text": "Action terminated"},
-        "type": "rich",
-        "flags": 0,
-    }
+    cog, found = cog_of(text), deferred()
+    await run(cog, "text", found, "#fff", "x" * 31)
+    found.followup.send.assert_awaited_once_with(
+        f"{NO} Your text can be at most 30 characters. Split it up and run the command once for each part.",
+        ephemeral=True,
+    )
 
 
 @pytest.mark.parametrize("colour", ["#ggg", "ff00", "#12345", "red", "#ff00001"])
 async def test_text_bad_colour(colour):
-    cog, found = cog_of(text), interaction()
-    with pytest.raises(Exception):
-        await run(cog, "text", found, colour, "x" * 30)
-    (), sent = found.followup.send.call_args
-    assert sent["ephemeral"] is True
-    assert no_stamp(sent["embed"]) == {
-        "title": "⚠️ Invalid hex code",
-        "description": "Hey! It looks like you have given me an invalid hex code. \n\nHex code uses the letters A-F, in addition to the digits 0-9, for a total of 16 symbols. If you have trouble finding the hex code, you could visit [this website](https://https://htmlcolorcodes.com/) to get help.",
-        "color": discord.Color.red().value,
-        "author": {"name": "amy", "icon_url": "https://cdn/amy.png"},
-        "footer": {"text": "Action terminated"},
-        "type": "rich",
-        "flags": 0,
-    }
+    cog, found = cog_of(text), deferred()
+    await run(cog, "text", found, colour, "x" * 30)
+    found.followup.send.assert_awaited_once_with(BAD_HEX, ephemeral=True)
 
 
 # /emotes all
@@ -263,7 +256,7 @@ async def test_emotes_pages_and_buttons():
     cog, found = cog_of(emotes), interaction()
     group = cog.__cog_app_commands_group__
     assert (group.name, group.description, group.guild_only) == ("emotes", "…", True)
-    assert command_of(cog, "all").description == "Shows all the emojis in the server"
+    assert command_of(cog, "all").description == "Show every emote in this server"
     found.guild.emojis = [emoji(n, animated=n == 2) for n in range(1, 52)]
     await run(cog, "all", found)
     (), sent = found.response.send_message.call_args
@@ -332,12 +325,13 @@ async def test_emotes_exactly_one_full_page():
     )
 
 
-async def test_emotes_in_a_server_with_none_fails_as_before():
+async def test_emotes_in_a_server_with_none_says_so():
     cog, found = cog_of(emotes), interaction()
     found.guild.emojis = []
-    with pytest.raises(IndexError):
-        await run(cog, "all", found)
-    found.response.send_message.assert_not_awaited()
+    await run(cog, "all", found)
+    found.response.send_message.assert_awaited_once_with(
+        f"{NO} This server has no emotes yet.", ephemeral=True
+    )
 
 
 # the colour lookup both /color and /send-webevent use
@@ -394,17 +388,17 @@ def web(monkeypatch, module, **planned):
 
 def test_webevent_command():
     said = command_of(cog_of(sendwebevent), "send-webevent")
-    assert said.description == "Sends a message for web event in embed"
+    assert said.description == "Post a web event announcement with a link button"
     assert said.guild_only is True
     assert game_choices(said) == GAMES
     assert options(said) == {
-        "game": "The game that the web event belongs",
+        "game": "The game the web event is for",
         "link": "Link to the event",
-        "role": "The role you would like to ping alongside this message",
+        "role": "A role to ping with the message",
         "title": "Event title",
-        "details": "Event description/details",
-        "image": "Embed image",
-        "color": "Embed color in hex code format (e.g. #FFF000)",
+        "details": "Event details",
+        "image": "An image to show in the embed",
+        "color": "Embed color as a hex code, such as #FFF000",
     }
 
 
@@ -426,7 +420,7 @@ async def test_webevent_plain():
     assert buttons(sent["view"]) == [
         (None, "https://e.vent", "<:link:943068848058413106>", discord.ButtonStyle.link)
     ]
-    found.response.send_message.assert_awaited_once_with(f"{YES} Sent!", ephemeral=True)
+    found.response.send_message.assert_awaited_once_with(f"{YES} Sent.", ephemeral=True)
 
 
 async def test_webevent_with_everything(monkeypatch, no_files):
@@ -474,7 +468,7 @@ async def test_webevent_with_everything(monkeypatch, no_files):
             discord.ButtonStyle.link,
         )
     ]
-    found.response.send_message.assert_awaited_once_with(f"{YES} Sent!", ephemeral=True)
+    found.response.send_message.assert_awaited_once_with(f"{YES} Sent.", ephemeral=True)
 
 
 async def test_webevent_colour_the_lookup_cannot_read_is_blurple(monkeypatch):
@@ -484,13 +478,12 @@ async def test_webevent_colour_the_lookup_cannot_read_is_blurple(monkeypatch):
     assert found.channel.send.call_args[1]["embed"].color == discord.Color.blurple()
 
 
-async def test_webevent_fails_when_the_colour_lookup_is_down(monkeypatch):
+async def test_webevent_is_blurple_when_the_colour_lookup_is_down(monkeypatch):
     web(monkeypatch, sendwebevent, status=503)
     cog, found = cog_of(sendwebevent), interaction()
-    with pytest.raises(NameError):
-        await run(cog, "send-webevent", found, game(2), "https://e.vent", color="fff")
-    found.channel.send.assert_not_awaited()
-    found.response.send_message.assert_not_awaited()
+    await run(cog, "send-webevent", found, game(2), "https://e.vent", color="fff")
+    assert found.channel.send.call_args[1]["embed"].color == discord.Color.blurple()
+    found.response.send_message.assert_awaited_once_with(f"{YES} Sent.", ephemeral=True)
 
 
 async def test_webevent_ping_needs_permission(no_files):
@@ -508,14 +501,14 @@ async def test_webevent_ping_needs_permission(no_files):
     channel.send.assert_awaited_once()
     found.channel.send.assert_not_awaited()
     found.response.send_message.assert_awaited_once_with(
-        f"{NO} You don't have permissions to mention `@everyone`, `@here`, or other roles!",
+        f"{NO} You need the **Mention Everyone** permission to ping a role with this.",
         ephemeral=True,
     )
 
 
 # /sendcodes
 
-NOTE = "<:MelonBread_KeqingNote:1342924552392671254> **Note:** Codes expire quickly, so make sure to redeem them as soon as possible!"
+NOTE = "<:MelonBread_KeqingNote:1342924552392671254> **Note:** Codes expire quickly, so redeem them soon."
 BANNER = "<:code1:1108803434141982751><:code2:1108803491171934218><:code3:1108803565331431454>"
 STOCK_IMAGE = "https://media.discordapp.net/attachments/957252297501577276/965133143365550090/unknown.png"
 SITES = [
@@ -542,19 +535,16 @@ SITES = [
 
 def test_sendcodes_command():
     said = command_of(cog_of(sendcodes), "sendcodes")
-    assert (
-        said.description
-        == "Sends a message for redemption codes with links and buttons."
-    )
+    assert said.description == "Post redemption codes with redeem links and buttons"
     assert said.guild_only is True
     assert game_choices(said) == GAMES
     assert options(said) == {
-        "game": "The game that the codes belong",
-        "codes": "The redemption codes you wish to send, each separated by a comma",
-        "role": "The role you would like to ping alongside this message",
-        "reward": "Optional description the rewards, each separated by a comma",
-        "separate_msg": "Whether to send separate messages afterwards for copy & pasting (default: False)",
-        "image": "One optional image of the reward, inserted in the embed",
+        "game": "The game the codes are for",
+        "codes": "The redemption codes, separated by commas",
+        "role": "A role to ping with the message",
+        "reward": "What each code gives, separated by commas, in the same order as the codes",
+        "separate_msg": "Also send each code as its own message for easy copying",
+        "image": "An image of the rewards to show in the embed",
     }
 
 
@@ -571,7 +561,7 @@ async def test_sendcodes_plain(index):
     )
     assert no_stamp(sent["embed"]) == {
         "title": f"Latest {name} Redemption Codes",
-        "description": f"<:link:943068848058413106> ***[Redeem by clicking on the buttons below!]({page})***\n{NOTE}\n\n{BANNER}\n{lines}",
+        "description": f"<:link:943068848058413106> ***[Redeem with the buttons below.]({page})***\n{NOTE}\n\n{BANNER}\n{lines}",
         "color": discord.Color.blurple().value,
         "image": {"url": STOCK_IMAGE},
         "footer": {"text": "Mondstadt", "icon_url": "https://cdn/icon.png"},
@@ -583,7 +573,7 @@ async def test_sendcodes_plain(index):
         for code in ("AAA", "BBB", "AAA")
     ]
     found.channel.send.assert_awaited_once()
-    found.response.send_message.assert_awaited_once_with(f"{YES} Sent!", ephemeral=True)
+    found.response.send_message.assert_awaited_once_with(f"{YES} Sent.", ephemeral=True)
 
 
 @pytest.mark.parametrize("index", [0, 1, 2])
@@ -613,12 +603,12 @@ async def test_sendcodes_with_everything(no_files, index):
     )
     lines = (
         f"{YES} **60 gems:** `AAA` | **[Direct Link]({link.format('AAA')})**\n"
-        f"{YES} **:** `BBB` | **[Direct Link]({link.format('BBB')})**\n"
-        f"{YES} **60 gems:** `AAA` | **[Direct Link]({link.format('AAA')})**\n"
+        f"{YES} `BBB` | **[Direct Link]({link.format('BBB')})**\n"
+        f"{YES} **again:** `AAA` | **[Direct Link]({link.format('AAA')})**\n"
     )
     assert no_stamp(first[1]["embed"]) == {
         "title": f"Latest {name} Redemption Codes",
-        "description": f"<:link:943068848058413106> ***[Redeem by clicking on the buttons below!]({page})***\n{NOTE}\n\n{BANNER}\n{lines}",
+        "description": f"<:link:943068848058413106> ***[Redeem with the buttons below.]({page})***\n{NOTE}\n\n{BANNER}\n{lines}",
         "color": discord.Color.blurple().value,
         "image": {"url": "https://media/stored.png"},
         "footer": {"text": "Mondstadt"},
@@ -628,15 +618,15 @@ async def test_sendcodes_with_everything(no_files, index):
     assert buttons(first[1]["view"]) == [
         ("60 gems", link.format("AAA"), icon, discord.ButtonStyle.link),
         ("BBB", link.format("BBB"), icon, discord.ButtonStyle.link),
-        ("60 gems", link.format("AAA"), icon, discord.ButtonStyle.link),
+        ("again", link.format("AAA"), icon, discord.ButtonStyle.link),
     ]
     assert [call[0] for call in rest] == [
-        ("-# <:BunnyNerd:1224838490743767121> For copy and pasting ⬇️",),
+        ("-# <:BunnyNerd:1224838490743767121> Copy the codes below ⬇️",),
         ("AAA",),
         ("BBB",),
         ("AAA",),
     ]
-    found.response.send_message.assert_awaited_once_with(f"{YES} Sent!", ephemeral=True)
+    found.response.send_message.assert_awaited_once_with(f"{YES} Sent.", ephemeral=True)
 
 
 async def test_sendcodes_counts_must_match():
@@ -644,9 +634,20 @@ async def test_sendcodes_counts_must_match():
     await run(cog, "sendcodes", found, game(0), "AAA,BBB", reward="gems")
     found.channel.send.assert_not_awaited()
     found.response.send_message.assert_awaited_once_with(
-        ":x: Number of codes `(2)` and reward descriptions `(1)` do not match. Please double check.",
+        f"{NO} The number of codes (2) and rewards (1) don't match. Give one reward for each code, or leave `reward` empty.",
         ephemeral=True,
     )
+
+
+async def test_sendcodes_matches_rewards_by_position_and_skips_blank_ones():
+    embed, view = sendcodes.announcement(
+        "genshin", ["AAA", "AAA", "CCC"], ["gems", "", "mora"]
+    )
+    lines = embed.description.strip().split("\n")[-3:]
+    assert lines[0].startswith(f"{YES} **gems:** `AAA` | ")
+    assert lines[1].startswith(f"{YES} `AAA` | ")
+    assert lines[2].startswith(f"{YES} **mora:** `CCC` | ")
+    assert [button.label for button in view.children] == ["gems", "AAA", "mora"]
 
 
 async def test_sendcodes_ping_needs_permission(no_files):
@@ -656,7 +657,7 @@ async def test_sendcodes_ping_needs_permission(no_files):
     channel.send.assert_awaited_once()
     found.channel.send.assert_not_awaited()
     found.response.send_message.assert_awaited_once_with(
-        f"{NO} You don't have permissions to mention `@everyone`, `@here`, or other roles!",
+        f"{NO} You need the **Mention Everyone** permission to ping a role with this.",
         ephemeral=True,
     )
 
@@ -677,7 +678,7 @@ RED = {
 
 def colour_card(name, note, clean, shown, opposite, contrast):
     return {
-        "title": f"Information about {name}",
+        "title": f"Information About {name}",
         "description": f"-# *{note}: {name}*",
         "color": int(clean, 16),
         "fields": [
@@ -711,9 +712,9 @@ def colour_card(name, note, clean, shown, opposite, contrast):
 async def test_color_command(monkeypatch):
     web(monkeypatch, color)
     said = command_of(cog_of(color), "color")
-    assert said.description == "Visualize a hex color with detailed information"
+    assert said.description == "Show a hex color with its name and codes"
     assert options(said) == {
-        "hex": "The hex code of the color (3 or 6 characters, with/without #)"
+        "hex": "Hex code of the color, 3 or 6 characters, with or without #"
     }
     (check,) = said.checks
     found = interaction()
@@ -731,7 +732,7 @@ async def test_color_command(monkeypatch):
         (
             "#F00",
             RED,
-            colour_card("red", "Exact match", "ff0000", "#FF0000", "00ffff", "black"),
+            colour_card("Red", "Exact match", "ff0000", "#FF0000", "00ffff", "black"),
         ),
         (
             "ff0000",
@@ -741,13 +742,13 @@ async def test_color_command(monkeypatch):
                 "contrast": {"value": "#ffffff"},
             },
             colour_card(
-                "red", "Closest named color", "ff0000", "#FF0000", "00ffff", "white"
+                "Red", "Closest named color", "ff0000", "#FF0000", "00ffff", "white"
             ),
         ),
         (
             "##12ab9f",
             {**RED, "contrast": {"value": "#abcdef"}},
-            colour_card("red", "Exact match", "12ab9f", "#FF0000", "ed5460", "#ABCDEF"),
+            colour_card("Red", "Exact match", "12ab9f", "#FF0000", "ed5460", "#ABCDEF"),
         ),
     ],
 )
@@ -772,15 +773,7 @@ async def test_color_bad_format(monkeypatch, typed):
     cog, found = cog_of(color), interaction()
     await run(cog, "color", found, typed)
     assert asked.asked == []
-    (), sent = found.response.send_message.call_args
-    assert sent["ephemeral"] is True
-    assert sent["embed"].to_dict() == {
-        "title": "⚠️ Invalid Hex Format",
-        "description": "Please use a valid 3 or 6 character hex code (e.g., `#ff0000` or `f00`).",
-        "color": discord.Color.red().value,
-        "type": "rich",
-        "flags": 0,
-    }
+    found.response.send_message.assert_awaited_once_with(BAD_HEX, ephemeral=True)
 
 
 @pytest.mark.parametrize(
@@ -795,15 +788,10 @@ async def test_color_no_such_colour(monkeypatch, typed, body):
     web(monkeypatch, color, body=body)
     cog, found = cog_of(color), interaction()
     await run(cog, "color", found, typed)
-    (), sent = found.response.send_message.call_args
-    assert sent["ephemeral"] is True
-    assert sent["embed"].to_dict() == {
-        "title": "⚠️ Invalid Color Code",
-        "description": "The provided hex code doesn't match any valid color.",
-        "color": discord.Color.red().value,
-        "type": "rich",
-        "flags": 0,
-    }
+    found.response.send_message.assert_awaited_once_with(
+        f"{NO} I couldn't find that color. Check the hex code and try again.",
+        ephemeral=True,
+    )
 
 
 async def test_color_black_is_a_colour(monkeypatch):
@@ -813,32 +801,35 @@ async def test_color_black_is_a_colour(monkeypatch):
     cog, found = cog_of(color), interaction()
     await run(cog, "color", found, "000")
     assert found.response.send_message.call_args[1]["embed"].to_dict() == colour_card(
-        "red", "Exact match", "000000", "#000000", "ffffff", "black"
+        "Red", "Exact match", "000000", "#000000", "ffffff", "black"
     )
 
 
-async def test_color_lookup_down_or_broken(monkeypatch):
+async def test_color_lookup_down_or_broken(monkeypatch, caplog):
     web(monkeypatch, color, status=502)
     cog, found = cog_of(color), interaction()
     await run(cog, "color", found, "fff")
     found.response.send_message.assert_awaited_once_with(
-        "⚠️ API Error (Status 502)", ephemeral=True
+        f"{NO} The color lookup isn't answering right now. Please try again in a few minutes.",
+        ephemeral=True,
     )
+    assert "/color lookup answered with status 502" in caplog.text
     web(monkeypatch, color, error=RuntimeError("no network"))
     cog, found = cog_of(color), interaction()
     await run(cog, "color", found, "fff")
-    found.response.send_message.assert_awaited_once_with(
-        "⚠️ An unexpected error occurred: no network", ephemeral=True
-    )
+    found.response.send_message.assert_awaited_once_with(WENT_WRONG, ephemeral=True)
+    assert "no network" not in found.response.send_message.call_args[0][0]
+    assert "no network" in caplog.text
 
 
 async def test_color_cooldown_and_other_errors(monkeypatch):
     web(monkeypatch, color)
+    monkeypatch.setattr("utils.replies.time.time", lambda: 1000.0)
     cog, found = cog_of(color), interaction()
     handler = command_of(cog, "color").on_error
     await handler(cog, found, app_commands.CommandOnCooldown(MagicMock(), 12.34))
     found.response.send_message.assert_awaited_once_with(
-        "⏳ Please wait 12.3s before using this command again.", ephemeral=True
+        f"{NO} You can use this again <t:1013:R>.", ephemeral=True
     )
     with pytest.raises(app_commands.AppCommandError):
         await handler(cog, found, app_commands.AppCommandError("other"))

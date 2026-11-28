@@ -15,20 +15,20 @@ REPLY, BLANK = "<:reply:1036792837821435976>", "<:blank:1036792889121980426>"
 SUB = discord.AppCommandOptionType.subcommand
 TEXT = discord.AppCommandOptionType.string
 GUILD = 10
-NOT_AUTHOR = f"{NO} You are not the author of this command"
+NOT_YOURS = f"{NO} This isn't yours to use. Run the command yourself to get your own."
 OVERVIEW = {
     "title": "Fischl Help",
-    "description": "> <a:hoyoverse:1366950037728530472> Fischl is a powerful utility Discord bot **designed with all Hoyoverse communities in mind**. Trusted by numerous large servers, Fischl makes server management effortless with **easy-to-use systems** for *tickets, co-op matchmaking, partnerships, welcomes, birthdays, and fun minigames*. <:HuTaoWow:1253167030748840067>",
+    "description": "> <a:hoyoverse:1366950037728530472> Fischl is a server management bot **made for HoYoverse communities**, with tickets, co-op requests, partnerships, welcome messages, birthday wishes and chat minigames. <:HuTaoWow:1253167030748840067>",
     "color": 0x1DBCEB,
     "fields": [
         {
             "name": "<:genshin_impact:1103720959950725190> Support Server",
-            "value": "Head over to our **[support server](https://discord.gg/kaycd3fxHh)** if you have any suggestions, questions or bug reports! :writing_hand:",
+            "value": "Join the **[support server](https://discord.gg/kaycd3fxHh)** for questions, suggestions and bug reports. :writing_hand:",
             "inline": True,
         },
         {
             "name": "<:slash:1037445915348324505> Command Usage",
-            "value": "This bot uses [slash commands](https://discord.com/blog/welcome-to-the-new-era-of-discord-apps). Type `/` or **select a category** below to see the list of available bot commands.",
+            "value": "Fischl uses [slash commands](https://discord.com/blog/welcome-to-the-new-era-of-discord-apps). Type `/`, or **pick a category** below to see its commands.",
             "inline": True,
         },
     ],
@@ -81,6 +81,7 @@ def interaction(user="amy"):
     found.client.latency = 0.0456
     found.response.send_message = AsyncMock()
     found.response.edit_message = AsyncMock()
+    found.response.is_done = MagicMock(return_value=False)
     found.response.defer = AsyncMock()
     found.followup.send = AsyncMock()
     found.message.edit = AsyncMock()
@@ -211,23 +212,23 @@ async def page(commands, title):
 
 async def test_menu_is_for_the_author_only():
     found = await pick([], "Tickets", user="bob")
-    found.response.send_message.assert_awaited_once_with(NOT_AUTHOR, ephemeral=True)
+    found.response.send_message.assert_awaited_once_with(NOT_YOURS, ephemeral=True)
     found.response.edit_message.assert_not_awaited()
 
 
 async def test_category_intros():
     intros = {title: (await page([], title))[0] for title, _ in CATEGORIES}
     assert intros == {
-        "Tickets": "The following slash commands are used to setup and deal with tickets. To start using tickets instantly, use </ticket settings:1> and the bot will guide you through the procedures of setting up your ticket system!",
-        "Co-op System": "The following commands are used to setup co-op system in your server. Use </co-op setup:1> to starting setting up the co-op system, and the bot will guide you through the procedures!",
-        "Partnership Panels": "The following slash commands are for managing your server’s partnerships. When a user requests for partnership, a private thread is created, just like a ticket. Server representatives can be invited into the thread, and admins can easily add/remove partnered servers to the customizable and auto-updating partnership panels. Use </partner setup:1> to get started!",
-        "Sticky Messages": "The following slash commands are for setting up sticky messages in different channels. Sticky messages will be stayed at the bottom of the channel no matter what messages are sent afterwards. This function is especially useful when you need give your members a heads up on how to use this chat channel or what they need to know before going ahead and sending any messages. Use </sticky enable:1> to setup sticky messages in a channel.",
-        "Welcomer": "The following slash commands are for setting up welcome messages in a server. If enabled, the bot will automatically greet new server members in a designated text channel. You can customize your own greetings to tailor to your server's needs. Use </welcome settings:1> to setup welcome messages.",
-        "Birthday Wishes": "The following slash commands are for wishing users in your server a happy birthday. Member will receive personalized birthday wishes from their favorite characters in servers that have this system enabled. Use </birthday enable:1> to setup birthday wishes in the server.",
-        "Chat Minigames": "The following slash commands are dedicated to random events that appear in a chat channel. Servers that have random events enabled will have exciting mini-games randomly spawned to the chat based on the chat activity and frequency you provided. Use </events settings:1> to setup and configure random chat events in the server.",
-        "Booster Roles": "The following slash commands are for rewarding your server boosters with customizable roles and thank-you messages. When a member boosts the server, the bot will automatically send a personalized thank-you message in a designated channel, and the booster can create a custom role. Use </boosterrole setup:1> to setup booster roles in your server.",
-        "Vanity/Tag Roles": "We also offer features for vanity roles and tag roles. If enabled, the bot will reward your members with an exclusive role for advertising your server in their status *or* for equipping your server tag.",
-        "Utility Commands": "The following slash commands are used for basic functions that many bots offer. These commands are accessible to everyone in the server.",
+        "Tickets": "Private channels where members talk to your staff. Start with </ticket settings:1>, then post a panel with a button or a dropdown.",
+        "Co-op System": "Lets members ask for co-op help and ping the helpers of their region. Start with </co-op setup:1>.",
+        "Partnership Panels": "Handles partnership requests in private threads and keeps your partner panels up to date. Start with </partner setup:1>.",
+        "Sticky Messages": "Keeps a message at the bottom of a channel, however many messages are sent after it. Start with </sticky enable:1>.",
+        "Welcomer": "Greets new members in a channel you choose, with your own text and image. Start with </welcome settings:1>.",
+        "Birthday Wishes": "Wishes members a happy birthday with a message from a character. Start with </birthday enable:1>.",
+        "Chat Minigames": "Minigames that appear in chat as members talk, with Mora to earn and spend. Start with </events settings:1>.",
+        "Booster Roles": "Thanks members who boost the server and lets them make their own role. Start with </boosterrole setup:1>.",
+        "Vanity/Tag Roles": "Gives a role to members who put your server's invite in their status or wear your server tag. Start with </vanity enable:1> or </tag enable:1>.",
+        "Utility Commands": "Small commands that work without any setup.",
     }
 
 
@@ -295,7 +296,6 @@ async def test_minigame_list():
         "milestones",
         "gift",
         "summon",
-        "chest",
         "preview",
     ]
     listed = [group(name, number) for number, name in enumerate(plain, 1)]
@@ -323,11 +323,10 @@ async def test_each_command_goes_to_the_first_category_that_fits():
         "send-leaderboard": None,
         "boosterrole-x": "Booster Roles",
         "stage": "Vanity/Tag Roles",
-        "reload": None,
-        "update_rewards": None,
         "Edit Embed": None,
         "emotes": None,
         "database": None,
+        "fixstreak": None,
         "Database": "Utility Commands",
     }
     listed = [command(name, 1) for name in names]
@@ -354,7 +353,7 @@ async def test_buttons_are_for_the_author_only():
     for custom_id in ("overview", "statistics", "serverconfig"):
         found = interaction("bob")
         await button(panel, custom_id).callback(found)
-        found.response.send_message.assert_awaited_once_with(NOT_AUTHOR, ephemeral=True)
+        found.response.send_message.assert_awaited_once_with(NOT_YOURS, ephemeral=True)
         found.response.edit_message.assert_not_awaited()
         found.message.edit.assert_not_awaited()
 
@@ -390,7 +389,7 @@ async def test_statistics_button(firebase, monkeypatch):
             },
             {
                 "name": "<:dev:1037445830749204624>  Bot Metadata",
-                "value": "> App ID: `77`\n> Last Reboot: <t:1700000000:R>\n> Servers Count: `3`\n> API/Bot Latency: `45ms`",
+                "value": "> App ID: `77`\n> Last Reboot: <t:1700000000:R>\n> Server Count: `3`\n> API/Bot Latency: `45ms`",
                 "inline": True,
             },
             {
@@ -409,7 +408,8 @@ async def config(found):
     listed = []
     await button(help_page.HelpPanel(listed, "amy"), "serverconfig").callback(found)
     found.response.send_message.assert_awaited_once_with(
-        "<a:loading:1026905298088243240>  Loading Server Configuration", ephemeral=True
+        "<a:loading:1026905298088243240> Loading the server configuration.",
+        ephemeral=True,
     )
     found.response.edit_message.assert_not_awaited()
     (), sent = found.message.edit.call_args
@@ -417,13 +417,13 @@ async def config(found):
     assert isinstance(sent["view"], help_page.HelpPanel)
     assert sent["view"].list is listed and sent["view"].initial_author == "amy"
     found.edit_original_response.assert_awaited_once_with(
-        content=f"{YES} Loaded Server Configuration"
+        content=f"{YES} Server configuration loaded."
     )
     embed = sent["embed"].to_dict()
     assert all(field["inline"] is True for field in embed["fields"])
     assert {k: v for k, v in embed.items() if k != "fields"} == {
         "title": "Server Configuration <a:config:1366940834628505650>",
-        "description": "You could view the server settings of the bot in this page instantly. The configuration for **Mondstadt** is as follows:",
+        "description": "The systems set up in **Mondstadt**.",
         "color": 0x1DBCEB,
         "type": "rich",
         "flags": 0,
@@ -602,7 +602,7 @@ async def test_timeout_turns_off_all_but_the_links():
     ]
     last = panel.children[-1].options[-1]
     assert (last.label, last.value, str(last.emoji), last.default) == (
-        "Disabled due to timeout",
+        "This menu has expired. Run /help again.",
         "X",
         NO,
         True,

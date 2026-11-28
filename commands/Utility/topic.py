@@ -5,9 +5,19 @@ from discord.ext import commands
 
 from commands.Utility import topicStore as store
 from shared.Tickets.tickets import generate
+from utils.replies import NO, YES, say
 
 OWNER = 692254240290242601  # the only one who may accept or reject a topic
 REVIEW_CHANNEL = 1026867655468126249  # where suggestions wait for the owner
+OWNER_ONLY = f"{NO} Only the bot owner can review topic suggestions."
+EXISTS = f"{NO} That topic is already saved."
+ADDED = f"{YES} Topic added."
+
+
+def suggested(message):
+    """Gives the topic written on a suggestion, and the id of who suggested it."""
+    by, topic = message.embeds[0].description.split("\n")[:2]
+    return topic.split(": ", 1)[1], int(by.split(": ", 1)[1].strip("<@>"))
 
 
 class TopicAcceptRejectView(discord.ui.View):
@@ -20,15 +30,8 @@ class TopicAcceptRejectView(discord.ui.View):
     async def accept(self, interaction: discord.Interaction, button: discord.ui.Button):
         """Opens the suggestion for the owner to edit before it is saved."""
         if interaction.user.id != OWNER:
-            await interaction.response.send_message(
-                "Only the owner can do this.", ephemeral=True
-            )
-            return
-        description = interaction.message.embeds[0].description
-        lines = description.split("\n")
-        suggester_mention = lines[0].split(": ")[1]
-        suggester_id = int(suggester_mention.strip("<@>"))
-        topic = lines[1].split(": ")[1]
+            return await say(interaction, OWNER_ONLY)
+        topic, suggester_id = suggested(interaction.message)
         modal = TopicModal(topic, suggester_id, interaction.message)
         await interaction.response.send_modal(modal)
 
@@ -38,13 +41,8 @@ class TopicAcceptRejectView(discord.ui.View):
     async def reject(self, interaction: discord.Interaction, button: discord.ui.Button):
         """Marks the suggestion as rejected."""
         if interaction.user.id != OWNER:
-            await interaction.response.send_message(
-                "Only the owner can do this.", ephemeral=True
-            )
-            return
-        description = interaction.message.embeds[0].description
-        lines = description.split("\n")
-        topic = lines[1].split(": ")[1]
+            return await say(interaction, OWNER_ONLY)
+        topic, _ = suggested(interaction.message)
         embed = discord.Embed(
             title="Topic Suggestion Rejected",
             description=f"Topic: {topic}",
@@ -70,10 +68,7 @@ class TopicModal(discord.ui.Modal, title="Edit Topic"):
         edited_topic = self.topic_input.value
         pool = interaction.client.pool
         if await store.has(pool, edited_topic):
-            await interaction.response.send_message(
-                "This topic already exists!", ephemeral=True
-            )
-            return
+            return await say(interaction, EXISTS)
         await store.add(pool, edited_topic, self.suggester_id)
         embed = discord.Embed(
             title="Topic Suggestion Accepted",
@@ -81,7 +76,7 @@ class TopicModal(discord.ui.Modal, title="Edit Topic"):
             color=0x00FF00,
         )
         await self.message.edit(embed=embed, view=None)
-        await interaction.response.send_message("Topic added!", ephemeral=True)
+        await say(interaction, ADDED)
 
 
 class Topic(commands.Cog):
@@ -93,24 +88,20 @@ class Topic(commands.Cog):
         await store.create(self.bot.pool)
 
     @app_commands.command(
-        name="topic", description="Get a random Genshin topic to chat on"
+        name="topic", description="Get a random Genshin topic to chat about"
     )
     @app_commands.guild_only()
     async def topic_get(self, interaction: discord.Interaction) -> None:
         """Posts one random topic."""
         await interaction.response.defer()
         embed = discord.Embed(title=await store.pick(self.bot.pool), color=0x00B0FF)
-        embed.set_footer(
-            text='🆕 Use "/add-topic" to suggest freshly-baked topics to our developer!'
-        )
+        embed.set_footer(text="🆕 Suggest a new topic with /add-topic.")
         await interaction.followup.send(embed=embed)
 
     @app_commands.command(
-        name="add-topic", description="Adds a topic to our bot's database"
+        name="add-topic", description="Suggest a new topic for /topic"
     )
-    @app_commands.describe(
-        topic="ONE topic at a time",
-    )
+    @app_commands.describe(topic="One topic per suggestion")
     async def topic_add(self, interaction: discord.Interaction, topic: str) -> None:
         """Sends a suggestion, with the saved topics most like it, to the owner."""
         channel = self.bot.get_channel(REVIEW_CHANNEL)
@@ -138,7 +129,7 @@ class Topic(commands.Cog):
         view = TopicAcceptRejectView()
         await channel.send(ping, embed=embed, view=view)
         await interaction.response.send_message(
-            f":white_check_mark: Your topic suggestion has been sent for review!\n\n> {topic}"
+            f"{YES} Your topic suggestion was sent for review.\n\n> {topic}"
         )
 
 

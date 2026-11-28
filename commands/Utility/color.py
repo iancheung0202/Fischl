@@ -5,17 +5,16 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from utils.replies import NO, failed, log, say
+
+BAD_HEX = f"{NO} That isn't a hex code. Use 3 or 6 characters from 0-9 and A-F, such as `#ff0000` or `f00`."
+NOT_FOUND = f"{NO} I couldn't find that color. Check the hex code and try again."
+LOOKUP_DOWN = f"{NO} The color lookup isn't answering right now. Please try again in a few minutes."
+
 
 def complementary(hex_clean):
     """Gives the hex code of the opposite colour."""
     return f"#{0xFFFFFF - int(hex_clean, 16):06x}"
-
-
-def warning(title, description):
-    """Builds the red embed for a hex code that can't be shown."""
-    return discord.Embed(
-        title=title, description=description, color=discord.Color.red()
-    )
 
 
 def details(hex_clean, data):
@@ -25,10 +24,10 @@ def details(hex_clean, data):
     opposite = complementary(hex_clean)
     contrast = data["contrast"]["value"].upper()
     contrast = {"#FFFFFF": "white", "#000000": "black"}.get(contrast, contrast)
-    name = data["name"]["value"].lower()
+    name = data["name"]["value"]
     match = data["name"]["exact_match_name"] and "Exact match" or "Closest named color"
     embed = discord.Embed(
-        title=f"Information about {name}",
+        title=f"Information About {name}",
         description=f"-# *{match}: {name}*",
         color=discord.Color(int(hex_clean, 16)),
     )
@@ -67,43 +66,32 @@ class Color(commands.Cog):
             params={"hex": hex_clean, "format": "json"},
         ) as response:
             if response.status != 200:
-                return await interaction.response.send_message(
-                    f"⚠️ API Error (Status {response.status})", ephemeral=True
-                )
+                log.error("/color lookup answered with status %s", response.status)
+                return await say(interaction, LOOKUP_DOWN)
             embed = details(hex_clean, await response.json())
             await interaction.response.send_message(embed=embed)
 
     @app_commands.command(
-        name="color", description="Visualize a hex color with detailed information"
+        name="color", description="Show a hex color with its name and codes"
     )
     @app_commands.describe(
-        hex="The hex code of the color (3 or 6 characters, with/without #)"
+        hex="Hex code of the color, 3 or 6 characters, with or without #"
     )
     @app_commands.checks.cooldown(3, 30)
     async def color(self, interaction: discord.Interaction, hex: str) -> None:
         """Shows a colour's name, its codes in every format and a swatch."""
         hex_clean = hex.lstrip("#").lower()
         if not re.fullmatch(r"^([a-f0-9]{3}){1,2}$", hex_clean):
-            embed = warning(
-                "⚠️ Invalid Hex Format",
-                "Please use a valid 3 or 6 character hex code (e.g., `#ff0000` or `f00`).",
-            )
-            return await interaction.response.send_message(embed=embed, ephemeral=True)
+            return await say(interaction, BAD_HEX)
         if len(hex_clean) == 3:
             hex_clean = "".join(letter * 2 for letter in hex_clean)
 
         try:
             await self.describe(interaction, hex_clean)
         except (KeyError, ValueError):
-            embed = warning(
-                "⚠️ Invalid Color Code",
-                "The provided hex code doesn't match any valid color.",
-            )
-            await interaction.response.send_message(embed=embed, ephemeral=True)
-        except Exception as e:
-            await interaction.response.send_message(
-                f"⚠️ An unexpected error occurred: {str(e)}", ephemeral=True
-            )
+            await say(interaction, NOT_FOUND)
+        except Exception as error:
+            await failed(interaction, error)
 
     @color.error
     async def color_error(
@@ -111,10 +99,7 @@ class Color(commands.Cog):
     ):
         """Tells a member who is on cooldown how long to wait."""
         if isinstance(error, app_commands.CommandOnCooldown):
-            return await interaction.response.send_message(
-                f"⏳ Please wait {error.retry_after:.1f}s before using this command again.",
-                ephemeral=True,
-            )
+            return await failed(interaction, error)
         raise error
 
 

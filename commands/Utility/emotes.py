@@ -2,6 +2,10 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from utils.replies import NO, say
+
+NONE = f"{NO} This server has no emotes yet."
+
 
 class PaginationView(discord.ui.View):
     """The four arrows under a list of pages."""
@@ -68,10 +72,12 @@ class Emote(commands.GroupCog, name="emotes", group_description="…"):
         self.bot = bot
         super().__init__()
 
-    @app_commands.command(name="all", description="Shows all the emojis in the server")
+    @app_commands.command(name="all", description="Show every emote in this server")
     async def emote_all(self, interaction: discord.Interaction) -> None:
         """Lists the server's emojis, 25 to a page."""
         lines = [written(emoji) for emoji in interaction.guild.emojis]
+        if not lines:
+            return await say(interaction, NONE)
         title = f"Emotes in {interaction.guild.name}"
         pages = [
             discord.Embed(title=title, description="".join(lines[start : start + 25]))
