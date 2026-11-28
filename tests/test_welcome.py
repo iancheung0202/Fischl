@@ -407,8 +407,13 @@ async def test_settings_command_offers_to_enable(firebase):
     it = press()
     await Welcome.welcome_settings.callback(Welcome(client()), it)
     sent = it.followup.send.call_args.kwargs
-    assert sent["embed"].title == "Welcome System"
+    assert sent["embed"].title == "Welcome Messages"
+    assert sent["embed"].description == (
+        "Welcome messages aren't set up in this server yet. Press **Set Up Welcome**"
+        " to build one."
+    )
     assert isinstance(sent["view"], WelcomeEnableView)
+    assert sent["view"].enable_system.label == "Set Up Welcome"
 
 
 async def test_enable_opens_an_empty_editor_and_saves_nothing(firebase):
@@ -436,15 +441,16 @@ async def test_toggle_image_needs_a_background(firebase, fresh):
     view = WelcomeSettingsView(WelcomeEditor(GUILD), guild())
     it = press()
     await view.toggle_image.callback(it)
-    assert (
-        "No custom background image found" in it.response.send_message.call_args[0][0]
+    assert it.response.send_message.call_args[0][0] == (
+        f"{module.NO} This server has no background image yet. Add one with"
+        " `/welcome upload` first."
     )
     assert not view.editor.welcome_image_enabled
     with_background(fresh)
     it = press()
     await view.toggle_image.callback(it)
     assert view.editor.welcome_image_enabled
-    assert view.toggle_image.label == "Disable Custom Image"
+    assert view.toggle_image.label == "Turn Off Custom Image"
     assert view.toggle_image.style == discord.ButtonStyle.danger
 
 
@@ -455,13 +461,32 @@ async def test_disable_removes_only_this_server(firebase):
     view = WelcomeSettingsView(WelcomeEditor(GUILD), guild())
     it = press()
     await view.disable_system.callback(it)
+    asked = it.response.edit_message.call_args.kwargs
+    assert asked["embed"].title == "⚠️ Turn Off Welcome Messages?"
+    assert asked["embed"].description == (
+        "This deletes this server's welcome message: its text, embed, link buttons"
+        " and channel. The background image you uploaded is kept.\n\n"
+        "**This cannot be undone.**"
+    )
+    assert [item.label for item in asked["view"].children] == [
+        "Turn Off Welcome",
+        "Cancel",
+    ]
+    assert db.reference(f"/WelcomeV2/{GUILD}").get() == modern()
+    back = press()
+    await asked["view"].cancel_disable.callback(back)
+    assert back.response.edit_message.call_args.kwargs["view"] is view
+    assert db.reference(f"/WelcomeV2/{GUILD}").get() == modern()
+    it = press()
+    await asked["view"].confirm_disable.callback(it)
     assert db.reference(f"/WelcomeV2/{GUILD}").get() is None
     assert db.reference("/WelcomeV2/99").get()
     left = list(db.reference("/Welcome").get().values())
     assert [record["Server ID"] for record in left] == [99]
     assert not db.reference("/Welcome Content").get()
     shown = it.edit_original_response.call_args.kwargs
-    assert shown["embed"].title == "Welcome System Disabled" and shown["view"] is None
+    assert shown["embed"].title == "Welcome Messages Turned Off"
+    assert shown["view"] is None
     assert await greet(client(), member()) == OFF
 
 
@@ -497,7 +522,9 @@ async def test_fields_screen_adds_edits_and_removes(firebase):
     assert view.select not in view.children
     it = press()
     await view.edit.callback(it)
-    assert it.response.send_message.call_args.args[0] == "Please select a field first!"
+    assert it.response.send_message.call_args.args[0] == (
+        f"{module.NO} Select a field first."
+    )
     modal = WelcomeFieldModal(view)
     for child, value in zip(modal.children, ["Name", "Value", "n"]):
         child._value = value
@@ -529,7 +556,7 @@ async def test_links_screen_previews_the_buttons(firebase):
     ]
     it = press(data={"values": ["0"]})
     await view.pick(it)
-    assert it.followup.send.call_args.args == ("**Button Preview:**",)
+    assert it.followup.send.call_args.args == ("**Button Preview**",)
     assert it.followup.send.call_args.kwargs["view"].children[0].url == "https://x.y"
 
 
@@ -546,7 +573,9 @@ async def test_upload_refuses_a_file_that_is_not_an_image(firebase):
     await Welcome.welcome_upload.callback(
         Welcome(client()), it, SimpleNamespace(content_type=None)
     )
-    assert "valid image file" in it.response.send_message.call_args.args[0]
+    assert it.response.send_message.call_args.args[0] == (
+        f"{module.NO} That file isn't an image. Upload a PNG or JPG."
+    )
 
 
 async def test_upload_crops_dims_and_turns_the_card_on(firebase, fresh):
@@ -562,24 +591,36 @@ async def test_upload_crops_dims_and_turns_the_card_on(firebase, fresh):
     assert saved.size == module.CARD_SIZE
     assert saved.convert("RGB").getpixel((5, 5)) == (120, 60, 30)
     assert db.reference(f"/WelcomeV2/{GUILD}/welcome_image_enabled").get() is True
-    assert "Background Uploaded!" in it.followup.send.call_args.kwargs["embed"].title
+    done = it.followup.send.call_args.kwargs["embed"]
+    assert done.title == f"{module.YES} Background Uploaded"
+    assert done.description == (
+        "Your background image is saved. Turn the welcome card on or off in"
+        " `/welcome settings`."
+    )
 
 
 async def test_sample_reports_each_outcome(firebase):
     cog, it = Welcome(client()), press()
     await Welcome.welcome_sample.callback(cog, it)
-    embed = it.followup.send.call_args.kwargs["embed"]
-    assert embed.title == "Welcome message not enabled!"
+    assert it.followup.send.call_args.args[0] == (
+        f"{module.NO} Welcome messages aren't set up in this server yet. An admin"
+        " can turn them on with `/welcome settings`."
+    )
     db.reference(f"/WelcomeV2/{GUILD}").set(modern() | {"channel_id": None})
     await Welcome.welcome_sample.callback(cog, it)
-    assert "not properly configured" in it.followup.send.call_args.args[0]
+    assert it.followup.send.call_args.args[0] == (
+        f"{module.NO} The welcome message isn't finished yet. Pick a channel and add"
+        " some content in `/welcome settings`."
+    )
     db.reference(f"/WelcomeV2/{GUILD}").set(modern() | {"channel_id": 51})
     await Welcome.welcome_sample.callback(cog, it)
-    assert "Welcome channel not found" in it.followup.send.call_args.args[0]
+    assert it.followup.send.call_args.args[0] == (
+        f"{module.NO} I couldn't find the welcome channel. Pick a new one in"
+        " `/welcome settings`."
+    )
     db.reference(f"/WelcomeV2/{GUILD}").set(modern())
     await Welcome.welcome_sample.callback(cog, it)
-    done = it.followup.send.call_args.kwargs["embed"].description
-    assert done == f"{module.YES} Sample message sent to <#50>"
+    assert it.followup.send.call_args.args[0] == (f"{module.YES} Sample sent to <#50>.")
     assert cog.bot.channel.send.call_args.kwargs["content"] == "Hi <@7>"
 
 
@@ -625,7 +666,7 @@ async def test_disable_removes_duplicate_old_records(firebase):
             db.reference(f"{path}/{key}").set({"Server ID": GUILD})
         db.reference(f"{path}/c").set({"Server ID": 99})
     view = WelcomeSettingsView(WelcomeEditor(GUILD), guild())
-    await view.disable_system.callback(press())
+    await module.ConfirmDisableView(view).confirm_disable.callback(press())
     assert list(db.reference("/Welcome").get()) == ["c"]
     assert list(db.reference("/Welcome Content").get()) == ["c"]
 
@@ -634,7 +675,8 @@ async def test_disable_alongside_a_save_leaves_no_orphan(firebase):
     made = WelcomeEditor(GUILD)
     made.channel_id = CHANNEL
     view = WelcomeSettingsView(WelcomeEditor(GUILD), guild())
-    await asyncio.gather(made.save(), view.disable_system.callback(press()))
+    confirm = module.ConfirmDisableView(view)
+    await asyncio.gather(made.save(), confirm.confirm_disable.callback(press()))
     assert not db.reference("/Welcome").get()
     assert not db.reference("/Welcome Content").get()
     assert db.reference(f"/WelcomeV2/{GUILD}").get() is None
@@ -663,3 +705,18 @@ def test_background_accepts_palette_and_print_images(fresh, kind):
     assert saved.size == module.CARD_SIZE and saved.mode == "RGB"
     assert os.listdir(fresh).count("9.png") == 1
     assert not [name for name in os.listdir(fresh) if name.endswith(".tmp")]
+
+
+async def test_a_failed_command_is_explained_without_its_error(firebase, caplog):
+    cog, checks = Welcome(client()), discord.app_commands
+    it = press()
+    await cog.cog_app_command_error(it, checks.MissingPermissions(["manage_guild"]))
+    assert it.response.send_message.call_args.args[0] == (
+        f"{module.NO} You need the **Manage Server** permission to use this."
+    )
+    it.response.is_done.return_value = True
+    await cog.cog_app_command_error(it, RuntimeError("secret detail"))
+    assert it.followup.send.call_args.args[0] == (
+        f"{module.NO} Something went wrong on our side. Please try again in a moment."
+    )
+    assert "secret detail" in caplog.text

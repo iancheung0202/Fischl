@@ -17,6 +17,7 @@ from discord.ui import Button, ChannelSelect, Modal, Select, View
 from firebase_admin import db
 
 from ..Utility.embed import link_emoji, now, text_input
+from ..Utility.replies import failed
 
 YES = "<:yes:1036811164891480194>"
 NO = "<:no:1036810470860013639>"
@@ -34,9 +35,14 @@ ENABLE_TIMEOUT = 1800
 LEGACY_CACHE_SECONDS = 300
 COLOR_API = "https://www.thecolorapi.com/id"
 HEX_DIGITS = set("0123456789abcdefABCDEF")
-NOT_ENABLED = (
-    "This server does not have welcome message enabled! Use `/welcome settings` to"
-    " enable first."
+NOT_SET_UP = (
+    f"{NO} Welcome messages aren't set up in this server yet. An admin can turn them"
+    " on with `/welcome settings`."
+)
+DISABLE_WARNING = (
+    "This deletes this server's welcome message: its text, embed, link buttons and"
+    " channel. The background image you uploaded is kept.\n\n"
+    "**This cannot be undone.**"
 )
 # Why a welcome message was not sent: half set up, turned off, or its channel is gone.
 UNSET, OFF, GONE = "unset", "off", "gone"
@@ -518,7 +524,7 @@ class WelcomeMessageContentModal(WelcomeModal):
         self.add_item(
             text_input(
                 "Message Content",
-                "Normal message content (appears above embed)",
+                "Text shown above the embed",
                 self.editor.message_content,
                 max_length=2000,
                 style=discord.TextStyle.paragraph,
@@ -668,7 +674,7 @@ class WelcomeButtonLinkModal(WelcomeModal):
         )
         self.add_item(
             text_input(
-                "Emoji (optional)", "Format: <:name:id> or unicode emoji", link["emoji"]
+                "Emoji (optional)", "A unicode emoji or <:name:id>", link["emoji"]
             )
         )
 
@@ -768,7 +774,7 @@ class ListView(EditorView):
         """Asks for new values of the selected entry."""
         if self.selected_index is None:
             noun = self.noun.lower()
-            return await self.refuse(interaction, f"Please select a {noun} first!")
+            return await self.refuse(interaction, f"{NO} Select a {noun} first.")
         await interaction.response.send_modal(self.modal(self, self.selected_index))
 
     @discord.ui.button(style=discord.ButtonStyle.danger, emoji="🗑️", row=1)
@@ -776,7 +782,7 @@ class ListView(EditorView):
         """Removes the selected entry."""
         if self.selected_index is None:
             noun = self.noun.lower()
-            return await self.refuse(interaction, f"Please select a {noun} first!")
+            return await self.refuse(interaction, f"{NO} Select a {noun} first.")
         await interaction.response.defer()
         self.entries().pop(self.selected_index)
         self.selected_index = None
@@ -834,7 +840,7 @@ class WelcomeButtonLinksEditorView(ListView):
             )
         with contextlib.suppress(discord.HTTPException):
             await interaction.followup.send(
-                "**Button Preview:**", view=preview, ephemeral=True
+                "**Button Preview**", view=preview, ephemeral=True
             )
 
 
@@ -844,7 +850,7 @@ class WelcomeSettingsView(EditorView):
     def __init__(self, editor: WelcomeEditor, guild: discord.Guild):
         super().__init__(editor, guild)
         self.channel_select = ChannelSelect(
-            placeholder="Select welcome channel...",
+            placeholder="Select the welcome channel",
             channel_types=[discord.ChannelType.text],
         )
         self.channel_select.callback = self.select_channel
@@ -855,7 +861,7 @@ class WelcomeSettingsView(EditorView):
         channel = editor.channel_id and self.guild.get_channel(editor.channel_id)
         self.channel_select.default_values = [channel] if channel else []
         enabled = editor.welcome_image_enabled
-        self.toggle_image.label = f"{'Disable' if enabled else 'Enable'} Custom Image"
+        self.toggle_image.label = f"Turn {'Off' if enabled else 'On'} Custom Image"
         self.toggle_image.style = (
             discord.ButtonStyle.danger if enabled else discord.ButtonStyle.success
         )
@@ -865,8 +871,8 @@ class WelcomeSettingsView(EditorView):
             embed = discord.Embed(
                 title="Welcome Message Settings",
                 description=(
-                    "Configure your server's welcome message using the options below."
-                    " Right now, no welcome message is set up."
+                    "Use the options below to build your server's welcome message."
+                    " Nothing is set yet."
                 ),
                 color=discord.Color.blue(),
             )
@@ -925,8 +931,8 @@ class WelcomeSettingsView(EditorView):
         if not os.path.exists(background(interaction.guild_id)):
             return await self.refuse(
                 interaction,
-                f"{NO} No custom background image found! Use `/welcome upload` to add"
-                " one first.",
+                f"{NO} This server has no background image yet. Add one with"
+                " `/welcome upload` first.",
             )
         await interaction.response.defer()
         self.editor.welcome_image_enabled = not self.editor.welcome_image_enabled
@@ -941,20 +947,19 @@ class WelcomeSettingsView(EditorView):
         embed = discord.Embed(
             title="Welcome Message Variables",
             description=(
-                "Use these variables in your welcome message to display dynamic"
-                " content:"
+                "Put these in your welcome message and I fill them in for each new"
+                " member."
             ),
             color=discord.Color.blue(),
         )
         embed.add_field(
             name="Available Variables",
             value=(
-                "`{mention}` - Mentions the new user\n"
-                "`{user}` - Displays the username\n"
-                "`{server}` - Displays the server name\n"
+                "`{mention}` - Mentions the new member\n"
+                "`{user}` - Shows their username\n"
+                "`{server}` - Shows the server name\n"
                 "`{count}` - Shows the member count\n"
-                "`{count-th}` - Shows the member count with ordinal (1st, 2nd, 3rd,"
-                " etc.)"
+                "`{count-th}` - Shows the member count as 1st, 2nd, 3rd and so on"
             ),
             inline=False,
         )
@@ -965,8 +970,30 @@ class WelcomeSettingsView(EditorView):
         )
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
-    @discord.ui.button(label="Disable System", style=discord.ButtonStyle.danger, row=1)
+    @discord.ui.button(
+        label="Turn Off Welcome", style=discord.ButtonStyle.danger, row=1
+    )
     async def disable_system(self, interaction: discord.Interaction, button: Button):
+        """Asks before the server's welcome message is deleted."""
+        embed = discord.Embed(
+            title="⚠️ Turn Off Welcome Messages?",
+            description=DISABLE_WARNING,
+            color=discord.Color.red(),
+        )
+        await interaction.response.edit_message(
+            content=None, embed=embed, view=ConfirmDisableView(self)
+        )
+
+
+class ConfirmDisableView(View):
+    """Turns welcomes off for the server, or goes back to the editor."""
+
+    def __init__(self, settings: WelcomeSettingsView):
+        super().__init__(timeout=60)
+        self.settings = settings
+
+    @discord.ui.button(label="Turn Off Welcome", style=discord.ButtonStyle.danger)
+    async def confirm_disable(self, interaction: discord.Interaction, button: Button):
         """Deletes the server's welcome message, from the old lists too."""
         await interaction.response.defer()
         guild_id = interaction.guild_id
@@ -978,12 +1005,20 @@ class WelcomeSettingsView(EditorView):
             await asyncio.gather(*map(remove, paths))
             legacy_cache["at"] = None
         embed = discord.Embed(
-            title="Welcome System Disabled",
-            description="The welcome system has been disabled for this server.",
+            title="Welcome Messages Turned Off",
+            description=(
+                "This server's welcome message was deleted. Set it up again any time"
+                " with `/welcome settings`."
+            ),
             color=discord.Color.red(),
             timestamp=now(),
         )
         await interaction.edit_original_response(content=None, embed=embed, view=None)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel_disable(self, interaction: discord.Interaction, button: Button):
+        """Goes back to the editor with nothing changed."""
+        await self.settings.show(interaction)
 
 
 class WelcomeEnableView(View):
@@ -993,21 +1028,12 @@ class WelcomeEnableView(View):
         super().__init__(timeout=ENABLE_TIMEOUT)
 
     @discord.ui.button(
-        label="Enable System", style=discord.ButtonStyle.green, emoji="✅"
+        label="Set Up Welcome", style=discord.ButtonStyle.green, emoji="👋"
     )
     async def enable_system(self, interaction: discord.Interaction, button: Button):
         """Opens an empty editor; nothing is saved until something is set."""
         editor = WelcomeEditor(interaction.guild_id)
         await WelcomeSettingsView(editor, interaction.guild).show(interaction)
-
-
-async def report(interaction: discord.Interaction, error: Exception) -> None:
-    """Shows a command's error to the member who ran it."""
-    text = f"```{error}```"
-    if interaction.response.is_done():
-        await interaction.followup.send(text, ephemeral=True)
-    else:
-        await interaction.response.send_message(text, ephemeral=True)
 
 
 @app_commands.guild_only()
@@ -1019,11 +1045,11 @@ class Welcome(commands.GroupCog, name="welcome"):
         super().__init__()
 
     async def cog_app_command_error(self, interaction, error) -> None:
-        await report(interaction, error)
+        await failed(interaction, error)
 
     @app_commands.command(
         name="settings",
-        description="Configure the welcome message with an advanced editor",
+        description="Set up and edit this server's welcome message",
     )
     @app_commands.checks.has_permissions(manage_guild=True)
     async def welcome_settings(self, interaction: discord.Interaction) -> None:
@@ -1034,10 +1060,10 @@ class Welcome(commands.GroupCog, name="welcome"):
             view = WelcomeSettingsView(editor, interaction.guild)
             return await view.show(interaction)
         embed = discord.Embed(
-            title="Welcome System",
+            title="Welcome Messages",
             description=(
-                "The welcome system is currently disabled. Enable it to welcome new"
-                " members with custom messages!"
+                "Welcome messages aren't set up in this server yet. Press **Set Up"
+                " Welcome** to build one."
             ),
             color=discord.Color.orange(),
         )
@@ -1048,9 +1074,7 @@ class Welcome(commands.GroupCog, name="welcome"):
         description="Upload a custom background image for welcome messages",
     )
     @app_commands.describe(
-        background_image=(
-            "The background image for welcome messages (will be cropped to 1024x576)"
-        )
+        background_image="The background image, which is cropped to 1024x576"
     )
     @app_commands.checks.has_permissions(manage_guild=True)
     async def welcome_upload(
@@ -1059,7 +1083,7 @@ class Welcome(commands.GroupCog, name="welcome"):
         """Saves the server's card background and turns the card on."""
         if not (background_image.content_type or "").startswith("image/"):
             return await interaction.response.send_message(
-                f"{NO} Please upload a valid image file!", ephemeral=True
+                f"{NO} That file isn't an image. Upload a PNG or JPG.", ephemeral=True
             )
         await interaction.response.defer(ephemeral=True)
         guild_id = interaction.guild_id
@@ -1070,9 +1094,10 @@ class Welcome(commands.GroupCog, name="welcome"):
             if data and not data.get("welcome_image_enabled"):
                 await write(f"/WelcomeV2/{guild_id}/welcome_image_enabled", True)
         embed = discord.Embed(
-            title=f"{YES} Background Uploaded!",
+            title=f"{YES} Background Uploaded",
             description=(
-                "Custom background image has been uploaded and processed successfully."
+                "Your background image is saved. Turn the welcome card on or off"
+                " in `/welcome settings`."
             ),
             color=discord.Color.green(),
             timestamp=now(),
@@ -1081,7 +1106,7 @@ class Welcome(commands.GroupCog, name="welcome"):
 
     @app_commands.command(
         name="sample",
-        description="Sends a sample welcome message to the configured channel",
+        description="Send a sample welcome message to the welcome channel",
     )
     @app_commands.checks.has_permissions(manage_guild=True)
     async def welcome_sample(self, interaction: discord.Interaction) -> None:
@@ -1090,27 +1115,17 @@ class Welcome(commands.GroupCog, name="welcome"):
         channel = await greet(self.bot, interaction.user, dm=False)
         if channel == UNSET:
             return await interaction.followup.send(
-                f"{NO} Welcome system is not properly configured! Use `/welcome"
-                " settings` first."
+                f"{NO} The welcome message isn't finished yet. Pick a channel and add"
+                " some content in `/welcome settings`."
             )
         if channel == GONE:
             return await interaction.followup.send(
-                f"{NO} Welcome channel not found! It may have been deleted."
+                f"{NO} I couldn't find the welcome channel. Pick a new one in"
+                " `/welcome settings`."
             )
         if channel == OFF:
-            embed = discord.Embed(
-                title="Welcome message not enabled!",
-                description=NOT_ENABLED,
-                colour=0xFF0000,
-                timestamp=now(),
-            )
-            return await interaction.followup.send(embed=embed)
-        embed = discord.Embed(
-            description=f"{YES} Sample message sent to {channel.mention}",
-            colour=0x00FF00,
-            timestamp=now(),
-        )
-        await interaction.followup.send(embed=embed)
+            return await interaction.followup.send(NOT_SET_UP)
+        await interaction.followup.send(f"{YES} Sample sent to {channel.mention}.")
 
 
 class OnWelcomeMemberJoin(commands.Cog):
