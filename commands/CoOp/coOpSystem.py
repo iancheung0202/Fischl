@@ -8,8 +8,10 @@ from discord.ext import commands
 from enkapy import Enka
 
 from commands.CoOp import coOpStore as store
+from commands.CoOp import coOpTexts as texts
 from commands.CoOp import reputationStore
 from utils.commands import SlashCommand
+from utils.replies import NO, YES, confirm, failed, log, say
 
 # Each region's name, the setting holding its helper role, and its embed colour.
 REGIONS = (
@@ -20,6 +22,22 @@ REGIONS = (
 )
 # Liyue Harbor's Carry Committee may claim a request in any region.
 CARRY = {1073116154798809098: 1145946099270549535}
+
+
+def not_set_up():
+    """Gives the reply for a server where co-op is off."""
+    return (
+        f"{NO} Co-op isn't set up in this server yet. "
+        f"An admin can turn it on with {SlashCommand('co-op setup')}."
+    )
+
+
+def no_channel():
+    """Gives the reply for a server whose co-op channel was deleted."""
+    return (
+        f"{NO} The co-op channel no longer exists. An admin can pick a new one by "
+        f"running {SlashCommand('co-op disable')} and then {SlashCommand('co-op setup')}."
+    )
 
 
 async def closeCoOpRequest(interaction):
@@ -33,33 +51,23 @@ async def closeCoOpRequest(interaction):
         or interaction.user.guild_permissions.administrator
     ):
         embed = interaction.message.embeds[0]
-        content = interaction.message.content
-        emote_pattern = r"<:[^:]+:[0-9]+>"
-        modifiedContent = re.sub(emote_pattern, "<:yes:1036811164891480194>", content)
-        modifiedContent = re.sub(
-            r"is requesting for.*",
-            "no longer needs co-op help. <:resolved:1364813186028797984>",
-            modifiedContent,
-        )
-        modifiedContent = modifiedContent.replace("**", "")
         await interaction.response.edit_message(
-            content=modifiedContent, embed=embed, view=CoOpViewResolved()
+            content=texts.closed(interaction.message.content),
+            embed=embed,
+            view=CoOpViewResolved(),
         )
     else:
-        await interaction.response.send_message(
-            "<:no:1036810470860013639> Only the user who requested for this help can perform this action.",
-            ephemeral=True,
-        )
+        await interaction.response.send_message(texts.NOT_REQUESTER, ephemeral=True)
 
 
 class CoOpHelpModal(discord.ui.Modal):
 
-    def __init__(self, title="Request Co-op Help", uid_default=None, wl_default=None):
+    def __init__(self, title=texts.FORM, uid_default=None, wl_default=None):
         super().__init__(title=title, timeout=None)
         self.uid = discord.ui.TextInput(
             label="Your UID",
             style=discord.TextStyle.short,
-            placeholder="Enter your UID",
+            placeholder=texts.UID_HINT,
             required=True,
             default=str(uid_default) if uid_default else "",
             max_length=10,
@@ -67,7 +75,7 @@ class CoOpHelpModal(discord.ui.Modal):
         self.wl = discord.ui.TextInput(
             label="Your World Level",
             style=discord.TextStyle.short,
-            placeholder="Enter only a number",
+            placeholder="Your World Level, 0 to 9",
             required=True,
             default=str(wl_default) if wl_default else "",
             max_length=1,
@@ -75,14 +83,14 @@ class CoOpHelpModal(discord.ui.Modal):
         self.runs = discord.ui.TextInput(
             label="Number of Runs",
             style=discord.TextStyle.short,
-            placeholder="Enter only a number",
+            placeholder=texts.RUNS_HINT,
             required=True,
             max_length=2,
         )
         self.request = discord.ui.TextInput(
             label="Your Help Request",
             style=discord.TextStyle.long,
-            placeholder="What do you need help on?",
+            placeholder=texts.REQUEST_HINT,
             required=True,
             max_length=2000,
         )
@@ -100,10 +108,7 @@ class CoOpHelpModal(discord.ui.Modal):
         settings = await store.server(pool, interaction.guild.id)
         coop_channel = interaction.client.get_channel(settings["channel_id"])
         if coop_channel is None:
-            await interaction.response.send_message(
-                "<:no:1036810470860013639> Co-op channel not found. Please ask the server admin to set up the co-op system again.",
-                ephemeral=True,
-            )
+            await interaction.response.send_message(no_channel(), ephemeral=True)
             return
         region, role, embedColor = next(
             found for found in REGIONS if found[0] in self.title
@@ -111,10 +116,7 @@ class CoOpHelpModal(discord.ui.Modal):
         helperRole = interaction.guild.get_role(settings[role])
         embedTitle = f"{region} Region Co-op Request"
 
-        embed = discord.Embed(
-            description=f"### {embedTitle}\n-# - Coordinate with each other in the **thread** below\n-# - Click on **`Claim`** if you are intending to help. \n-# - If you are the requester and **no longer need help**, press **`Close`**.",
-            color=embedColor,
-        )
+        embed = discord.Embed(description=texts.steps(embedTitle), color=embedColor)
         embed.add_field(name="UID", value=f"> {self.uid.value}", inline=True)
         embed.add_field(name="World Level", value=f"> WL{self.wl.value}", inline=True)
         embed.add_field(
@@ -135,14 +137,13 @@ class CoOpHelpModal(discord.ui.Modal):
             ["<:yae_hi:1364813223307645000>", "<:lumine_hello:1364813205016412211>"]
         )
         msg = await coop_channel.send(
-            content=f"**{emote} {interaction.user.mention} is requesting for co-op** - {helperRole.mention}",
+            content=texts.asking(emote, interaction.user, helperRole),
             embed=embed,
             view=CoOpView(),
         )
 
         await interaction.response.send_message(
-            f"<:yes:1036811164891480194> [Co-op Request Sent]({msg.jump_url})",
-            ephemeral=True,
+            texts.sent(msg.jump_url), ephemeral=True
         )
         thread = await msg.create_thread(
             name=f"{interaction.user.name} - {embedTitle}", auto_archive_duration=1440
@@ -163,8 +164,8 @@ class CoOpHelpModal(discord.ui.Modal):
                     view=CoOpButtonViewSystem(),
                 )
                 await store.stick_panel(pool, interaction.channel.id, newMsg.id)
-        except Exception as e:
-            print(e)
+        except Exception as error:
+            log.warning("co-op panel was not sent again", exc_info=error)
 
 
 class UnClaimButton(discord.ui.View):
@@ -172,35 +173,26 @@ class UnClaimButton(discord.ui.View):
         super().__init__(timeout=None)
 
     @discord.ui.button(
-        label="Unclaim", style=discord.ButtonStyle.red, custom_id="unclaimsystem"
+        label=texts.UNCLAIM, style=discord.ButtonStyle.red, custom_id="unclaimsystem"
     )
     async def unclaimsystem(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ):
-        id = int(interaction.message.content.split("`")[1])
+        id = texts.request_id(interaction.message.content)
         ogMsg = await interaction.channel.fetch_message(id)
         embed = ogMsg.embeds[0]
-        desc = embed.description
-        if (
-            f"<:yes:1036811164891480194> *Claimed by {interaction.user.mention}* \n"
-            not in desc
-        ):
+        desc = texts.without_claim(embed.description, interaction.user)
+        if desc is None:
             await interaction.response.send_message(
-                content="<:no:1036810470860013639> You haven't claimed the request yet.",
-                ephemeral=True,
+                content=texts.NOT_CLAIMED, ephemeral=True
             )
             return
-        desc = desc.replace(
-            f"<:yes:1036811164891480194> *Claimed by {interaction.user.mention}* \n", ""
-        )
         embed.description = desc
         content = ogMsg.content
         await ogMsg.edit(content=content, embed=embed, view=CoOpView())
         thread = await interaction.guild.fetch_channel(id)
-        await thread.send(f"{interaction.user.mention} unclaimed the request.")
-        await interaction.response.send_message(
-            content="<:yes:1036811164891480194> Unclaimed co-op request", ephemeral=True
-        )
+        await thread.send(texts.left(interaction.user))
+        await interaction.response.send_message(content=texts.UNCLAIMED, ephemeral=True)
 
 
 class CoOpView(discord.ui.View):
@@ -208,7 +200,7 @@ class CoOpView(discord.ui.View):
         super().__init__(timeout=None)
 
     @discord.ui.button(
-        label="Claim", style=discord.ButtonStyle.green, custom_id="accepthelpsystem"
+        label=texts.CLAIM, style=discord.ButtonStyle.green, custom_id="accepthelpsystem"
     )
     async def accepthelpsystem(
         self, interaction: discord.Interaction, button: discord.ui.Button
@@ -220,14 +212,12 @@ class CoOpView(discord.ui.View):
         else:
             userID = " "
         if str(userID) == str(interaction.user.id):
-            await interaction.response.send_message(
-                "You want to help yourself? :joy:", ephemeral=True
-            )
+            await interaction.response.send_message(texts.OWN_REQUEST, ephemeral=True)
             return
 
         if str(interaction.user.id) in interaction.message.embeds[0].description:
             await interaction.response.send_message(
-                f"**You already claimed the request.** Click below to unclaim.\nID: `{interaction.message.id}`",
+                texts.already_claimed(interaction.message.id),
                 view=UnClaimButton(),
                 ephemeral=True,
             )
@@ -235,13 +225,13 @@ class CoOpView(discord.ui.View):
 
         oldembed = interaction.message.embeds[0]
         if oldembed.description.count("Claimed by") >= 3:
-            await interaction.response.send_message(
-                "The maximum of 3 users have already claimed this request.",
-                ephemeral=True,
-            )
+            await interaction.response.send_message(texts.FULL, ephemeral=True)
             return
 
         settings = await store.server(interaction.client.pool, interaction.guild.id)
+        if settings is None:
+            await interaction.response.send_message(not_set_up(), ephemeral=True)
+            return
         description = interaction.message.embeds[0].description
         wanted = next(
             (role for region, role, _ in REGIONS if region in description), None
@@ -253,26 +243,22 @@ class CoOpView(discord.ui.View):
         correct = any(role.id in allowed for role in interaction.user.roles)
 
         if not (correct):
-            await interaction.response.send_message(
-                "**<:no:1036810470860013639> Warning:** You cannot claim the request because you don't have the corresponding region co-op helper role. You can still coordinate with the member in the thread though.",
-                ephemeral=True,
-            )
+            await interaction.response.send_message(texts.NO_ROLE, ephemeral=True)
             return
 
-        await thread.send(f"Request claimed by {interaction.user.mention}. ")
+        await thread.send(texts.joined(interaction.user))
         embed = interaction.message.embeds[0]
-        newEmbedDescription = f"<:yes:1036811164891480194> *Claimed by {interaction.user.mention}* \n{embed.description}"
-        embed.description = newEmbedDescription
+        embed.description = texts.claim_line(interaction.user) + embed.description
         content = interaction.message.content
         await interaction.message.edit(content=content, embed=embed, view=CoOpView())
         await interaction.response.send_message(
-            f"<:yes:1036811164891480194> **Request claimed.** Start discussing in {thread.mention}.\nID: `{interaction.message.id}`",
+            texts.claimed(interaction.message.id),
             view=UnClaimButton(),
             ephemeral=True,
         )
 
     @discord.ui.button(
-        label="Close", style=discord.ButtonStyle.red, custom_id="closehelpsystem"
+        label=texts.CLOSE, style=discord.ButtonStyle.red, custom_id="closehelpsystem"
     )
     async def closehelp(
         self, interaction: discord.Interaction, button: discord.ui.Button
@@ -280,21 +266,16 @@ class CoOpView(discord.ui.View):
         await closeCoOpRequest(interaction)
 
     @discord.ui.button(
-        label="Copy UID",
+        label=texts.COPY,
         style=discord.ButtonStyle.grey,
         custom_id="copyrawuidsystem",
     )
     async def copyrawuid(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ):
-        uid = "".join(
-            [
-                char
-                for char in str(interaction.message.embeds[0].fields[0])
-                if char.isdigit()
-            ]
+        await interaction.response.send_message(
+            texts.uid_in(interaction.message), ephemeral=True
         )
-        await interaction.response.send_message(uid, ephemeral=True)
 
 
 class CoOpViewResolved(discord.ui.View):
@@ -302,7 +283,7 @@ class CoOpViewResolved(discord.ui.View):
         super().__init__(timeout=None)
 
     @discord.ui.button(
-        label="Co-op Resolved",
+        label=texts.CLOSED,
         style=discord.ButtonStyle.grey,
         custom_id="closehelpsystem",
         disabled=True,
@@ -330,25 +311,19 @@ class CoOpButtonViewSystem(discord.ui.View):
                 await client.load_lang()
                 user = await client.fetch_user(uid)
                 wl = user.player.worldLevel
-            except Exception as e:
-                print(f"Error fetching Enka data: {e}")
+            except Exception as error:
+                log.info("Enka gave no world level: %s", error)
                 wl = None
         return uid, wl
 
     async def ask(self, interaction, button):
         """Opens the request form for the button's region."""
         if await store.server(interaction.client.pool, interaction.guild.id) is None:
-            embed = discord.Embed(
-                title="Co-op system not enabled!",
-                description=f"This server doesn't have the co-op system enabled yet. Please ask the server admin to use {SlashCommand('co-op setup')} to setup the system!",
-                colour=0xFF0000,
-            )
-            embed.timestamp = datetime.datetime.now(datetime.timezone.utc)
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+            await interaction.response.send_message(not_set_up(), ephemeral=True)
             return
         uid, wl = await self.fetch_uid_and_wl(interaction)
         modal = CoOpHelpModal(
-            title=f"Request Co-op Help - {button.label}",
+            title=f"{texts.FORM} - {button.label}",
             uid_default=uid,
             wl_default=str(wl) if wl is not None else None,
         )
@@ -379,12 +354,47 @@ class CoOpButtonViewSystem(discord.ui.View):
         await self.ask(interaction, button)
 
 
+def reputation_panel(max_rep, roles):
+    """Gives the embed of the reputation settings with the limit and the role rewards."""
+    embed = discord.Embed(
+        title="Reputation",
+        description=f"Reputation is on. Members can give up to **{max_rep}** rep points at once.",
+        color=discord.Color.blurple(),
+    )
+    shop = "".join(
+        f"{idx}. <@&{role_id}> • {texts.points(cost)} \n"
+        for idx, (role_id, cost) in enumerate(roles.items(), start=1)
+    )
+    embed.add_field(name="Role Rewards", value=shop or "None", inline=False)
+    return embed
+
+
+def reputation_off():
+    """Gives the embed of the reputation settings while the system is off."""
+    return discord.Embed(
+        title="Reputation Is Off",
+        description="Reputation is off in this server. Press **Set Up Reputation** to turn it on.",
+        color=0xFF0000,
+    )
+
+
 class CoOpRepEnableView(discord.ui.View):
     def __init__(self):
         super().__init__()
 
+    async def refresh(self, interaction):
+        """Shows the settings as they are now on the message the buttons sit on."""
+        pool, guild_id = interaction.client.pool, interaction.guild.id
+        max_rep = await reputationStore.max_rep(pool, guild_id)
+        if max_rep is None:
+            embed = reputation_off()
+        else:
+            roles = await reputationStore.rewards(pool, guild_id)
+            embed = reputation_panel(max_rep, roles)
+        await interaction.edit_original_response(embed=embed, view=CoOpRepEnableView())
+
     @discord.ui.button(
-        label="Enable/Edit Reputation System",
+        label="Set Up Reputation",
         style=discord.ButtonStyle.green,
         custom_id="enable_rep_system",
     )
@@ -393,41 +403,55 @@ class CoOpRepEnableView(discord.ui.View):
     ):
         enableModal = CoOpRepEnableModal()
         await interaction.response.send_modal(enableModal)
-        response = await enableModal.wait()
-
-        if enableModal.embed is not None:
-            await interaction.edit_original_response(embed=enableModal.embed)
-
-        await enableModal.on_submit_interaction.response.send_message(
-            "Updated", ephemeral=True
-        )
+        await enableModal.wait()
+        await self.refresh(interaction)
 
     @discord.ui.button(
-        label="Disable Reputation System",
+        label="Turn Off Reputation",
         style=discord.ButtonStyle.red,
         custom_id="disable_rep_system",
     )
     async def disable_rep_system(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ):
-        found = await reputationStore.disable(
-            interaction.client.pool, interaction.guild.id
+        pool, guild_id = interaction.client.pool, interaction.guild.id
+        if await reputationStore.max_rep(pool, guild_id) is None:
+            await say(interaction, f"{NO} Reputation is already off in this server.")
+            return
+        count = len(await reputationStore.rewards(pool, guild_id))
+        answer = await confirm(
+            interaction,
+            "Turn off reputation in this server? This deletes the point limit and "
+            f"all {count} role reward{'' if count == 1 else 's'}. Members keep "
+            "their rep points.",
+            "Turn Off Reputation",
         )
+        if answer is None:
+            return
+        await reputationStore.disable(pool, guild_id)
+        await answer.response.edit_message(
+            content=f"{YES} Reputation is off in this server.", view=None
+        )
+        try:
+            await interaction.followup.edit_message(
+                interaction.message.id, embed=reputation_off()
+            )
+        except discord.HTTPException:
+            pass
 
-        if found:
-            embed = discord.Embed(
-                title="Reputation System Disabled",
-                description="The reputation system has been successfully disabled for this server.",
-                color=0xFF0000,
-            )
-            await interaction.response.edit_message(embed=embed)
-        else:
-            embed = discord.Embed(
-                title="Reputation System Not Enabled",
-                description="This server does not have the reputation system enabled. No changes were made.",
-                color=0xFF0000,
-            )
-            await interaction.response.edit_message(embed=embed)
+    async def both_on(self, interaction, action):
+        """Says whether co-op and reputation are both on, telling the admin when they are not."""
+        pool, guild_id = interaction.client.pool, interaction.guild.id
+        if (
+            await store.server(pool, guild_id)
+            and await reputationStore.max_rep(pool, guild_id) is not None
+        ):
+            return True
+        await say(
+            interaction,
+            f"{NO} Turn on both co-op and reputation before you {action} a reward.",
+        )
+        return False
 
     @discord.ui.button(
         label="Add Reward",
@@ -438,45 +462,12 @@ class CoOpRepEnableView(discord.ui.View):
     async def addrepreward(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ):
-        coop_enabled = await store.server(interaction.client.pool, interaction.guild.id)
-        max_rep = await reputationStore.max_rep(
-            interaction.client.pool, interaction.guild.id
-        )
-        rep_enabled = max_rep is not None
-
-        if coop_enabled and rep_enabled:
-            addRewardModel = AddRewardModel(title="Add a Custom Reward")
-            await interaction.response.send_modal(addRewardModel)
-            response = await addRewardModel.wait()
-            embed = discord.Embed(
-                title="Reputation System",
-                description=f"The reputation system is enabled. Users can only give a maximum of `{max_rep}` reputation points at once.",
-                color=discord.Color.blurple(),
-            )
-            shop_lines = []
-            if addRewardModel.roles is not None and not isinstance(
-                addRewardModel.roles, str
-            ):
-                for idx, (role_id, cost) in enumerate(
-                    sorted(addRewardModel.roles.items(), key=lambda x: x[1]), start=1
-                ):
-                    line = f"{idx}. <@&{role_id}> • {cost} reps \n"
-                    shop_lines.append(line)
-                shop = "".join(shop_lines)
-            else:
-                shop = "None"
-            embed.add_field(name="Roles", value=str(shop), inline=False)
-            await interaction.edit_original_response(
-                embed=embed, view=CoOpRepEnableView()
-            )
-            await addRewardModel.on_submit_interaction.response.send_message(
-                embed=addRewardModel.update, ephemeral=True
-            )
-        else:
-            await interaction.response.send_message(
-                "<:no:1036810470860013639> Both co-op and reputation systems must be enabled to add a reward.",
-                ephemeral=True,
-            )
+        if not await self.both_on(interaction, "add"):
+            return
+        addRewardModel = AddRewardModel()
+        await interaction.response.send_modal(addRewardModel)
+        await addRewardModel.wait()
+        await self.refresh(interaction)
 
     @discord.ui.button(
         label="Remove Reward",
@@ -487,45 +478,12 @@ class CoOpRepEnableView(discord.ui.View):
     async def removerepreward(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ):
-        coop_enabled = await store.server(interaction.client.pool, interaction.guild.id)
-        max_rep = await reputationStore.max_rep(
-            interaction.client.pool, interaction.guild.id
-        )
-        rep_enabled = max_rep is not None
-
-        if coop_enabled and rep_enabled:
-            removeRewardModel = RemoveRewardModel(title="Remove a Custom Reward")
-            await interaction.response.send_modal(removeRewardModel)
-            response = await removeRewardModel.wait()
-            embed = discord.Embed(
-                title="Reputation System",
-                description=f"The reputation system is enabled. Users can only give a maximum of `{max_rep}` reputation points at once.",
-                color=discord.Color.blurple(),
-            )
-            shop_lines = []
-            if removeRewardModel.roles is not None and not isinstance(
-                removeRewardModel.roles, str
-            ):
-                for idx, (role_id, cost) in enumerate(
-                    sorted(removeRewardModel.roles.items(), key=lambda x: x[1]), start=1
-                ):
-                    line = f"{idx}. <@&{role_id}> • {cost} reps \n"
-                    shop_lines.append(line)
-                shop = "".join(shop_lines)
-            else:
-                shop = "None"
-            embed.add_field(name="Roles", value=str(shop), inline=False)
-            await interaction.edit_original_response(
-                embed=embed, view=CoOpRepEnableView()
-            )
-            await removeRewardModel.on_submit_interaction.response.send_message(
-                embed=removeRewardModel.update, ephemeral=True
-            )
-        else:
-            await interaction.response.send_message(
-                "<:no:1036810470860013639> Both co-op and reputation systems must be enabled to remove a reward.",
-                ephemeral=True,
-            )
+        if not await self.both_on(interaction, "remove"):
+            return
+        removeRewardModel = RemoveRewardModel()
+        await interaction.response.send_modal(removeRewardModel)
+        await removeRewardModel.wait()
+        await self.refresh(interaction)
 
 
 def whole(text):
@@ -536,130 +494,125 @@ def whole(text):
         return None
 
 
-class AddRewardModel(discord.ui.Modal, title="Add a Custom Reward"):
+ROLE_ID_HINT = "Right-click the role and choose Copy Role ID"
+NOT_ROLE_ID = f"{NO} That isn't a role ID. {ROLE_ID_HINT}, then paste the number here."
+
+
+class AddRewardModel(discord.ui.Modal, title="Add Role Reward"):
     role_id = discord.ui.TextInput(
         label="Role ID",
         style=discord.TextStyle.short,
-        placeholder="Enter the role ID",
+        placeholder=ROLE_ID_HINT,
         required=True,
         max_length=50,
     )
     cost = discord.ui.TextInput(
-        label="Cost of Reward",
+        label="Rep Points Needed",
         style=discord.TextStyle.short,
-        placeholder="Must be a reasonable integer",
+        placeholder="A whole number, such as 25",
         required=True,
         max_length=10,
     )
 
     async def on_submit(self, interaction: discord.Interaction):
         pool, guild_id = interaction.client.pool, interaction.guild.id
-        self.on_submit_interaction = interaction
         role_id, cost = self.role_id.value.strip(), self.cost.value.strip()
-        if await reputationStore.max_rep(pool, guild_id) is None:
-            problem = "Reputation system is not enabled for this server yet. Please enable it first."
-        elif whole(cost) is None:
-            problem = "Cost must be a valid integer."
-        elif not role_id.isdecimal() or int(role_id) >= 2**63:
-            problem = "Role ID must be a valid role ID."
-        elif not await reputationStore.add_reward(
-            pool, guild_id, int(role_id), whole(cost)
-        ):
-            problem = "This role ID already exists as a reward in this server."
-        else:
-            problem = None
-        self.roles = await reputationStore.rewards(pool, guild_id) or "None"
-        if problem:
-            self.update = discord.Embed(description=problem, color=discord.Color.red())
-        else:
-            self.update = discord.Embed(
-                description=f"Added reward for role ID: `{role_id}` with a cost of {whole(cost)} reputation points.",
-                color=discord.Color.green(),
-            )
-        self.stop()
+        try:
+            if await reputationStore.max_rep(pool, guild_id) is None:
+                text = f"{NO} Reputation is off in this server. Turn it on first."
+            elif whole(cost) is None:
+                text = f"{NO} The rep points needed must be a whole number."
+            elif not role_id.isdecimal() or int(role_id) >= 2**63:
+                text = NOT_ROLE_ID
+            elif not await reputationStore.add_reward(
+                pool, guild_id, int(role_id), whole(cost)
+            ):
+                text = f"{NO} <@&{role_id}> is already a reward in this server."
+            else:
+                text = (
+                    f"{YES} Added <@&{role_id}> as a reward for members who reach "
+                    f"{texts.points(whole(cost))}."
+                )
+            await say(interaction, text)
+        finally:
+            self.stop()
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception):
+        await failed(interaction, error)
 
 
-class RemoveRewardModel(discord.ui.Modal, title="Remove a Custom Reward"):
+class RemoveRewardModel(discord.ui.Modal, title="Remove Role Reward"):
     role_id = discord.ui.TextInput(
         label="Role ID",
         style=discord.TextStyle.short,
-        placeholder="Enter the role ID to remove",
+        placeholder=ROLE_ID_HINT,
         required=True,
         max_length=50,
     )
 
     async def on_submit(self, interaction: discord.Interaction):
         pool, guild_id = interaction.client.pool, interaction.guild.id
-        self.on_submit_interaction = interaction
-        self.roles = await reputationStore.rewards(pool, guild_id) or "None"
         role_id = str(self.role_id).strip()
-        if self.roles == "None":
-            self.update = discord.Embed(
-                description="No rewards found for this server.",
-                color=discord.Color.red(),
-            )
-        elif not role_id.isdecimal() or int(role_id) not in self.roles:
-            self.update = discord.Embed(
-                description="Role ID not found as a reward.",
-                color=discord.Color.red(),
-            )
-        else:
-            await reputationStore.remove_reward(pool, guild_id, int(role_id))
-            self.roles = await reputationStore.rewards(pool, guild_id) or "None"
-            self.update = discord.Embed(
-                description=f"Removed reward for role ID: `{role_id}`.",
-                color=discord.Color.green(),
-            )
-        self.stop()
+        try:
+            roles = await reputationStore.rewards(pool, guild_id)
+            if not roles:
+                await say(interaction, f"{NO} This server has no role rewards.")
+            elif not role_id.isdecimal() or int(role_id) not in roles:
+                await say(interaction, f"{NO} That role isn't a reward in this server.")
+            else:
+                answer = await confirm(
+                    interaction,
+                    f"Remove the <@&{role_id}> reward "
+                    f"({texts.points(roles[int(role_id)])})? Members who already "
+                    "earned the role keep it.",
+                    "Remove Reward",
+                )
+                if answer is not None:
+                    await reputationStore.remove_reward(pool, guild_id, int(role_id))
+                    await answer.response.edit_message(
+                        content=f"{YES} Removed the <@&{role_id}> reward.", view=None
+                    )
+        finally:
+            self.stop()
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception):
+        await failed(interaction, error)
 
 
-class CoOpRepEnableModal(discord.ui.Modal, title="Enable/Edit Reputation System"):
+class CoOpRepEnableModal(discord.ui.Modal, title="Set Up Reputation"):
 
     maxrep = discord.ui.TextInput(
-        label="Maximum Reputation Points",
+        label="Most Rep Points per Gift",
         style=discord.TextStyle.short,
-        placeholder="Max reps at once (default: 999)",
+        placeholder="A whole number; 999 if left empty",
         required=False,
     )
 
     async def on_submit(self, interaction: discord.Interaction):
-        if str(self.maxrep):
-            try:
-                max_rep = int(str(self.maxrep))
-                if abs(max_rep) >= 2**63:
-                    raise ValueError
-            except ValueError:
-                await interaction.response.send_message(
-                    "Invalid input for maximum reputation. Please enter a valid integer.",
-                    ephemeral=True,
-                )
-                return
-        else:
-            max_rep = 999  # Default value
+        try:
+            if str(self.maxrep):
+                try:
+                    max_rep = int(str(self.maxrep))
+                    if abs(max_rep) >= 2**63:
+                        raise ValueError
+                except ValueError:
+                    await say(interaction, f"{NO} The limit must be a whole number.")
+                    return
+            else:
+                max_rep = 999  # Default value
 
-        pool, guild_id = interaction.client.pool, interaction.guild.id
-        new = await reputationStore.enable(pool, guild_id, max_rep)
-        roles = await reputationStore.rewards(pool, guild_id)
-        shop = "".join(
-            f"{idx}. <@&{role_id}> • {cost} reps \n"
-            for idx, (role_id, cost) in enumerate(roles.items(), start=1)
-        )
-        if new:
-            embed = discord.Embed(
-                title="Reputation System Enabled",
-                description=f"The reputation system is enabled. Users can only give a maximum of `{max_rep}` reputation points at once.",
-                color=discord.Color.green(),
+            pool, guild_id = interaction.client.pool, interaction.guild.id
+            new = await reputationStore.enable(pool, guild_id, max_rep)
+            await say(
+                interaction,
+                f"{YES} Reputation is {'on' if new else 'updated'}. Members can give "
+                f"up to {texts.points(max_rep)} at once with `-giverep @member amount`.",
             )
-        else:
-            embed = discord.Embed(
-                title="Reputation System Updated",
-                description=f"The reputation system is updated with a maximum of `{max_rep}` reputation points.",
-                color=discord.Color.yellow(),
-            )
-        embed.add_field(name="Roles", value=shop or "None", inline=False)
-        self.embed = embed
-        self.on_submit_interaction = interaction
-        self.stop()
+        finally:
+            self.stop()
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception):
+        await failed(interaction, error)
 
 
 @app_commands.guild_only()
@@ -672,48 +625,51 @@ class CoOp(commands.GroupCog, name="co-op"):
         await store.create(self.bot.pool)
 
     @app_commands.command(
-        name="disable", description="Disable co-op system in this server"
+        name="disable", description="Turn off co-op requests in this server"
     )
     @app_commands.checks.has_permissions(manage_guild=True)
     async def coop_disable(self, interaction: discord.Interaction) -> None:
-        found = await store.disable(interaction.client.pool, interaction.guild.id)
-        if found:
-            embed = discord.Embed(
-                title="Co-op system successfully disabled",
-                description=f"You can use {SlashCommand('co-op setup')} at anytime to setup the co-op system again.",
-                colour=0xFFFF00,
-            )
-            embed.timestamp = datetime.datetime.now(datetime.timezone.utc)
-            await interaction.response.send_message(embed=embed)
-        else:
-            embed = discord.Embed(
-                title="We could not find your server",
-                description=f"Maybe you have already disabled the co-op system in your server, or you have never enabled co-op system in the first place. Anyways, no records found in our system.",
-                colour=0xFF0000,
-            )
-            embed.timestamp = datetime.datetime.now(datetime.timezone.utc)
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+        pool = interaction.client.pool
+        settings = await store.server(pool, interaction.guild.id)
+        if settings is None:
+            await say(interaction, f"{NO} Co-op is already off in this server.")
+            return
+        answer = await confirm(
+            interaction,
+            "Turn off co-op in this server? This deletes the saved co-op channel "
+            f"(<#{settings['channel_id']}>) and the four helper roles. Panels "
+            "already posted will stop taking requests.",
+            "Turn Off Co-op",
+        )
+        if answer is None:
+            return
+        await store.disable(pool, interaction.guild.id)
+        await answer.response.edit_message(
+            content=f"{YES} Co-op is off in this server. Run "
+            f"{SlashCommand('co-op setup')} to turn it on again.",
+            view=None,
+        )
 
     @coop_disable.error
     async def coop_disable_error(
         self, interaction: discord.Interaction, error: Exception
     ):
-        await interaction.response.send_message(f"```{str(error)}```", ephemeral=True)
+        await failed(interaction, error)
 
     @app_commands.command(
-        name="panel", description="Creates a customized co-op request panel"
+        name="panel", description="Send a co-op request panel to this channel"
     )
     @app_commands.describe(
-        is_sticky_panel="Want the panel to always be the last message in this channel?",
-        message="The content of the message",
-        title="Makes the title of the embed",
-        description="Makes the description of the embed",
-        color="Sets the color of the embed",
-        thumbnail="Please provide a URL for the thumbnail of the embed (upper-right hand corner image)",
-        image="Please provide a URL for the image of the embed (appears at the bottom of the embed)",
-        footer="Sets the footer of the embed that appears at the bottom of the embed as small texts",
-        footer_icon="Shows server icon in the footer of the embed? (Must have footer text first)",
-        footer_time="Shows the time of the embed being sent?",
+        is_sticky_panel="Keep the panel as the last message in this channel",
+        message="Text shown above the panel",
+        title="Title of the panel's embed",
+        description="Description of the panel's embed",
+        color="Color of the embed, as a hex code or a color name",
+        thumbnail="Image URL for the small picture in the embed's top right corner",
+        image="Image URL for the large picture at the bottom of the embed",
+        footer="Small text at the bottom of the embed",
+        footer_icon="Type anything to show the server icon beside the footer text",
+        footer_time="Show the time the panel was sent",
     )
     @app_commands.checks.bot_has_permissions(
         create_public_threads=True, send_messages_in_threads=True
@@ -743,6 +699,13 @@ class CoOp(commands.GroupCog, name="co-op"):
             color = discord.Color.default()
         if title is not None or description is not None:
             embed = discord.Embed(color=color)
+        elif thumbnail or image or footer or footer_time:
+            await say(
+                interaction,
+                f"{NO} Give the panel a `title` or a `description` to use the other "
+                "embed options.",
+            )
+            return
         if title is not None:
             embed.title = title
         if description is not None:
@@ -756,7 +719,7 @@ class CoOp(commands.GroupCog, name="co-op"):
                 embed.set_footer(text=footer, icon_url=interaction.guild.icon.url)
             else:
                 embed.set_footer(text=footer)
-        if footer_time is not None or footer_time == True:
+        if footer_time:
             embed.timestamp = datetime.datetime.now(datetime.timezone.utc)
         msgContent = ""
         if message is not None:
@@ -774,27 +737,29 @@ class CoOp(commands.GroupCog, name="co-op"):
                 pass
             await store.stick_panel(pool, interaction.channel.id, newMsg.id)
 
-        embed = discord.Embed(
-            title="",
-            description=f"**<:yes:1036811164891480194> Custom Co-op Panel Sent!** {'This panel will now always be the last message in the channel.' if is_sticky_panel else ''} \n\n*Sent in the wrong channel? Delete the panel and use {SlashCommand('co-op panel')} in the correct channel!*",
-            colour=0x00FF00,
+        await say(
+            interaction,
+            f"{YES} Co-op panel sent."
+            f"{' It will stay the last message in this channel.' if is_sticky_panel else ''}"
+            f" Wrong channel? Delete the panel and run {SlashCommand('co-op panel')} "
+            "in the right one.",
         )
-        embed.timestamp = datetime.datetime.now(datetime.timezone.utc)
-        await interaction.response.send_message(embed=embed, ephemeral=True)
 
     @coop_panel.error
     async def coop_panel_error(
         self, interaction: discord.Interaction, error: Exception
     ):
-        await interaction.response.send_message(f"```{str(error)}```", ephemeral=True)
+        await failed(interaction, error)
 
-    @app_commands.command(name="setup", description="Setup co-op system in the server")
+    @app_commands.command(
+        name="setup", description="Set up co-op requests in this server"
+    )
     @app_commands.describe(
-        co_op_channel="The channel for all co-op requests",
-        na_helper_role="Co-Op NA Helper role",
-        eu_helper_role="Co-Op EU Helper role",
-        asia_helper_role="Co-Op Asia Helper role",
-        sar_helper_role="Co-Op SAR Helper role",
+        co_op_channel="Channel where co-op requests are posted",
+        na_helper_role="Role pinged for NA requests",
+        eu_helper_role="Role pinged for EU requests",
+        asia_helper_role="Role pinged for Asia requests",
+        sar_helper_role="Role pinged for SAR requests",
     )
     @app_commands.checks.bot_has_permissions(
         create_public_threads=True, send_messages_in_threads=True, manage_channels=True
@@ -812,13 +777,13 @@ class CoOp(commands.GroupCog, name="co-op"):
         pool = interaction.client.pool
         settings = await store.server(pool, interaction.guild.id)
         if settings is not None:
-            embed = discord.Embed(
-                title="Co-Op System already enabled!",
-                description=f'Your co-op channel is already set as <#{settings["channel_id"]}> `({settings["channel_id"]})`\n\nPlease use {SlashCommand("co-op panel")} to create your own customized co-op panel.\n\nIf you wish to disable the co-op system, please use {SlashCommand("co-op disable")}.',
-                colour=0xFF0000,
+            await say(
+                interaction,
+                f"{NO} Co-op is already on, with requests posted in "
+                f"<#{settings['channel_id']}>. To change the channel or roles, run "
+                f"{SlashCommand('co-op disable')} and then "
+                f"{SlashCommand('co-op setup')} again.",
             )
-            embed.timestamp = datetime.datetime.now(datetime.timezone.utc)
-            await interaction.response.send_message(embed=embed, ephemeral=True)
             return
 
         await store.enable(
@@ -831,28 +796,21 @@ class CoOp(commands.GroupCog, name="co-op"):
             sar_helper_role.id,
         )
 
-        embed = discord.Embed(
-            title="Co-op System Enabled Successfully!",
-            description=(
-                f"- The co-op channel has been set to <#{co_op_channel.id}> `({co_op_channel.id})`.\n"
-                f"- **By default, all administrators can close any co-op requests for moderation purposes.**\n"
-                f"- To create your own customized co-op panel, please use {SlashCommand('co-op panel')}.\n"
-                f"- **Tip:** Make sure members cannot type in <#{co_op_channel.id}>. The system works best if only Fischl is able to send messages in that channel."
-            ),
-            colour=0x00FF00,
+        await interaction.response.send_message(
+            f"{YES} Co-op is on. Requests will be posted in {co_op_channel.mention}.\n"
+            f"Next, run {SlashCommand('co-op panel')} in the channel where members "
+            "should ask for help."
         )
-        embed.timestamp = datetime.datetime.now(datetime.timezone.utc)
-        await interaction.response.send_message(embed=embed)
 
     @coop_setup.error
     async def coop_setup_error(
         self, interaction: discord.Interaction, error: Exception
     ):
-        await interaction.response.send_message(f"```{str(error)}```", ephemeral=True)
+        await failed(interaction, error)
 
     @app_commands.command(
         name="reputation",
-        description="Enable, manage, or disable reputation system in the server",
+        description="Turn on, edit, or turn off reputation in this server",
     )
     @app_commands.checks.has_permissions(manage_guild=True)
     async def coop_reputation(
@@ -861,46 +819,21 @@ class CoOp(commands.GroupCog, name="co-op"):
     ) -> None:
         pool, guild_id = interaction.client.pool, interaction.guild.id
         max_rep = await reputationStore.max_rep(pool, guild_id)
-        enabled = False
-        if max_rep is not None:
-            enabled = [max_rep, await reputationStore.rewards(pool, guild_id) or "None"]
-
-        if enabled is not False:  # If enabled
-            max_rep, roles = enabled
-            embed = discord.Embed(
-                title="Reputation System",
-                description=f"The reputation system is enabled. Users can only give a maximum of `{max_rep}` reputation points at once.",
-                color=discord.Color.blurple(),
-            )
-            shop_lines = []
-            if roles is not None and not isinstance(roles, str):
-                for idx, (role_id, cost) in enumerate(
-                    sorted(roles.items(), key=lambda x: x[1]), start=1
-                ):
-                    line = f"{idx}. <@&{role_id}> • {cost} reps \n"
-                    shop_lines.append(line)
-                shop = "".join(shop_lines)
-            else:
-                shop = "None"
-            embed.add_field(name="Roles", value=str(shop), inline=False)
-            await interaction.response.send_message(
-                embed=embed, view=CoOpRepEnableView(), ephemeral=True
-            )
+        if max_rep is None:
+            embed = reputation_off()
         else:
-            embed = discord.Embed(
-                title="Reputation System Not Enabled",
-                description="This server does not have the reputation system enabled. Click the button below to enable it.",
-                color=0xFF0000,
+            embed = reputation_panel(
+                max_rep, await reputationStore.rewards(pool, guild_id)
             )
-            await interaction.response.send_message(
-                embed=embed, view=CoOpRepEnableView(), ephemeral=True
-            )
+        await interaction.response.send_message(
+            embed=embed, view=CoOpRepEnableView(), ephemeral=True
+        )
 
     @coop_reputation.error
     async def coop_reputation_error(
         self, interaction: discord.Interaction, error: Exception
     ):
-        await interaction.response.send_message(f"```{str(error)}```", ephemeral=True)
+        await failed(interaction, error)
 
 
 async def setup(bot: commands.Bot) -> None:

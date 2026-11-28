@@ -7,8 +7,38 @@ from discord.ext import commands
 from enkapy import Enka
 
 from commands.CoOp import coOpStore as store
+from commands.CoOp import coOpTexts as texts
+from utils.replies import log
 
 CO_OP_CHANNEL_ID = 1230900481023541258
+
+
+# Each region's name, its helper role, and its embed colour.
+REGIONS = (
+    ("NA", 1324388256166580294, 0x6161F9),
+    ("EU", 1324388110469042240, 0x50C450),
+    ("Asia", 1324388341566673007, 0xF96262),
+    ("SAR", 1324388413163704363, 0xF7D31A),
+)
+GAME = "Genshin Impact"
+REP_ROLE = (
+    "Members with **25+ rep points** can earn the <@&1233873593268703292> role "
+    "by opening a ticket <:cuteribbon:1180277888168247316>"
+)
+
+
+def panel(guild, channel):
+    """Gives the request panel of this server."""
+    embed = texts.panel(
+        GAME,
+        f"https://discord.com/channels/{guild.id}/customize-community",
+        f"- {REP_ROLE}\n- Your UID and World Level are saved for next time.\n",
+    )
+    embed.set_image(
+        url="https://media.discordapp.net/attachments/957252297501577276/965133143365550090/unknown.png"
+    )
+    embed.set_footer(text=f"{guild.name} • #{channel.name}", icon_url=guild.icon.url)
+    return embed
 
 
 async def closeCoOpRequest(interaction):
@@ -22,33 +52,23 @@ async def closeCoOpRequest(interaction):
         or interaction.user.guild_permissions.administrator
     ):
         embed = interaction.message.embeds[0]
-        content = interaction.message.content
-        emote_pattern = r"<:[^:]+:[0-9]+>"
-        modifiedContent = re.sub(emote_pattern, "<:yes:1036811164891480194>", content)
-        modifiedContent = re.sub(
-            r"is requesting for.*",
-            "no longer needs co-op help. <:resolved:1364813186028797984>",
-            modifiedContent,
-        )
-        modifiedContent = modifiedContent.replace("**", "")
         await interaction.response.edit_message(
-            content=modifiedContent, embed=embed, view=CoOpViewResolved()
+            content=texts.closed(interaction.message.content),
+            embed=embed,
+            view=CoOpViewResolved(),
         )
     else:
-        await interaction.response.send_message(
-            "<:no:1036810470860013639> Only the user who requested for this help can perform this action.",
-            ephemeral=True,
-        )
+        await interaction.response.send_message(texts.NOT_REQUESTER, ephemeral=True)
 
 
 class CoOpHelpModal(discord.ui.Modal):
 
-    def __init__(self, title="Request Co-op Help", uid_default=None, wl_default=None):
+    def __init__(self, title=texts.FORM, uid_default=None, wl_default=None):
         super().__init__(title=title, timeout=None)
         self.uid = discord.ui.TextInput(
             label="Your UID",
             style=discord.TextStyle.short,
-            placeholder="Enter your UID",
+            placeholder=texts.UID_HINT,
             required=True,
             default=str(uid_default) if uid_default else "",
             max_length=10,
@@ -56,7 +76,7 @@ class CoOpHelpModal(discord.ui.Modal):
         self.wl = discord.ui.TextInput(
             label="Your World Level",
             style=discord.TextStyle.short,
-            placeholder="Enter only a number",
+            placeholder="Your World Level, 0 to 9",
             required=True,
             default=str(wl_default) if wl_default else "",
             max_length=1,
@@ -64,14 +84,14 @@ class CoOpHelpModal(discord.ui.Modal):
         self.runs = discord.ui.TextInput(
             label="Number of Runs",
             style=discord.TextStyle.short,
-            placeholder="Enter only a number",
+            placeholder=texts.RUNS_HINT,
             required=True,
             max_length=2,
         )
         self.request = discord.ui.TextInput(
             label="Your Help Request",
             style=discord.TextStyle.long,
-            placeholder="What do you need help on?",
+            placeholder=texts.REQUEST_HINT,
             required=True,
             max_length=2000,
         )
@@ -88,27 +108,13 @@ class CoOpHelpModal(discord.ui.Modal):
             )
 
         coop_channel = interaction.client.get_channel(CO_OP_CHANNEL_ID)
-        if "NA" in self.title:
-            helperRole = interaction.guild.get_role(1324388256166580294)
-            embedTitle = "NA Region Co-op Request"
-            embedColor = 0x6161F9
-        elif "EU" in self.title:
-            helperRole = interaction.guild.get_role(1324388110469042240)
-            embedTitle = "EU Region Co-op Request"
-            embedColor = 0x50C450
-        elif "Asia" in self.title:
-            helperRole = interaction.guild.get_role(1324388341566673007)
-            embedTitle = "Asia Region Co-op Request"
-            embedColor = 0xF96262
-        elif "SAR" in self.title:
-            helperRole = interaction.guild.get_role(1324388413163704363)
-            embedTitle = "SAR Region Co-op Request"
-            embedColor = 0xF7D31A
-
-        embed = discord.Embed(
-            description=f"### {embedTitle}\n-# - Coordinate with each other in the **thread** below\n-# - Click on **`Claim`** if you are intending to help. \n-# - If you are the requester and **no longer need help**, press **`Close`**.",
-            color=embedColor,
+        region, role, embedColor = next(
+            found for found in REGIONS if found[0] in self.title
         )
+        helperRole = interaction.guild.get_role(role)
+        embedTitle = f"{region} Region Co-op Request"
+
+        embed = discord.Embed(description=texts.steps(embedTitle), color=embedColor)
         embed.add_field(name="UID", value=f"> {self.uid.value}", inline=True)
         embed.add_field(name="World Level", value=f"> WL{self.wl.value}", inline=True)
         embed.add_field(
@@ -126,7 +132,7 @@ class CoOpHelpModal(discord.ui.Modal):
             ["<:yae_hi:1364813223307645000>", "<:lumine_hello:1364813205016412211>"]
         )
         msg = await coop_channel.send(
-            content=f"**{emote} {interaction.user.mention} is requesting for co-op** - {helperRole.mention}",
+            content=texts.asking(emote, interaction.user, helperRole),
             embed=embed,
             view=CoOpView(),
         )
@@ -134,30 +140,20 @@ class CoOpHelpModal(discord.ui.Modal):
             name=f"{interaction.user.name} - {embedTitle}", auto_archive_duration=1440
         )
         await interaction.response.send_message(
-            f"<:yes:1036811164891480194> [Co-op Request Sent]({msg.jump_url})!",
-            ephemeral=True,
+            texts.sent(msg.jump_url), ephemeral=True
         )
         async for msge in interaction.channel.history(limit=10):
             if (
                 msge.author == interaction.client.user
+                and msge.embeds
                 and msge.embeds[0].title is not None
-                and "Welcome to Genshin Impact co-op!" in msge.embeds[0].title
+                and texts.panel_title(GAME) in msge.embeds[0].title
             ):
                 await msge.delete()
 
-        newembed = discord.Embed(
-            title="Welcome to Genshin Impact co-op! 🎉",
-            description=f"### Select a region below to request for co-op. \n\n- Type `thanks @user` in your threads to give a <a:cuteblossom:1180277907277492326> rep point per help request.\n- Users with **25+ rep** will earn the <@&1233873593268703292> role <:cuteribbon:1180277888168247316>\n- :new: **Auto saves your UID and WL. Faster and easier!**\n- *Getting annoyed by pings? Remove your co-op helper role [here](https://discord.com/channels/{interaction.guild.id}/customize-community)!*",
-            color=0x09AEC5,
+        await interaction.channel.send(
+            embed=panel(interaction.guild, interaction.channel), view=CoOpButtonView()
         )
-        newembed.set_image(
-            url="https://media.discordapp.net/attachments/957252297501577276/965133143365550090/unknown.png"
-        )
-        newembed.set_footer(
-            text=f"{interaction.guild.name} • #{interaction.channel.name}",
-            icon_url=interaction.guild.icon.url,
-        )
-        await interaction.channel.send(embed=newembed, view=CoOpButtonView())
 
 
 class UnClaimButton(discord.ui.View):
@@ -165,35 +161,26 @@ class UnClaimButton(discord.ui.View):
         super().__init__(timeout=None)
 
     @discord.ui.button(
-        label="Unclaim", style=discord.ButtonStyle.red, custom_id="unclaimcelestial"
+        label=texts.UNCLAIM, style=discord.ButtonStyle.red, custom_id="unclaimcelestial"
     )
     async def unclaimcelestial(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ):
-        id = int(interaction.message.content.split("`")[1])
+        id = texts.request_id(interaction.message.content)
         ogMsg = await interaction.channel.fetch_message(id)
         embed = ogMsg.embeds[0]
-        desc = embed.description
-        if (
-            f"<:yes:1036811164891480194> *Claimed by {interaction.user.mention}* \n"
-            not in desc
-        ):
+        desc = texts.without_claim(embed.description, interaction.user)
+        if desc is None:
             await interaction.response.send_message(
-                content="<:no:1036810470860013639> You haven't claimed the request yet.",
-                ephemeral=True,
+                content=texts.NOT_CLAIMED, ephemeral=True
             )
             return
-        desc = desc.replace(
-            f"<:yes:1036811164891480194> *Claimed by {interaction.user.mention}* \n", ""
-        )
         embed.description = desc
         content = ogMsg.content
         await ogMsg.edit(content=content, embed=embed, view=CoOpView())
         thread = await interaction.guild.fetch_channel(id)
-        await thread.send(f"{interaction.user.mention} unclaimed the request.")
-        await interaction.response.send_message(
-            content="<:yes:1036811164891480194> Unclaimed co-op request", ephemeral=True
-        )
+        await thread.send(texts.left(interaction.user))
+        await interaction.response.send_message(content=texts.UNCLAIMED, ephemeral=True)
 
 
 class CoOpView(discord.ui.View):
@@ -201,7 +188,9 @@ class CoOpView(discord.ui.View):
         super().__init__(timeout=None)
 
     @discord.ui.button(
-        label="Claim", style=discord.ButtonStyle.green, custom_id="accepthelpcelestial"
+        label=texts.CLAIM,
+        style=discord.ButtonStyle.green,
+        custom_id="accepthelpcelestial",
     )
     async def accepthelpcelestial(
         self, interaction: discord.Interaction, button: discord.ui.Button
@@ -213,14 +202,12 @@ class CoOpView(discord.ui.View):
         else:
             userID = " "
         if str(userID) == str(interaction.user.id):
-            await interaction.response.send_message(
-                "You want to help yourself? :joy:", ephemeral=True
-            )
+            await interaction.response.send_message(texts.OWN_REQUEST, ephemeral=True)
             return
 
         if str(interaction.user.id) in interaction.message.embeds[0].description:
             await interaction.response.send_message(
-                f"You already claimed the request. Click below to unclaim.\n**ID:** `{interaction.message.id}`",
+                texts.already_claimed(interaction.message.id),
                 view=UnClaimButton(),
                 ephemeral=True,
             )
@@ -228,54 +215,31 @@ class CoOpView(discord.ui.View):
 
         oldembed = interaction.message.embeds[0]
         if oldembed.description.count("Claimed by") >= 3:
-            await interaction.response.send_message(
-                "The maximum of 3 users have already claimed this request.",
-                ephemeral=True,
-            )
+            await interaction.response.send_message(texts.FULL, ephemeral=True)
             return
 
-        correct = False
-        if "NA" in interaction.message.embeds[0].description:
-            for role in interaction.user.roles:
-                if role.id == 1324388256166580294:
-                    correct = True
-                    break
-        elif "EU" in interaction.message.embeds[0].description:
-            for role in interaction.user.roles:
-                if role.id == 1324388110469042240:
-                    correct = True
-                    break
-        elif "Asia" in interaction.message.embeds[0].description:
-            for role in interaction.user.roles:
-                if role.id == 1324388341566673007:
-                    correct = True
-                    break
-        elif "SAR" in interaction.message.embeds[0].description:
-            for role in interaction.user.roles:
-                if role.id == 1324388413163704363:
-                    correct = True
-                    break
+        description = interaction.message.embeds[0].description
+        wanted = next((role for region, role, _ in REGIONS if region in description), 0)
+        correct = any(role.id == wanted for role in interaction.user.roles)
         if not (correct):
             await interaction.response.send_message(
-                "**:warning: Warning:** You don't have the corresponding region co-op helper role, but you can still coordinate with the member. You can obtain the **region co-op helper roles** at <id:customize> if you haven't already done so!",
-                ephemeral=True,
+                texts.NO_ROLE + texts.GET_ROLE, ephemeral=True
             )
             return
 
-        await thread.send(f"Request claimed by {interaction.user.mention}. ")
+        await thread.send(texts.joined(interaction.user))
         embed = interaction.message.embeds[0]
-        newEmbedDescription = f"<:yes:1036811164891480194> *Claimed by {interaction.user.mention}* \n{embed.description}"
-        embed.description = newEmbedDescription
+        embed.description = texts.claim_line(interaction.user) + embed.description
         content = interaction.message.content
         await interaction.message.edit(content=content, embed=embed, view=CoOpView())
         await interaction.response.send_message(
-            f"<:yes:1036811164891480194> **Request claimed.** Start discussing in {thread.mention}.\nID: `{interaction.message.id}`",
+            texts.claimed(interaction.message.id),
             view=UnClaimButton(),
             ephemeral=True,
         )
 
     @discord.ui.button(
-        label="Close Request",
+        label=texts.CLOSE,
         style=discord.ButtonStyle.red,
         custom_id="closehelpcelestial",
     )
@@ -285,21 +249,16 @@ class CoOpView(discord.ui.View):
         await closeCoOpRequest(interaction)
 
     @discord.ui.button(
-        label="Copy UID",
+        label=texts.COPY,
         style=discord.ButtonStyle.grey,
         custom_id="copyrawuidcelestial",
     )
     async def copyrawuid(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ):
-        uid = "".join(
-            [
-                char
-                for char in str(interaction.message.embeds[0].fields[0])
-                if char.isdigit()
-            ]
+        await interaction.response.send_message(
+            texts.uid_in(interaction.message), ephemeral=True
         )
-        await interaction.response.send_message(uid, ephemeral=True)
 
 
 class CoOpViewResolved(discord.ui.View):
@@ -307,7 +266,7 @@ class CoOpViewResolved(discord.ui.View):
         super().__init__(timeout=None)
 
     @discord.ui.button(
-        label="Co-op Resolved",
+        label=texts.CLOSED,
         style=discord.ButtonStyle.grey,
         custom_id="closehelpcelestial",
         disabled=True,
@@ -335,73 +294,56 @@ class CoOpButtonView(discord.ui.View):
                 await client.load_lang()
                 user = await client.fetch_user(uid)
                 wl = user.player.worldLevel
-            except Exception as e:
-                print(f"Error fetching Enka data: {e}")
+            except Exception as error:
+                log.info("Enka gave no world level: %s", error)
                 wl = None
         return uid, wl
+
+    async def ask(self, interaction, button):
+        """Opens the request form for the button's region."""
+        uid, wl = await self.fetch_uid_and_wl(interaction)
+        modal = CoOpHelpModal(
+            title=f"{texts.FORM} - {button.label}",
+            uid_default=uid,
+            wl_default=str(wl) if wl is not None else None,
+        )
+        await interaction.response.send_modal(modal)
 
     @discord.ui.button(
         label="NA", style=discord.ButtonStyle.blurple, custom_id="nacoopcelestial"
     )
     async def na(self, interaction: discord.Interaction, button: discord.ui.Button):
-        uid, wl = await self.fetch_uid_and_wl(interaction)
-        modal = CoOpHelpModal(
-            title=f"Request Co-op Help - {button.label}",
-            uid_default=uid,
-            wl_default=str(wl) if wl is not None else None,
-        )
-        await interaction.response.send_modal(modal)
+        await self.ask(interaction, button)
 
     @discord.ui.button(
         label="EU", style=discord.ButtonStyle.blurple, custom_id="eucoopcelestial"
     )
     async def eu(self, interaction: discord.Interaction, button: discord.ui.Button):
-        uid, wl = await self.fetch_uid_and_wl(interaction)
-        modal = CoOpHelpModal(
-            title=f"Request Co-op Help - {button.label}",
-            uid_default=uid,
-            wl_default=str(wl) if wl is not None else None,
-        )
-        await interaction.response.send_modal(modal)
+        await self.ask(interaction, button)
 
     @discord.ui.button(
         label="Asia", style=discord.ButtonStyle.blurple, custom_id="asiacoopcelestial"
     )
     async def asia(self, interaction: discord.Interaction, button: discord.ui.Button):
-        uid, wl = await self.fetch_uid_and_wl(interaction)
-        modal = CoOpHelpModal(
-            title=f"Request Co-op Help - {button.label}",
-            uid_default=uid,
-            wl_default=str(wl) if wl is not None else None,
-        )
-        await interaction.response.send_modal(modal)
+        await self.ask(interaction, button)
 
     @discord.ui.button(
         label="SAR", style=discord.ButtonStyle.blurple, custom_id="sarcoopcelestial"
     )
     async def sar(self, interaction: discord.Interaction, button: discord.ui.Button):
-        uid, wl = await self.fetch_uid_and_wl(interaction)
-        modal = CoOpHelpModal(
-            title=f"Request Co-op Help - {button.label}",
-            uid_default=uid,
-            wl_default=str(wl) if wl is not None else None,
-        )
-        await interaction.response.send_modal(modal)
+        await self.ask(interaction, button)
 
     @discord.ui.button(
-        label="What are rep points?",
+        label=texts.REP_INFO,
         style=discord.ButtonStyle.grey,
         custom_id="repsystemcoopcelestial",
     )
     async def howToUseCoOp(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ):
-        embed = discord.Embed(
-            title="",
-            description="### **After someone helps you in co-op, be sure to thank them by giving them <a:cuteblossom:1180277907277492326> reputations!**\n\n\n- You can use `-giverep @(user) (rep points)` or say `thanks @user`\n- **ONE <a:cuteblossom:1180277907277492326> reputation per help request ONLY**\n- You can use **`-rep`** to check your current reputations.\n- Users with **25+ rep** can earn the <@&1233873593268703292> role by creating a ticket <:cuteribbon:1180277888168247316>",
-            color=0x1DC220,
+        await interaction.response.send_message(
+            embed=texts.rep_info(f"\n- {REP_ROLE}"), ephemeral=True
         )
-        await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
 class CoOpSendViewCelestial(commands.Cog):
@@ -414,19 +356,9 @@ class CoOpSendViewCelestial(commands.Cog):
             return
 
         if message.content == "-cooppanel" and message.guild.id == 1168706427435622410:
-            embed = discord.Embed(
-                title="Welcome to Genshin Impact co-op! 🎉",
-                description=f"### Select a region below to request for co-op. \n\n- Type `thanks @user` in your threads to give a <a:cuteblossom:1180277907277492326> rep point per help request.\n- Users with **25+ rep** will earn the <@&1233873593268703292> role <:cuteribbon:1180277888168247316>\n- *Getting annoyed by pings? Remove your co-op helper role [here](https://discord.com/channels/{message.guild.id}/customize-community)!*",
-                color=0x09AEC5,
+            await message.channel.send(
+                embed=panel(message.guild, message.channel), view=CoOpButtonView()
             )
-            embed.set_image(
-                url="https://media.discordapp.net/attachments/957252297501577276/965133143365550090/unknown.png"
-            )
-            embed.set_footer(
-                text=f"{message.guild.name} • #{message.channel.name}",
-                icon_url=message.guild.icon.url,
-            )
-            await message.channel.send(embed=embed, view=CoOpButtonView())
 
 
 async def setup(bot: commands.Bot) -> None:

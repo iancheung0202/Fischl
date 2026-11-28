@@ -2,9 +2,10 @@ import discord
 from discord.ext import commands
 
 from commands.CoOp import reputationStore as store
+from commands.CoOp.coOpTexts import points
+from utils.replies import NO, YES
 
-NO = "<:no:1036810470860013639>"
-YES = "<:yes:1036811164891480194>"
+USAGE = f"{NO} Use `-giverep @member amount`, for example `-giverep @Fischl 1`."
 
 
 def mentioned(word):
@@ -21,7 +22,7 @@ async def show(message, pool):
     except Exception:
         member = message.author
     found = await store.points(pool, message.guild.id, member.id)
-    await message.channel.send(f"**{member.name}**: **{found}** rep")
+    await message.channel.send(f"**{member.name}** has **{points(found)}**.")
 
 
 async def leaderboard(message, pool):
@@ -32,16 +33,16 @@ async def leaderboard(message, pool):
         count = 10
     rows = await store.top(pool, message.guild.id, count)
     if not rows:
-        return await message.channel.send("No reputation data found.")
+        return await message.channel.send("Nobody in this server has rep points yet.")
     lines = []
     for place, row in enumerate(rows, 1):
         try:
             user = await message.guild.fetch_member(row["user_id"])
         except discord.NotFound:
             continue
-        lines.append(f"{place}. **{user.name}** `({user.id})` - **{row['points']}**\n")
+        lines.append(f"{place}. **{user.name}** - **{row['points']}**\n")
     embed = discord.Embed(
-        title=f"Global Reputation Leaderboard - Top {count}",
+        title=f"Reputation Leaderboard - Top {count}",
         description="".join(lines),
         color=0xEB7660,
     )
@@ -51,11 +52,11 @@ async def leaderboard(message, pool):
 def refusal(message, user_id, amount, most):
     """Gives why reps cannot be given, or None when they can."""
     if amount > most:
-        return f"{NO} You can't give more than {most} reps at once."
+        return f"{NO} You can give at most {points(most)} at once."
     if user_id == message.author.id:
-        return f"{NO} You can't give yourself reps!"
+        return f"{NO} You can't give rep points to yourself."
     if amount <= 0:
-        return f"{NO} You must give at least 1 rep."
+        return f"{NO} Give at least 1 rep point."
 
 
 async def earned(member, before, after, rewards):
@@ -68,7 +69,7 @@ async def earned(member, before, after, rewards):
         await member.add_roles(role)
         embeds.append(
             discord.Embed(
-                description=f"**{member.name}** just earned a new role: **{role.mention}**",
+                description=f"🎉 **{member.name}** earned the {role.mention} role!",
                 color=discord.Color.green(),
             )
         )
@@ -79,20 +80,23 @@ async def give(message, pool, most):
     """Answers `-giverep @user amount`."""
     parts = message.content.split(" ")
     if len(parts) < 3:
-        return await message.reply("Command Usage: `-giverep @user amount`")
+        return await message.reply(USAGE)
     try:
         user_id, amount = mentioned(parts[1]), int(parts[2])
     except ValueError:
-        return await message.reply(f"{NO} Invalid format. Use `-giverep @user amount`")
+        return await message.reply(USAGE)
     problem = refusal(message, user_id, amount, most)
     if problem:
         return await message.reply(problem)
-    member = await message.guild.fetch_member(user_id)
+    try:
+        member = await message.guild.fetch_member(user_id)
+    except discord.HTTPException:
+        return await message.reply(f"{NO} I can't find that member in this server.")
     after = await store.give(pool, message.guild.id, user_id, amount)
     rewards = await store.rewards(pool, message.guild.id)
     embeds = await earned(member, after - amount, after, rewards)
     await message.channel.send(
-        f"{YES} Gave `{amount}` Rep to **{member.name}** (current - `{after}`)",
+        f"{YES} Gave **{points(amount)}** to **{member.name}**. They now have **{after}**.",
         embeds=embeds,
     )
 
