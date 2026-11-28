@@ -5,7 +5,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from shared.Utility import replies
+from . import replies
 
 try:
     from assets.secret import DATABASE_PASSWORD, DATABASE_USER, NTFY_LINK

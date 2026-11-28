@@ -142,3 +142,24 @@ async def test_confirm_is_only_for_the_member_who_was_asked():
 
 async def test_the_file_loads_as_an_extension():
     assert await replies.setup(MagicMock()) is None
+
+
+def test_shared_code_reaches_the_rest_of_shared_only_by_relative_import():
+    """The other bots load `shared/` as `Fischl.shared`, without Fischl's `utils`, `commands` or `cogs`."""
+    import ast
+    import pathlib
+
+    fischl_only = {"shared", "utils", "commands", "cogs", "web"}
+    wrong = []
+    for path in pathlib.Path("shared").rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.ImportFrom) and node.level == 0:
+                names = [node.module or ""]
+            elif isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            else:
+                continue
+            wrong += [
+                f"{path}: {name}" for name in names if name.split(".")[0] in fischl_only
+            ]
+    assert wrong == []
