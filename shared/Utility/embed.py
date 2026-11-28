@@ -3,6 +3,7 @@
 import asyncio
 import copy
 import datetime
+import re
 import uuid
 
 import discord
@@ -10,6 +11,8 @@ from discord import app_commands
 from discord.ext import commands
 from discord.ui import Button, ChannelSelect, Modal, Select, TextInput, View
 from firebase_admin import db
+
+from .replies import WENT_WRONG, confirm, failed, trouble
 
 YES = "<:yes:1036811164891480194>"
 NO = "<:no:1036810470860013639>"
@@ -21,18 +24,25 @@ PING_CHANNEL = 1396565294582857738
 PING_AUTHOR = 692254240290242601
 PING_CONTENT = "<@&1391181456822501426> <@&792207033763758081>"
 POST_PROMPT = (
-    "### 📤 Choose where to post your embed.\n<:reply:1036792837821435976> If you want"
-    " to save the embed as a template, you can go back and do so! Posting an embed does"
-    " not automatically save it as a template."
+    "### 📤 Choose where to post your embed\n<:reply:1036792837821435976> Posting does"
+    " not save the embed. To keep it as a template, go back and use **Save**."
 )
 NEW_TEMPLATE_HINT = (
-    "Select a template from the list below. You can only edit your own templates, but"
-    " can view others' templates and save as your own."
+    "Choose a template below. You can edit your own templates, and open anyone"
+    " else's to save a copy as yours."
 )
 EDIT_TEMPLATE_HINT = (
-    "Select a template from the list below. The template content will be applied to"
-    " edit the selected message."
+    "Choose a template below. Its content replaces the message's content once you"
+    " press **Update**."
 )
+MESSAGE_LINK = re.compile(
+    r"https?://(?:\w+\.)?discord(?:app)?\.com/channels/\d+/(\d+)/(\d+)"
+)
+NOT_A_MESSAGE = (
+    f"{NO} That isn't a message ID or link. Right-click the message and choose"
+    " **Copy Message Link**."
+)
+NOT_MINE = f"{NO} I can only edit messages I sent."
 
 
 def now() -> datetime.datetime:
@@ -145,7 +155,7 @@ class EmbedEditor:
         """Gives the embed to show in the editor, with a hint when there is no content yet."""
         return self.to_embed() or discord.Embed(
             title="No Content Yet",
-            description="Use the buttons below to start building your embed!",
+            description="Use the buttons below to start building your embed.",
             color=discord.Color.light_gray(),
         )
 
@@ -369,7 +379,7 @@ class ButtonLinkModal(Modal):
         )
         self.add_item(
             text_input(
-                "Emoji (optional)", "Format: <:name:id> or unicode emoji", link["emoji"]
+                "Emoji (optional)", "A unicode emoji or <:name:id>", link["emoji"]
             )
         )
 
@@ -406,12 +416,13 @@ class SaveModal(Modal):
         name = self.children[0].value
         total, mine = await count_templates(interaction)
         for count, limit, whose in (
-            (total, SERVER_TEMPLATE_LIMIT, "Server"),
-            (mine, USER_TEMPLATE_LIMIT, "User"),
+            (total, SERVER_TEMPLATE_LIMIT, "This server already has"),
+            (mine, USER_TEMPLATE_LIMIT, "You already have"),
         ):
             if count >= limit:
                 return await interaction.response.send_message(
-                    f"{whose} template limit reached ({limit}). Cannot save new template.",
+                    f"{NO} {whose} {limit} templates here. Delete one before saving a"
+                    " new one.",
                     ephemeral=True,
                 )
         template_id = str(uuid.uuid4())[:8]
@@ -419,8 +430,7 @@ class SaveModal(Modal):
         ref = templates_ref(interaction.guild_id, template_id)
         await asyncio.to_thread(ref.set, data)
         await interaction.response.send_message(
-            f"{YES} Template saved as **{name}** (ID: `{template_id}`)",
-            ephemeral=True,
+            f"{YES} Template saved as **{name}**.", ephemeral=True
         )
 
 
@@ -527,7 +537,7 @@ class EmbedMainView(EditorView):
         ref = templates_ref(interaction.guild_id, editor.template_id)
         await asyncio.to_thread(ref.update, data)
         await interaction.response.send_message(
-            f"{YES} Template (ID: `{editor.template_id}`) updated!", ephemeral=True
+            f"{YES} Template updated.", ephemeral=True
         )
 
     @discord.ui.button(
@@ -551,25 +561,36 @@ class EmbedMainView(EditorView):
             if editor.button_links:
                 emojis = interaction.client.emojis
                 await message.edit(view=links_view(editor.button_links, emojis))
-        except Exception as e:
+        except discord.NotFound:
             return await interaction.response.send_message(
-                f"{NO} Failed to update message: {e}", ephemeral=True
+                f"{NO} I couldn't find that message. It may have been deleted.",
+                ephemeral=True,
+            )
+        except Exception as error:
+            return await interaction.response.send_message(
+                trouble(error, "edit that message"), ephemeral=True
             )
         await interaction.response.send_message(
-            f"{YES} Embed updated successfully! [Jump to Message]({message.jump_url})",
+            f"{YES} Message updated. [View Message]({message.jump_url})",
             ephemeral=True,
         )
 
     async def delete_template(self, interaction: discord.Interaction, button: Button):
-        """Deletes the template this editor was loaded from and keeps the editor open."""
+        """Asks, then deletes the template this editor was loaded from and keeps the editor open."""
+        press = await confirm(
+            interaction,
+            "Delete this template? Its saved copy will be deleted. What is in the"
+            " editor stays.",
+            "Delete Template",
+        )
+        if not press:
+            return
         ref = templates_ref(interaction.guild_id, self.editor.template_id)
         await asyncio.to_thread(ref.delete)
         self.editor.template_id = None
         self.editor.template_owner = None
         self.remove_item(button)
-        await interaction.response.send_message(
-            f"{YES} Template deleted successfully!", ephemeral=True
-        )
+        await press.response.edit_message(content=f"{YES} Template deleted.", view=None)
         await self.update_message()
 
 
@@ -607,7 +628,7 @@ class ListEditorView(EditorView):
         if not self.entries():
             return
         select = Select(
-            placeholder=f"Select a {self.noun.lower()} to edit...",
+            placeholder=f"Select a {self.noun.lower()} to edit",
             options=[
                 discord.SelectOption(
                     value=str(i), default=i == self.selected_index, **self.option(i, e)
@@ -650,7 +671,9 @@ class ListEditorView(EditorView):
     async def edit(self, interaction: discord.Interaction, button: Button):
         """Asks for new values of the selected entry."""
         if self.selected_index is None:
-            return await self.refuse(interaction, f"No {self.noun.lower()} selected!")
+            return await self.refuse(
+                interaction, f"Select a {self.noun.lower()} first."
+            )
         await self.ask(interaction, self.modal(self.editor, self.selected_index))
 
     @discord.ui.button(
@@ -659,7 +682,9 @@ class ListEditorView(EditorView):
     async def remove(self, interaction: discord.Interaction, button: Button):
         """Removes the selected entry and selects its neighbour."""
         if self.selected_index is None:
-            return await self.refuse(interaction, f"No {self.noun.lower()} selected!")
+            return await self.refuse(
+                interaction, f"Select a {self.noun.lower()} first."
+            )
         entries = self.entries()
         entries.pop(self.selected_index)
         last = len(entries) - 1
@@ -670,8 +695,14 @@ class ListEditorView(EditorView):
         """Swaps the selected entry with the one `step` places away, if there is one."""
         entries, at = self.entries(), self.selected_index
         if at is None or not 0 <= at + step < len(entries):
-            way = "up" if step < 0 else "down"
-            return await self.refuse(interaction, f"Cannot move {way}!")
+            if at is None:
+                return await self.refuse(
+                    interaction, f"Select a {self.noun.lower()} first."
+                )
+            end = "top" if step < 0 else "bottom"
+            return await self.refuse(
+                interaction, f"This {self.noun.lower()} is already at the {end}."
+            )
         entries[at], entries[at + step] = entries[at + step], entries[at]
         self.selected_index = at + step
         await self.update_message(interaction)
@@ -739,7 +770,7 @@ class ButtonLinksEditorView(ListEditorView):
         if self.editor.button_links:
             followup = (interaction or self.original_interaction).followup
             await followup.send(
-                "**Button Preview:**",
+                "**Button Preview**",
                 view=links_view(self.editor.button_links),
                 ephemeral=True,
             )
@@ -753,7 +784,7 @@ class PostEmbedView(EditorView):
         self.selected_channel = None
         self.use_webhook = False
         self.webhook_data = {"username": "", "avatar_url": ""}
-        self.channel_select = ChannelSelect(placeholder="Select channel to post...")
+        self.channel_select = ChannelSelect(placeholder="Select a channel to post in")
         self.channel_select.callback = self.select_channel
         self.add_item(self.channel_select)
 
@@ -782,7 +813,7 @@ class PostEmbedView(EditorView):
         self.webhook_data["username"] = modal.children[0].value
         self.webhook_data["avatar_url"] = modal.children[1].value
         await interaction.followup.send(
-            f"{YES} Webhook settings saved!", ephemeral=True
+            f"{YES} Webhook settings saved.", ephemeral=True
         )
 
     async def send(self, channel, user_id: int):
@@ -811,27 +842,23 @@ class PostEmbedView(EditorView):
         channel = self.selected_channel
         if channel is None:
             return await interaction.response.send_message(
-                f"{NO} Please select a channel first!", ephemeral=True
+                f"{NO} Select a channel first.", ephemeral=True
             )
         if not hasattr(channel, "send"):
             channel = interaction.guild.get_channel(channel.id)
         if not channel:
             return await interaction.response.send_message(
-                f"{NO} Channel not found!", ephemeral=True
+                f"{NO} I couldn't find that channel. Pick another one.",
+                ephemeral=True,
             )
         try:
             await self.send(channel, interaction.user.id)
-        except discord.Forbidden:
+        except Exception as error:
             return await interaction.response.send_message(
-                f"{NO} I don't have permission to send messages in that channel!",
-                ephemeral=True,
-            )
-        except Exception as e:
-            return await interaction.response.send_message(
-                f"{NO} Error posting embed: {e}", ephemeral=True
+                trouble(error, "post in that channel"), ephemeral=True
             )
         await interaction.response.send_message(
-            f"{YES} Embed posted in {channel.mention}!", ephemeral=True
+            f"{YES} Embed posted in {channel.mention}.", ephemeral=True
         )
         await self.open(EmbedMainView, None)
 
@@ -888,7 +915,7 @@ class TemplateSelectView(View):
                     placeholder="No templates available", options=none, disabled=True
                 )
             )
-        select = Select(placeholder="Choose a template...", options=options)
+        select = Select(placeholder="Choose a template", options=options)
         select.callback = self.select_template
         self.add_item(select)
 
@@ -951,7 +978,9 @@ class StartView(View):
 
 
 async def start(interaction: discord.Interaction, message: discord.Message = None):
-    """Answers with the first choice, for a new embed or for editing `message`."""
+    """Answers with the first choice, for a new embed or for editing `message`, which has to be the bot's."""
+    if message and message.author != interaction.client.user:
+        return await interaction.response.send_message(NOT_MINE, ephemeral=True)
     try:
         total, mine = await count_templates(interaction)
     except Exception:
@@ -980,13 +1009,14 @@ async def start(interaction: discord.Interaction, message: discord.Message = Non
     )
 
 
-async def report_error(interaction: discord.Interaction, error: Exception):
-    """Tells the member they lack administrator, or what went wrong."""
-    if isinstance(error, app_commands.MissingPermissions):
-        text = "You need administrator permissions to use this command!"
-    else:
-        text = f"An error occurred: {error}"
-    await interaction.response.send_message(f"{NO} {text}", ephemeral=True)
+def message_place(text: str):
+    """Reads a message ID, a `channel-message` pair or a message link; gives (the link's channel ID or None, the message ID), or None."""
+    text = text.strip()
+    link = MESSAGE_LINK.match(text)
+    if link:
+        return int(link[1]), int(link[2])
+    last = text.split("-")[-1]
+    return (None, int(last)) if last.isdecimal() else None
 
 
 class EmbedCommand(commands.Cog):
@@ -1003,11 +1033,13 @@ class EmbedCommand(commands.Cog):
         """Opens the editor for a new embed."""
         await start(interaction)
 
-    @app_commands.command(name="editembed", description="Edits a custom embed message")
+    @app_commands.command(
+        name="editembed", description="Edit a message I posted with the embed editor"
+    )
     @app_commands.describe(
-        id="The message ID of the embed",
-        channel="The Discord text channel where the embed is located",
-        thread="(Optional & Overrides) The thread where the embed is located",
+        id="The message's ID or link",
+        channel="The channel the message is in",
+        thread="The thread the message is in, if it is in one",
     )
     @app_commands.checks.has_permissions(administrator=True)
     async def editembed(
@@ -1017,15 +1049,36 @@ class EmbedCommand(commands.Cog):
         channel: discord.TextChannel,
         thread: discord.Thread = None,
     ) -> None:
-        """Opens the editor for a posted message, given as its ID or as `channel-message`."""
-        message_id = int(id.split("-")[1]) if "-" in id else int(id)
-        await start(interaction, await (thread or channel).fetch_message(message_id))
+        """Opens the editor for a posted message, given as its ID, as `channel-message` or as its link."""
+        found = message_place(id)
+        if not found:
+            return await interaction.response.send_message(
+                NOT_A_MESSAGE, ephemeral=True
+            )
+        linked, message_id = found
+        place = thread or channel
+        if linked:
+            place = interaction.guild.get_channel_or_thread(linked) or place
+        try:
+            message = await place.fetch_message(message_id)
+        except discord.NotFound:
+            return await interaction.response.send_message(
+                f"{NO} I couldn't find that message in {place.mention}. Check the"
+                " channel and the ID or link.",
+                ephemeral=True,
+            )
+        except discord.Forbidden:
+            return await interaction.response.send_message(
+                f"{NO} I don't have permission to read messages in {place.mention}.",
+                ephemeral=True,
+            )
+        await start(interaction, message)
 
     @embed.error
     @editembed.error
     async def on_error(self, interaction: discord.Interaction, error: Exception):
         """Tells the member why the command did not run."""
-        await report_error(interaction, error)
+        await failed(interaction, error)
 
 
 @app_commands.context_menu(name="Edit Embed")
@@ -1034,17 +1087,13 @@ async def edit_embed_context_menu(
     interaction: discord.Interaction, message: discord.Message
 ):
     """Opens the editor for one of the bot's own messages."""
-    if message.author != interaction.client.user:
-        return await interaction.response.send_message(
-            "❌ You can only edit messages sent by this bot!", ephemeral=True
-        )
     await start(interaction, message)
 
 
 @edit_embed_context_menu.error
 async def edit_embed_context_menu_error(interaction, error):
     """Tells the member why the menu entry did not run."""
-    await report_error(interaction, error)
+    await failed(interaction, error)
 
 
 async def setup(bot: commands.Bot) -> None:

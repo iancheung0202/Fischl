@@ -47,6 +47,15 @@ def press(**changes):
     return it
 
 
+@pytest.fixture
+def agreed(monkeypatch):
+    """Answers every confirm question with yes; gives the mock that was asked and the press it answered on."""
+    answer = press()
+    asked = AsyncMock(return_value=answer)
+    monkeypatch.setattr(module, "confirm", asked)
+    return SimpleNamespace(asked=asked, answer=answer)
+
+
 def said(it) -> str:
     """Gives the text of the last answer to an interaction."""
     call = it.response.send_message.call_args
@@ -194,8 +203,8 @@ async def test_saving_a_template_stores_it_under_the_server(firebase):
     it = press()
     await typed(SaveModal(editor()), "Rules").on_submit(it)
     ((template_id, saved),) = firebase(f"Embed Templates/{GUILD}").get().items()
-    assert len(template_id) == 8 and f"(ID: `{template_id}`)" in said(it)
-    assert "Template saved as **Rules**" in said(it)
+    assert len(template_id) == 8
+    assert said(it) == f"{module.YES} Template saved as **Rules**."
     assert saved["name"] == "Rules" and saved["template_owner"] == AMY
     assert saved["embed_data"]["title"] == "Hello" and "created_at" in saved
     assert SaveModal(editor(), is_save_as=True).title == "Save As New Template"
@@ -204,8 +213,8 @@ async def test_saving_a_template_stores_it_under_the_server(firebase):
 @pytest.mark.parametrize(
     "owners, refusal",
     [
-        ([BEN] * 25, "Server template limit reached (25). Cannot save new template."),
-        ([AMY] * 4, "User template limit reached (4). Cannot save new template."),
+        ([BEN] * 25, "This server already has 25 templates here."),
+        ([AMY] * 4, "You already have 4 templates here."),
     ],
 )
 async def test_saving_stops_at_the_template_limits(firebase, owners, refusal):
@@ -213,7 +222,8 @@ async def test_saving_stops_at_the_template_limits(firebase, owners, refusal):
     ref.set({f"t{i}": {"template_owner": o} for i, o in enumerate(owners)})
     it = press()
     await typed(SaveModal(editor()), "Rules").on_submit(it)
-    assert said(it) == refusal and len(ref.get()) == len(owners)
+    assert said(it) == (f"{module.NO} {refusal} Delete one before saving a new one.")
+    assert len(ref.get()) == len(owners)
 
 
 async def test_the_first_screen_changes_with_edit_mode_and_template_ownership():
@@ -273,14 +283,14 @@ async def test_save_updates_an_own_template_and_asks_a_name_otherwise(firebase):
     saved = ref.get()
     assert saved["name"] == "Rules" and saved["created_at"] == "then"
     assert saved["embed_data"]["title"] == "Hello" and "updated_at" in saved
-    assert said(it).endswith("Template (ID: `abc`) updated!")
+    assert said(it) == f"{module.YES} Template updated."
     mine.template_owner = BEN
     it = press()
     await view.save_template.callback(it)
     it.response.send_modal.assert_awaited_once()
 
 
-async def test_deleting_a_template_keeps_the_editor_open(firebase):
+async def test_deleting_a_template_keeps_the_editor_open(firebase, agreed):
     firebase(f"Embed Templates/{GUILD}").set(
         {"abc": {"name": "a"}, "def": {"name": "b"}}
     )
@@ -292,7 +302,15 @@ async def test_deleting_a_template_keeps_the_editor_open(firebase):
     assert list(firebase(f"Embed Templates/{GUILD}").get()) == ["def"]
     assert mine.template_id is None and mine.template_owner is None
     assert "Delete Template" not in labels(view)
-    assert said(it).endswith("Template deleted successfully!")
+    assert agreed.asked.call_args.args[1:] == (
+        "Delete this template? Its saved copy will be deleted. What is in the editor"
+        " stays.",
+        "Delete Template",
+    )
+    assert agreed.answer.response.edit_message.call_args.kwargs == {
+        "content": f"{module.YES} Template deleted.",
+        "view": None,
+    }
     assert start.edit_original_response.call_args.kwargs["view"] is view
 
 
@@ -305,9 +323,7 @@ async def test_update_writes_the_message_and_its_link_buttons():
     sent = message.edit.call_args.kwargs
     assert sent["content"] is None and sent["embed"].title == "Hello"
     message.edit.assert_awaited_once()
-    assert said(it).endswith(
-        "Embed updated successfully! [Jump to Message](https://jump)"
-    )
+    assert said(it) == (f"{module.YES} Message updated. [View Message](https://jump)")
     party = SimpleNamespace(name="party", id=3)
     mine.button_links = [
         {"label": "a", "url": "https://a", "emoji": ""},
@@ -321,10 +337,21 @@ async def test_update_writes_the_message_and_its_link_buttons():
         ("a", "https://a", None),
         ("b", "https://b", "😀"),
     ]
-    message.edit = AsyncMock(side_effect=RuntimeError("gone"))
-    it = press()
-    await EmbedMainView(mine, press()).save_and_post.callback(it)
-    assert said(it).endswith("Failed to update message: gone")
+    for error, answer in (
+        (RuntimeError("secret detail"), module.WENT_WRONG),
+        (
+            discord.Forbidden(MagicMock(status=403), "no"),
+            f"{module.NO} I don't have permission to edit that message.",
+        ),
+        (
+            discord.NotFound(MagicMock(status=404), "gone"),
+            f"{module.NO} I couldn't find that message. It may have been deleted.",
+        ),
+    ):
+        message.edit = AsyncMock(side_effect=error)
+        it = press()
+        await EmbedMainView(mine, press()).save_and_post.callback(it)
+        assert said(it) == answer
 
 
 FIELDS = [{"name": n, "value": n * 2, "inline": True} for n in "abc"]
@@ -353,13 +380,14 @@ async def test_the_fields_screen_selects_moves_and_removes(modals):
 
     it = press()
     await view.move_up.callback(it)
-    assert said(it).endswith("Cannot move up!") and names() == "abc"
+    assert said(it) == f"{module.NO} This field is already at the top."
+    assert names() == "abc"
     await view.move_down.callback(press())
     assert names() == "bac" and view.selected_index == 1
     await view.select(press(data={"values": ["2"]}))
     it = press()
     await view.move_down.callback(it)
-    assert said(it).endswith("Cannot move down!")
+    assert said(it) == f"{module.NO} This field is already at the bottom."
     await view.move_up.callback(it)
     assert names() == "bca" and menu(view)[1] == ("c", "cc", True)
     assert it.response.edit_message.call_args.kwargs["view"] is view
@@ -371,15 +399,15 @@ async def test_the_fields_screen_selects_moves_and_removes(modals):
     await view.remove.callback(press())
     assert names() == "" and view.selected_index is None
     assert not any(isinstance(c, discord.ui.Select) for c in view.children)
-    for button, text in (
-        (view.edit, "No field selected!"),
-        (view.remove, "No field selected!"),
-        (view.move_up, "Cannot move up!"),
-        (view.move_down, "Cannot move down!"),
+    for button in (
+        view.edit,
+        view.remove,
+        view.move_up,
+        view.move_down,
     ):
         it = press()
         await button.callback(it)
-        assert said(it).endswith(text)
+        assert said(it) == f"{module.NO} Select a field first."
 
     made.embed_data["fields"].extend(dict(f) for f in FIELDS[:2])
     it = press()
@@ -412,7 +440,7 @@ async def test_the_links_screen_sends_a_preview_of_the_buttons(modals):
     it = press()
     await view.move_down.callback(it)
     args, kwargs = it.followup.send.call_args
-    assert args == ("**Button Preview:**",) and kwargs["ephemeral"] is True
+    assert args == ("**Button Preview**",) and kwargs["ephemeral"] is True
     shown = [(b.label, b.emoji and b.emoji.id) for b in kwargs["view"].children]
     assert shown == [("b", None), ("a", 1036811164891480194)]
 
@@ -429,7 +457,7 @@ async def test_the_links_screen_sends_a_preview_of_the_buttons(modals):
     it.followup.send.assert_not_awaited()
     it = press()
     await view.remove.callback(it)
-    assert said(it).endswith("No link selected!")
+    assert said(it) == f"{module.NO} Select a link first."
 
 
 def channel(channel_id=30):
@@ -454,13 +482,13 @@ async def test_posting_needs_a_channel_and_then_sends_the_embed():
 
     it = press()
     await view.post_embed.callback(it)
-    assert said(it).endswith("Please select a channel first!")
+    assert said(it) == f"{module.NO} Select a channel first."
 
     view.selected_channel = SimpleNamespace(id=30)
     it = press()
     it.guild.get_channel = lambda channel_id: None
     await view.post_embed.callback(it)
-    assert said(it).endswith("Channel not found!")
+    assert said(it) == f"{module.NO} I couldn't find that channel. Pick another one."
 
     room = channel()
     it.guild.get_channel = lambda channel_id: room
@@ -468,7 +496,7 @@ async def test_posting_needs_a_channel_and_then_sends_the_embed():
     sent = room.send.call_args.kwargs
     assert sent["content"] == "hi" and sent["view"] is None
     assert sent["embed"].title == "Hello"
-    assert said(it).endswith("Embed posted in <#30>!")
+    assert said(it) == f"{module.YES} Embed posted in <#30>."
     back = start.edit_original_response.call_args.kwargs
     assert type(back["view"]) is EmbedMainView and back["content"] is None
 
@@ -484,13 +512,16 @@ async def test_posting_sends_link_buttons_and_reports_failures():
     assert room.send.call_args.kwargs["content"] is None
 
     for error, text in (
-        (discord.Forbidden(MagicMock(status=403), "no"), "I don't have permission"),
-        (RuntimeError("boom"), "Error posting embed: boom"),
+        (
+            discord.Forbidden(MagicMock(status=403), "no"),
+            f"{module.NO} I don't have permission to post in that channel.",
+        ),
+        (RuntimeError("boom"), module.WENT_WRONG),
     ):
         room.send = AsyncMock(side_effect=error)
         it = press()
         await view.post_embed.callback(it)
-        assert text in said(it)
+        assert said(it) == text
         it.response.send_message.assert_awaited_once()
 
 
@@ -500,7 +531,9 @@ async def test_posting_through_a_webhook_uses_the_given_name(modals):
     view.selected_channel = room = channel()
     it = press()
     await view.toggle_webhook.callback(it)
-    assert it.followup.send.call_args.args[0].endswith("Webhook settings saved!")
+    assert it.followup.send.call_args.args[0] == (
+        f"{module.YES} Webhook settings saved."
+    )
     await view.post_embed.callback(press())
     room.send.assert_awaited_once()
 
@@ -549,7 +582,7 @@ async def test_the_template_menu_names_each_owner_and_opens_the_pick(firebase):
     view = TemplateSelectView(AMY, GUILD, target_message="message")
     await view.load_templates(bot)
     (select,) = view.children
-    assert select.placeholder == "Choose a template..." and view.timeout == 60
+    assert select.placeholder == "Choose a template" and view.timeout == 60
     assert [(o.label, o.value, o.description) for o in select.options] == [
         ("Mine (Yours)", "a", "Your template"),
         ("Theirs ", "b", "By user8"),
@@ -587,8 +620,8 @@ async def test_the_start_offers_blank_or_template(firebase):
     firebase(f"Embed Templates/{GUILD}").set(
         {"a": {"template_owner": AMY}, "b": {"template_owner": BEN}}
     )
-    message = SimpleNamespace(content="hi", embeds=[])
     it = press()
+    message = SimpleNamespace(content="hi", embeds=[], author=it.client.user)
     await module.start(it, message)
     sent = it.response.send_message.call_args.kwargs
     view, shown = sent["view"], sent["embed"]
@@ -624,10 +657,10 @@ async def test_the_commands_open_the_start_and_report_errors(firebase):
     await cog.embed.callback(cog, it)
     assert it.response.send_message.call_args.kwargs["embed"].title == "Embed Editor"
 
-    message = SimpleNamespace(content="", embeds=[])
+    it = press()
+    message = SimpleNamespace(content="", embeds=[], author=it.client.user)
     room = SimpleNamespace(fetch_message=AsyncMock(return_value=message))
     thread = SimpleNamespace(fetch_message=AsyncMock(return_value=message))
-    it = press()
     await cog.editembed.callback(cog, it, "30-123", room)
     room.fetch_message.assert_awaited_once_with(123)
     assert it.response.send_message.call_args.kwargs["view"].target_message is message
@@ -635,12 +668,86 @@ async def test_the_commands_open_the_start_and_report_errors(firebase):
     thread.fetch_message.assert_awaited_once_with(456)
 
     for error, text in (
-        (app_commands.MissingPermissions(["administrator"]), "You need administrator"),
-        (RuntimeError("boom"), "An error occurred: boom"),
+        (
+            app_commands.MissingPermissions(["administrator"]),
+            f"{module.NO} You need the **Administrator** permission to use this.",
+        ),
+        (RuntimeError("boom"), module.WENT_WRONG),
     ):
         it = press()
+        it.response.is_done = lambda: False
         await cog.on_error(it, error)
-        assert text in said(it)
+        assert said(it) == text
+
+
+def place(message=None, error=None, mention="<#30>"):
+    """A channel or thread that gives a message, or fails to."""
+    fetch = AsyncMock(return_value=message, side_effect=error)
+    return SimpleNamespace(fetch_message=fetch, mention=mention)
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        "https://discord.com/channels/5/31/123",
+        "https://ptb.discord.com/channels/5/31/123",
+        " https://discordapp.com/channels/5/31/123 ",
+    ],
+)
+async def test_editembed_takes_a_message_link_and_looks_in_its_channel(firebase, link):
+    cog = module.EmbedCommand(MagicMock())
+    it = press()
+    message = SimpleNamespace(content="", embeds=[], author=it.client.user)
+    picked, linked = place(), place(message, mention="<#31>")
+    it.guild.get_channel_or_thread = {31: linked}.get
+    await cog.editembed.callback(cog, it, link, picked)
+    linked.fetch_message.assert_awaited_once_with(123)
+    picked.fetch_message.assert_not_called()
+    assert it.response.send_message.call_args.kwargs["view"].target_message is message
+
+
+async def test_editembed_uses_the_picked_channel_for_a_link_from_elsewhere(firebase):
+    cog = module.EmbedCommand(MagicMock())
+    it = press()
+    message = SimpleNamespace(content="", embeds=[], author=it.client.user)
+    picked = place(message)
+    it.guild.get_channel_or_thread = lambda channel_id: None
+    await cog.editembed.callback(
+        cog, it, "https://discord.com/channels/9/99/123", picked
+    )
+    picked.fetch_message.assert_awaited_once_with(123)
+
+
+async def test_editembed_explains_what_it_cannot_open(firebase):
+    cog = module.EmbedCommand(MagicMock())
+    it = press()
+    await cog.editembed.callback(cog, it, "the rules message", place())
+    assert said(it) == (
+        f"{module.NO} That isn't a message ID or link. Right-click the message and"
+        " choose **Copy Message Link**."
+    )
+    gone = discord.NotFound(MagicMock(status=404), "Unknown Message")
+    await cog.editembed.callback(cog, it, "123", place(error=gone))
+    assert said(it) == (
+        f"{module.NO} I couldn't find that message in <#30>. Check the channel and"
+        " the ID or link."
+    )
+    hidden = discord.Forbidden(MagicMock(status=403), "Missing Access")
+    await cog.editembed.callback(cog, it, "123", place(error=hidden))
+    assert said(it) == (
+        f"{module.NO} I don't have permission to read messages in <#30>."
+    )
+    theirs = SimpleNamespace(content="", embeds=[], author="someone")
+    await cog.editembed.callback(cog, it, "123", place(theirs))
+    assert said(it) == f"{module.NO} I can only edit messages I sent."
+
+
+def test_message_ids_and_links_are_read():
+    assert module.message_place("123") == (None, 123)
+    assert module.message_place("30-123") == (None, 123)
+    assert module.message_place("https://discord.com/channels/5/31/123") == (31, 123)
+    assert module.message_place("https://discord.com/channels/@me/31/123") is None
+    assert module.message_place("") is None and module.message_place("12a") is None
 
 
 async def test_the_message_menu_only_edits_the_bots_own_messages(firebase):
@@ -649,7 +756,7 @@ async def test_the_message_menu_only_edits_the_bots_own_messages(firebase):
     it = press()
     theirs = SimpleNamespace(author="someone", content="", embeds=[])
     await menu_entry.callback(it, theirs)
-    assert said(it) == "❌ You can only edit messages sent by this bot!"
+    assert said(it) == f"{module.NO} I can only edit messages I sent."
     ours = SimpleNamespace(author=it.client.user, content="", embeds=[])
     it.response.send_message.reset_mock()
     await menu_entry.callback(it, ours)
@@ -664,7 +771,9 @@ async def test_setup_adds_the_cog_and_the_message_menu():
     bot.tree.add_command.assert_called_once_with(module.edit_embed_context_menu)
 
 
-async def test_templates_are_read_and_written_off_the_event_loop(firebase, monkeypatch):
+async def test_templates_are_read_and_written_off_the_event_loop(
+    firebase, monkeypatch, agreed
+):
     threads = []
 
     async def in_thread(function, *args):
@@ -697,3 +806,16 @@ def test_a_saved_record_does_not_share_the_editors_lists():
     mine.button_links.append({"label": "x", "url": "https://x", "emoji": ""})
     assert saved["embed_data"]["fields"][0]["name"] == "a"
     assert saved["button_links"] == []
+
+
+async def test_a_template_is_kept_when_the_delete_is_cancelled(firebase, monkeypatch):
+    monkeypatch.setattr(module, "confirm", AsyncMock(return_value=None))
+    firebase(f"Embed Templates/{GUILD}").set({"abc": {"name": "a"}})
+    mine = editor()
+    mine.template_id, mine.template_owner = "abc", AMY
+    start = press()
+    view = EmbedMainView(mine, start)
+    await view.children[-1].callback(press())
+    assert firebase(f"Embed Templates/{GUILD}").get() == {"abc": {"name": "a"}}
+    assert mine.template_id == "abc" and "Delete Template" in labels(view)
+    start.edit_original_response.assert_not_called()
