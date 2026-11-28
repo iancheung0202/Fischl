@@ -9,6 +9,7 @@ from discord.ext import commands
 from commands.Custom import bulletin
 from commands.Events import mora
 from commands.Utility import database
+from utils.commands import sync
 
 HOME, BULLETIN = 783528750474199041, 1281655927791030293
 
@@ -27,7 +28,7 @@ async def bot():
 
 
 def test_the_servers_are_the_ones_the_code_names():
-    assert database.HOME == HOME and bulletin.BULLETIN == BULLETIN
+    assert (database.HOME, bulletin.BULLETIN) == (HOME, BULLETIN)
 
 
 async def test_database_is_registered_in_the_home_server_only(bot):
@@ -35,7 +36,6 @@ async def test_database_is_registered_in_the_home_server_only(bot):
     assert "database" not in names(bot)
     assert "database" in names(bot, HOME)
     assert "database" not in names(bot, BULLETIN)
-    bot.tree.sync.assert_awaited_once_with(guild=discord.Object(id=HOME))
 
 
 async def test_fixstreak_is_registered_in_the_home_server_only(bot):
@@ -43,7 +43,6 @@ async def test_fixstreak_is_registered_in_the_home_server_only(bot):
     assert "fixstreak" not in names(bot)
     assert "fixstreak" in names(bot, HOME)
     assert {"mora", "gift", "streak"} <= names(bot)
-    bot.tree.sync.assert_awaited_once_with(guild=discord.Object(id=HOME))
 
 
 async def test_send_leaderboard_is_registered_in_meropide_bulletin_only(
@@ -54,7 +53,6 @@ async def test_send_leaderboard_is_registered_in_meropide_bulletin_only(
     assert "send-leaderboard" not in names(bot)
     assert "send-leaderboard" in names(bot, BULLETIN)
     assert "send-leaderboard" not in names(bot, HOME)
-    bot.tree.sync.assert_awaited_once_with(guild=discord.Object(id=BULLETIN))
 
 
 async def test_discord_is_sent_each_list_without_the_others_commands(monkeypatch):
@@ -77,7 +75,7 @@ async def test_discord_is_sent_each_list_without_the_others_commands(monkeypatch
     monkeypatch.setattr(bulletin.CustomCommands, "cog_load", AsyncMock())
     for module in (bulletin, mora, database):
         await module.setup(bot)
-    await bot.tree.sync()  # what fischl.py does once every file is loaded
+    await sync(bot.tree)  # what fischl.py does once every file is loaded
     assert sent[HOME] == {"database", "fixstreak"}
     assert sent[BULLETIN] == {"send-leaderboard"}
     assert not sent[None] & {"database", "fixstreak", "send-leaderboard"}
@@ -93,6 +91,7 @@ async def test_discord_is_sent_each_list_without_the_others_commands(monkeypatch
 )
 async def test_a_server_that_cannot_be_reached_does_not_stop_the_load(caplog, error):
     bot = MagicMock()
-    bot.tree.sync = AsyncMock(side_effect=error)
-    await database.register_in(bot, BULLETIN)
+    bot.tree.sync = AsyncMock(side_effect=[[], error, error])
+    await sync(bot.tree)
+    assert bot.tree.sync.await_count == 3
     assert "Could not register the commands of server" in caplog.text

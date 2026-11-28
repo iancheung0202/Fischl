@@ -20,6 +20,7 @@ from discord.ext import commands
 from firebase_admin import credentials
 
 from utils.activity import app as activity
+from utils.commands import sync
 from utils.controls import BotControlServer
 from utils.persistent import views
 from utils.uptime import app
@@ -59,7 +60,7 @@ class Fischl(commands.AutoShardedBot):
                         except Exception as e:
                             print(f"Failed to load {extension}: {e}")
 
-        await self.tree.sync()
+        await sync(self.tree)
 
         for view in views:
             self.add_view(view())

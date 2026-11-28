@@ -42,6 +42,7 @@ def press(**changes):
     """An interaction in a channel of the server, used by member 7."""
     it = MagicMock()
     it.response.send_message = AsyncMock()
+    it.followup.send = AsyncMock()
     it.edit_original_response = AsyncMock()
     it.guild = guild()
     it.channel = SimpleNamespace(id=30, name="general", mention="<#30>")
@@ -320,3 +321,34 @@ async def test_logs_are_skipped_in_a_bot_that_cannot_see_the_log_channels():
     made = MagicMock(spec=app_commands.Command)
     made.qualified_name = "ping"
     await onCommand.OnCommand(client).on_app_command_completion(press(), made)
+
+
+async def test_a_failed_command_without_its_own_handler_is_answered(monkeypatch):
+    web = Web()
+    monkeypatch.setattr(onCommand.aiohttp, "ClientSession", web)
+    cog = onCommand.OnCommand(bot())
+    it = press()
+    it.command._has_any_error_handlers = lambda: False
+    it.response.is_done = lambda: False
+    it.response.send_message = AsyncMock()
+    missing = app_commands.MissingPermissions(["manage_messages"])
+    await cog.on_app_command_error(it, missing)
+    it.response.send_message.assert_awaited_once_with(
+        onCommand.replies.refusal(missing), ephemeral=True
+    )
+    assert "Manage Messages" in onCommand.replies.refusal(missing)
+    assert web.posts == []
+    await cog.on_app_command_error(it, RuntimeError("secret detail"))
+    assert it.response.send_message.await_args.args == (onCommand.replies.WENT_WRONG,)
+    assert len(web.posts) == 1
+
+
+async def test_a_command_with_its_own_handler_is_not_answered_twice(monkeypatch):
+    monkeypatch.setattr(onCommand.aiohttp, "ClientSession", Web())
+    it = press()
+    it.command._has_any_error_handlers = lambda: True
+    it.response.send_message = AsyncMock()
+    it.followup.send = AsyncMock()
+    await onCommand.OnCommand(bot()).on_app_command_error(it, RuntimeError("x"))
+    it.response.send_message.assert_not_awaited()
+    it.followup.send.assert_not_awaited()

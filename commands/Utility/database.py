@@ -1,4 +1,3 @@
-import logging
 import traceback
 
 import asyncpg
@@ -6,10 +5,10 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from utils.commands import HOME
 from utils.replies import NO, NOT_YOURS, YES
 
 OWNER = 692254240290242601
-HOME = 783528750474199041  # Fischl Central, where the owner's commands are registered
 SYNTAX_HELP = (
     "Common mistakes:\n"
     "- Missing semicolon at end: `SELECT * FROM table;`\n"
@@ -42,14 +41,6 @@ INTEGRITY_CAUSES = (
     "• Unique constraint violation\n"
     "• NOT NULL constraint violation"
 )
-
-
-async def register_in(bot, guild_id):
-    """Sends one server its own commands; the sync in fischl.py only sends the global ones."""
-    try:
-        await bot.tree.sync(guild=discord.Object(id=guild_id))
-    except Exception:
-        logging.exception("Could not register the commands of server %s", guild_id)
 
 
 def shown(query, limit):
@@ -275,6 +266,7 @@ class DatabaseCog(commands.Cog):
         name="database", description="Run an SQL query on the bot's database"
     )
     @app_commands.guilds(HOME)
+    @app_commands.default_permissions(administrator=True)
     @app_commands.describe(
         query="minigame_inventory/mora/progression/chests/rewards/cosmetics/elite/settings/guild_settings"
     )
@@ -305,4 +297,3 @@ class DatabaseCog(commands.Cog):
 
 async def setup(bot):
     await bot.add_cog(DatabaseCog(bot))
-    await register_in(bot, HOME)

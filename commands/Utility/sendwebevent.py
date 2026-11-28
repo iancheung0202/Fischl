@@ -51,6 +51,8 @@ class WebEvent(commands.Cog):
         color="Embed color as a hex code, such as #FFF000",
     )
     @app_commands.guild_only()
+    @app_commands.default_permissions(manage_messages=True)
+    @app_commands.checks.has_permissions(manage_messages=True)
     async def webevent(
         self,
         interaction: discord.Interaction,

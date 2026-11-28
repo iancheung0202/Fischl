@@ -5,6 +5,8 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from shared.Utility import replies
+
 try:
     from assets.secret import DATABASE_PASSWORD, DATABASE_USER, NTFY_LINK
 except ImportError:
@@ -69,8 +71,17 @@ class OnCommand(commands.Cog):
         self.client.tree.on_error = self.on_app_command_error
 
     async def on_app_command_error(self, interaction, error):
-        """Prints a failed command and sends it to the owner's phone."""
-        name = interaction.command.qualified_name if interaction.command else "Unknown"
+        """Answers a failed command that has no handler of its own, and sends unexpected errors to the owner's phone."""
+        command = interaction.command
+        name = command.qualified_name if command else "Unknown"
+        text = replies.refusal(error)
+        if not (command and command._has_any_error_handlers()):
+            try:
+                await replies.say(interaction, text)
+            except discord.HTTPException:
+                pass
+        if text != replies.WENT_WRONG:
+            return
         print(f"Error in app command: {error}")
         try:
             async with aiohttp.ClientSession() as session, session.post(

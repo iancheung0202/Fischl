@@ -1,5 +1,23 @@
 import json
+import logging
 import os
+
+import discord
+
+HOME = 783528750474199041  # Fischl Central, where the owner's commands are registered
+BULLETIN = (
+    1281655927791030293  # Meropide Bulletin, the one server with /send-leaderboard
+)
+
+
+async def sync(tree) -> None:
+    """Sends Discord the global commands, then each server's own; a server that fails is logged."""
+    await tree.sync()
+    for guild_id in (HOME, BULLETIN):
+        try:
+            await tree.sync(guild=discord.Object(id=guild_id))
+        except Exception:
+            logging.exception("Could not register the commands of server %s", guild_id)
 
 
 class SlashCommand:

@@ -5,10 +5,9 @@ from discord import app_commands
 from discord.ext import commands
 
 from commands.Custom import winnerStore as store
-from commands.Utility.database import register_in
+from utils.commands import BULLETIN
 from utils.replies import NO, YES
 
-BULLETIN = 1281655927791030293
 LEADERBOARD_CHANNEL = 1312858564695687310
 WINNER_ROLE = 1313053449549512704
 WINNER_MORA = 100000
@@ -198,4 +197,3 @@ class CustomCommands(commands.Cog):
 
 async def setup(bot):
     await bot.add_cog(CustomCommands(bot))
-    await register_in(bot, BULLETIN)

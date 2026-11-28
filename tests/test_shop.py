@@ -364,7 +364,7 @@ async def test_someone_else_cannot_use_the_list(store):
     other = press(SimpleNamespace(id=21, guild_permissions=SimpleNamespace()))
     assert await view.interaction_check(other) is False
     other.response.send_message.assert_awaited_once_with(
-        f"{NO} You are not the author of this command", ephemeral=True
+        replies.NOT_YOURS, ephemeral=True
     )
     assert await view.interaction_check(press()) is True
 

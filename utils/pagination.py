@@ -3,11 +3,12 @@ from typing import List, Optional
 import discord
 from discord.ui import Button, Select, View
 
+from utils.replies import NOT_YOURS
+
 SUPER_PREV_EMOJI = "<:fastbackward:1351972112696479824>"
 PREV_EMOJI = "<:backarrow:1351972111010369618>"
 NEXT_EMOJI = "<:rightarrow:1351972116819480616>"
 SUPER_NEXT_EMOJI = "<:fastforward:1351972114433048719>"
-NO_EMOJI = "<:no:1036810470860013639>"
 
 
 class BaseSortSelect(discord.ui.Select):
@@ -64,7 +65,7 @@ class BasePaginationView(View):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if self.initial_author and self.initial_author != interaction.user:
             await interaction.response.send_message(
-                f"{NO_EMOJI} You are not the author of this command",
+                NOT_YOURS,
                 ephemeral=True,
             )
             return False

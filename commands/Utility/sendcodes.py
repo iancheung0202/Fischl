@@ -90,6 +90,8 @@ class SendCodes(commands.Cog):
         image="An image of the rewards to show in the embed",
     )
     @app_commands.guild_only()
+    @app_commands.default_permissions(manage_messages=True)
+    @app_commands.checks.has_permissions(manage_messages=True)
     async def sendcode(
         self,
         interaction: discord.Interaction,

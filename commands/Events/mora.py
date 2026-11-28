@@ -90,8 +90,7 @@ from commands.Events.quests import (
 from commands.Events.seasons import get_current_season
 from commands.Events.shop import is_role
 from commands.Events.trackData import get_current_track, is_elite_active
-from commands.Utility.database import HOME, register_in
-from utils.commands import SlashCommand
+from utils.commands import HOME, SlashCommand
 from utils.replies import NOT_YOURS
 
 FIXSTREAK_OWNER_ID = 692254240290242601
@@ -1211,6 +1210,7 @@ class Mora(commands.Cog):
         name="fixstreak", description="Fix a member's chest streak by hand"
     )
     @app_commands.guilds(HOME)
+    @app_commands.default_permissions(administrator=True)
     @app_commands.describe(
         user="The member whose streak to fix",
         new_streak="The new current streak to set",
@@ -1280,4 +1280,3 @@ class Mora(commands.Cog):
 
 async def setup(bot: commands.Bot) -> None:
     await bot.add_cog(Mora(bot))
-    await register_in(bot, HOME)
