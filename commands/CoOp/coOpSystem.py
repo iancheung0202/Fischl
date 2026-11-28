@@ -737,7 +737,7 @@ class CoOp(commands.GroupCog, name="co-op"):
         if color is not None:
             try:
                 color = await commands.ColorConverter().convert(interaction, color)
-            except:
+            except commands.BadArgument:
                 color = None
         if color is None:
             color = discord.Color.default()

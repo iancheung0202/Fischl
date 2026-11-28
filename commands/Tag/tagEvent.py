@@ -159,7 +159,7 @@ class TagRoleHandler(commands.Cog):
         )
         try:
             await log_channel.send(embed=embed)
-        except:
+        except discord.HTTPException:
             pass
 
     async def _target(self, guild, row):
@@ -176,7 +176,7 @@ class TagRoleHandler(commands.Cog):
             )
             try:
                 await log_channel.send(embed=embed)
-            except:
+            except discord.HTTPException:
                 pass
             return None
         return role, log_channel, row["tag_guild_id"]
