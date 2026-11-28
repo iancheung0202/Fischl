@@ -8,9 +8,27 @@ from discord.ext import commands
 from firebase_admin import db
 
 from commands.Vanity import vanityStore as store
+from utils.commands import SlashCommand
 from utils.config import MASTER_LOG_CHANNEL, THANKS_COOLDOWN
 
 IAN = 692254240290242601
+# A log line: (what happened, what was done with the role, embed colour).
+ADDED = ("🟢 {} added the vanity link to their status.", "Role added", 0x00FF00)
+HELD = ("🟢 {} already had the vanity link in their status.", "Role added", 0x00FF00)
+REMOVED = (
+    "🔴 {} removed the vanity link from their status.",
+    "Role removed",
+    0xFF0000,
+)
+WENT_OFFLINE = ("🟡 {} went offline.", "Role kept", 0xFFFF00)
+CAME_ONLINE = ("⚪ {} came back online.", "Role added", 0xFFFFFF)
+
+
+def log_embed(member, change):
+    """Builds the log line for one role change."""
+    text, footer, colour = change
+    embed = discord.Embed(description=text.format(member.mention), colour=colour)
+    return embed.set_footer(text=footer)
 
 
 def word(n):
@@ -219,8 +237,8 @@ class OnStatusUpdate(commands.Cog):
                 f"[Vanity] Failed to remove guild {guild.id} after role deletion: {e}"
             )
         embed = discord.Embed(
-            title="Vanity roles disabled!",
-            description="You can always re-enable the feature by using `/vanity enable`.",
+            title="Vanity Roles Turned Off",
+            description=f"The vanity role was deleted, so I turned vanity roles off. You can set them up again with {SlashCommand('vanity enable')}.",
             colour=0xFF0000,
         )
         embed.timestamp = datetime.datetime.now(datetime.timezone.utc)
@@ -228,7 +246,6 @@ class OnStatusUpdate(commands.Cog):
             self.client,
             chn,
             guild,
-            "# Custom vanity role has been deleted by someone else.",
             embed=embed,
             context=f"role-deleted notice, guild {guild.id}",
         )
@@ -239,9 +256,7 @@ class OnStatusUpdate(commands.Cog):
     async def link_removed(self, member, role, chn, went_offline, had_link):
         """Takes the role back and logs it; going offline keeps the role."""
         if went_offline:
-            embed = discord.Embed(
-                description=f":yellow_circle: {member.mention} went offline."
-            )
+            embed = log_embed(member, WENT_OFFLINE)
         else:
             try:
                 await member.remove_roles(role)
@@ -249,10 +264,7 @@ class OnStatusUpdate(commands.Cog):
                 print(
                     f"[Vanity] Failed to remove role from {member} in guild {member.guild.id}: {e}"
                 )
-            embed = discord.Embed(
-                description=f":red_circle: {member.mention} has **removed** vanity link from their status."
-            )
-            embed.set_footer(text="Role removed")
+            embed = log_embed(member, REMOVED)
         path = "" if had_link else " (offline path)"
         await send_vanity_log(
             self.client,
@@ -273,15 +285,7 @@ class OnStatusUpdate(commands.Cog):
         if had_link:
             return
 
-        if was_offline:
-            embed = discord.Embed(
-                description=f":white_circle: {member.mention} went back online."
-            )
-        else:
-            embed = discord.Embed(
-                description=f":green_circle: {member.mention} has **added** vanity link to their status."
-            )
-            embed.set_footer(text="Role added")
+        embed = log_embed(member, CAME_ONLINE if was_offline else ADDED)
         await send_vanity_log(
             self.client,
             chn,

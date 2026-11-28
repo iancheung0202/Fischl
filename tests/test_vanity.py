@@ -7,6 +7,7 @@ import pytest
 
 from commands.Vanity import vanityCommands, vanityEvent
 from commands.Vanity import vanityStore as store
+from utils.replies import NO, WENT_WRONG, YES
 
 GUILD, ROLE, LOG_CHANNEL, THANKS_CHANNEL, USER = 111, 222, 333, 444, 5
 
@@ -102,7 +103,7 @@ async def test_adding_the_link_gives_the_role_and_logs(env):
     after = member(env.guild, "join gg/traveler now")
     await update(env, {}, after)
     after.add_roles.assert_awaited_once_with(env.guild.role)
-    text = f":green_circle: <@{USER}> has **added** vanity link to their status."
+    text = f"🟢 <@{USER}> added the vanity link to their status."
     assert said(env.guild.log) == (None, text, "Role added")
     assert said(env.bot.master)[1:] == (text, "Role added")
     master = env.bot.master.send.call_args.kwargs["embed"]
@@ -114,8 +115,8 @@ async def test_coming_back_online_with_the_link(env):
     after = member(env.guild, "gg/traveler")
     await update(env, {"status": "offline"}, after)
     after.add_roles.assert_awaited_once()
-    text = f":white_circle: <@{USER}> went back online."
-    assert said(env.guild.log) == (None, text, None)
+    text = f"⚪ <@{USER}> came back online."
+    assert said(env.guild.log) == (None, text, "Role added")
 
 
 async def test_role_given_quietly_if_the_link_was_already_there(env):
@@ -136,7 +137,7 @@ async def test_removing_the_link_takes_the_role(env):
     after = member(env.guild, "", has_role=True)
     await update(env, {"status_text": "gg/traveler"}, after)
     after.remove_roles.assert_awaited_once_with(env.guild.role)
-    text = f":red_circle: <@{USER}> has **removed** vanity link from their status."
+    text = f"🔴 <@{USER}> removed the vanity link from their status."
     assert said(env.guild.log) == (None, text, "Role removed")
 
 
@@ -146,8 +147,8 @@ async def test_going_offline_keeps_the_role(env):
     after.remove_roles.assert_not_awaited()
     assert said(env.guild.log) == (
         None,
-        f":yellow_circle: <@{USER}> went offline.",
-        None,
+        f"🟡 <@{USER}> went offline.",
+        "Role kept",
     )
 
 
@@ -198,8 +199,12 @@ async def test_deleted_role_turns_the_server_off_but_keeps_thanks(env):
     await env.cog.load()
     await update(env, {}, member(env.guild, "gg/traveler"))
     args, kwargs = env.guild.log.send.call_args
-    assert args == ("# Custom vanity role has been deleted by someone else.",)
-    assert kwargs["embed"].title == "Vanity roles disabled!"
+    assert args == ()
+    assert kwargs["embed"].title == "Vanity Roles Turned Off"
+    assert kwargs["embed"].description == (
+        "The vanity role was deleted, so I turned vanity roles off. "
+        "You can set them up again with `/vanity enable`."
+    )
     assert kwargs["embed"].colour.value == 0xFF0000
     assert env.bot.master.send.await_count == 1
     assert env.cog.watched == {}
@@ -362,6 +367,8 @@ def interaction(env):
     found = MagicMock()
     found.guild = env.guild
     found.client = env.bot
+    found.user.id = 1
+    found.response.is_done = MagicMock(return_value=False)
     found.response.send_message = AsyncMock()
     found.response.send_modal = AsyncMock()
     found.response.defer = AsyncMock()
@@ -380,6 +387,29 @@ def sent(call):
     )
 
 
+async def press(run, command, button):
+    """Runs a command up to its confirm question, presses a button on it, and gives the press."""
+    task = asyncio.create_task(command)
+    asked = run.response.send_message
+    while not task.done() and not (
+        asked.await_args and "view" in asked.await_args.kwargs
+    ):
+        await asyncio.sleep(0.01)
+    view = asked.await_args.kwargs["view"]
+    click = MagicMock()
+    click.user.id = run.user.id
+    click.response.edit_message = AsyncMock()
+    await getattr(view, button).callback(click)
+    await task
+    return click
+
+
+NOT_SET_UP = (
+    f"{NO} Vanity roles aren't set up in this server yet. "
+    "An admin can turn them on with `/vanity enable`."
+)
+
+
 def commands(env):
     cog = vanityCommands.VanityCommands(env.bot)
     return types.SimpleNamespace(
@@ -395,7 +425,7 @@ async def test_enable_command(env, interaction):
     await env.cog.load()
     run = commands(env)
     await run.enable(interaction, "nolink", env.guild.role, env.guild.log)
-    text = ":x: That doesn't look like a valid invite link. Expected format: `discord.gg/yourinvite`."
+    text = f"{NO} That doesn't look like an invite link. Write it like `discord.gg/yourinvite`."
     assert sent(interaction.response.send_message.call_args) == (text, None, None, True)
     assert env.cog.watched == {}
 
@@ -403,8 +433,12 @@ async def test_enable_command(env, interaction):
     env.guild.members = [has_link, member(env.guild, "gg/liyue", has_role=True)]
     await run.enable(interaction, "discord.gg/liyue", env.guild.role, env.guild.log)
     answer = interaction.response.send_message.call_args
-    assert sent(answer) == (None, "Vanity roles enabled!", 0x00FF00, True)
-    assert "includes `gg/liyue` in" in answer.kwargs["embed"].description
+    assert sent(answer) == (None, "Vanity Roles Enabled", 0x00FF00, True)
+    assert answer.kwargs["embed"].description == (
+        "Members with `gg/liyue` in their status get <@&222>. Role changes are "
+        "logged in <#333>.\n\nNext, make sure my role is above <@&222> in the "
+        "server's role list."
+    )
     assert tuple(env.cog.watched[GUILD]) == (
         GUILD,
         "discord.gg/liyue",
@@ -413,8 +447,16 @@ async def test_enable_command(env, interaction):
     )
     has_link.add_roles.assert_awaited_once_with(env.guild.role)
     logs = [call.kwargs["embed"] for call in env.guild.log.send.call_args_list]
-    assert [log.title for log in logs] == ["What is this?", None]
-    assert logs[1].footer.text == "Role added"
+    assert [log.title for log in logs] == ["Vanity Role Log", None]
+    assert logs[0].description == (
+        "Vanity role changes are logged in this channel. A member who goes "
+        "offline keeps the role, and I check their status again when they come "
+        "back online."
+    )
+    assert logs[1].description == (
+        f"🟢 <@{USER}> already had the vanity link in their status."
+    )
+    assert (logs[1].footer.text, logs[1].colour.value) == ("Role added", 0x00FF00)
 
 
 async def test_enable_again_changes_the_settings_at_once(env, interaction):
@@ -425,10 +467,14 @@ async def test_enable_again_changes_the_settings_at_once(env, interaction):
 async def test_enable_command_answers_when_the_database_fails(
     env, interaction, monkeypatch
 ):
-    monkeypatch.setattr(store, "set_roles", AsyncMock(side_effect=OSError))
+    monkeypatch.setattr(store, "set_roles", AsyncMock(side_effect=OSError("secret")))
     await commands(env).enable(interaction, "a.gg/b", env.guild.role, env.guild.log)
-    text = ":x: Something went wrong enabling vanity roles. Please try again."
-    assert sent(interaction.response.send_message.call_args) == (text, None, None, True)
+    assert sent(interaction.response.send_message.call_args) == (
+        WENT_WRONG,
+        None,
+        None,
+        True,
+    )
     env.guild.log.send.assert_not_awaited()
 
 
@@ -438,28 +484,81 @@ async def test_migrate_and_disable_commands(env, interaction):
     run = commands(env)
     await run.migrate(interaction)
     answer = sent(interaction.response.send_message.call_args)
-    assert answer == (None, "Vanity roles migrated successfully!", 0x00FFBB, True)
+    assert answer == (None, "Vanity Roles Migrated", 0x00FFBB, True)
+    described = interaction.response.send_message.call_args.kwargs["embed"]
+    assert described.description == (
+        "Your vanity role settings and thank-you message from Fischl Vanity now "
+        "run on Fischl. Remove Fischl Vanity from this server so the two bots "
+        "don't both handle your roles."
+    )
     assert GUILD in env.cog.watched
 
-    await run.disable(interaction)
-    interaction.response.defer.assert_awaited_once_with(ephemeral=True)
-    answer = sent(interaction.followup.send.call_args)
-    assert answer == (None, "Vanity roles disabled!", 0xFF0000, True)
+    click = await press(interaction, run.disable(interaction), "yes")
+    asked = interaction.response.send_message.call_args
+    assert sent(asked) == (
+        "⚠️ Turn off vanity roles in this server? This deletes the link, role and "
+        "log channel settings and the thank-you message. Members keep the roles "
+        "they already have.",
+        None,
+        None,
+        True,
+    )
+    assert asked.kwargs["view"].yes.label == "Turn Off"
+    click.response.edit_message.assert_awaited_once_with(
+        content=f"{YES} Vanity roles are turned off and their settings were deleted. "
+        "You can set them up again with `/vanity enable`.",
+        view=None,
+    )
     assert env.cog.watched == {}
+    assert not await store.has_roles(env.pool, GUILD)
 
     await run.disable(interaction)
-    answer = sent(interaction.followup.send.call_args)
-    assert answer == (None, "Vanity roles is not enabled!", 0xFFFF00, True)
+    answer = interaction.response.send_message.call_args
+    assert sent(answer) == (NOT_SET_UP, None, None, True)
+    assert "view" not in answer.kwargs
+
+
+async def test_disable_command_deletes_nothing_when_cancelled(env, interaction):
+    await store.set_thanks(env.pool, GUILD, THANKS_CHANNEL, False)
+    click = await press(interaction, commands(env).disable(interaction), "no")
+    click.response.edit_message.assert_awaited_once_with(
+        content="Cancelled, nothing was changed.", view=None
+    )
+    assert GUILD in env.cog.watched
+    assert await store.has_roles(env.pool, GUILD)
+    assert await store.thanks(env.pool, GUILD) is not None
+
+
+async def test_disable_command_keeps_a_thank_you_left_without_roles(env, interaction):
+    await store.set_thanks(env.pool, GUILD, THANKS_CHANNEL, False)
+    await store.drop_roles(env.pool, GUILD)
+    await commands(env).disable(interaction)
+    answer = interaction.response.send_message.call_args
+    assert sent(answer) == (NOT_SET_UP, None, None, True)
+    assert await store.thanks(env.pool, GUILD) is not None
 
 
 async def test_disable_command_answers_when_the_database_fails(
     env, interaction, monkeypatch
 ):
-    monkeypatch.setattr(store, "disable", AsyncMock(side_effect=OSError))
+    monkeypatch.setattr(store, "disable", AsyncMock(side_effect=OSError("secret")))
+    click = await press(interaction, commands(env).disable(interaction), "yes")
+    click.response.edit_message.assert_awaited_once_with(content=WENT_WRONG, view=None)
+    assert GUILD in env.cog.watched
+
+
+async def test_disable_command_answers_when_the_first_look_fails(
+    env, interaction, monkeypatch
+):
+    monkeypatch.setattr(store, "has_roles", AsyncMock(side_effect=OSError("secret")))
     await commands(env).disable(interaction)
-    assert (
-        sent(interaction.followup.send.call_args)[1] == "Vanity roles is not enabled!"
+    assert sent(interaction.response.send_message.call_args) == (
+        WENT_WRONG,
+        None,
+        None,
+        True,
     )
+    assert await store.watched(env.pool) != []
 
 
 async def test_thanks_command_and_modal(env, interaction):
@@ -468,11 +567,12 @@ async def test_thanks_command_and_modal(env, interaction):
     answer = interaction.response.send_message
 
     await run.thanks(interaction, False, None)
-    text = ":x: Please either specify the channel *or* specify `dm` as `True` to enable thank you message."
+    text = f"{NO} Choose a `channel` or set `dm` to True, so I know where to send the thank-you message."
     assert sent(answer.call_args) == (text, None, None, True)
 
     await run.thanks(interaction, True, place)
-    assert sent(answer.call_args)[0].startswith(":x: You specified both <#444> and DM.")
+    text = f"{NO} Choose either a `channel` or `dm`, not both."
+    assert sent(answer.call_args) == (text, None, None, True)
     assert await store.thanks(env.pool, GUILD) is None
 
     await run.thanks(interaction, False, place)
@@ -484,39 +584,72 @@ async def test_thanks_command_and_modal(env, interaction):
     ):
         field._value = value
     await modal.on_submit(interaction)
-    title = "✅ Vanity Role Thank You Message Enabled!"
+    assert modal.title == "Vanity Role Thank-You Message"
+    title = "Thank-You Message Saved"
     assert sent(answer.call_args) == (None, title, 0x00FF00, True)
-    assert "in **<#444>** whenever" in answer.call_args.kwargs["embed"].description
+    assert answer.call_args.kwargs["embed"].description == (
+        "I'll send it in <#444> when a member adds the vanity link to their "
+        "status, at most once a day per member."
+    )
     saved = await store.thanks(env.pool, GUILD)
     assert tuple(saved) == (GUILD, THANKS_CHANNEL, False, "hi", "t", "d", "#fff", "i")
 
     await run.thanks(interaction, True, place)
-    assert await store.thanks(env.pool, GUILD) is None
+    assert sent(answer.call_args) == (text, None, None, True)
+    assert (await store.thanks(env.pool, GUILD))["channel_id"] == THANKS_CHANNEL
 
     await run.thanks(interaction, True, None)
     await modal.on_submit(interaction)
-    assert "in **DM** whenever" in answer.call_args.kwargs["embed"].description
+    described = answer.call_args.kwargs["embed"].description
+    assert described.startswith("I'll send it by DM when a member adds")
 
     await run.thanks(interaction, False, None)
-    text = ":white_check_mark: Thank you message **disabled**! *Vanity roles function is still enabled though!*"
+    text = f"{YES} Thank-you messages are turned off. Vanity roles are still on."
     assert sent(answer.call_args) == (text, None, None, True)
     await modal.on_submit(interaction)
     described = answer.call_args.kwargs["embed"].description
-    assert "in **the configured channel** whenever" in described
+    assert described == (
+        "Thank-you messages are turned off, so it won't be sent yet. Run "
+        "`/vanity thanks` with a channel or DM to turn them on."
+    )
+    assert (await env.pool.fetchval("SELECT content FROM vanity_thanks")) == "hi"
 
 
 async def test_thanks_command_needs_role_settings(env, interaction):
     await env.pool.execute("DELETE FROM vanity_roles")
     await commands(env).thanks(interaction, True, None)
-    text = ":x: Vanity roles is not currently enabled in this server!"
-    assert sent(interaction.response.send_message.call_args) == (text, None, None, True)
+    assert sent(interaction.response.send_message.call_args) == (
+        NOT_SET_UP,
+        None,
+        None,
+        True,
+    )
+
+
+@pytest.mark.parametrize("call", ["has_roles", "stop_thanks", "set_thanks"])
+async def test_thanks_command_answers_when_the_database_fails(
+    env, interaction, monkeypatch, call
+):
+    monkeypatch.setattr(store, call, AsyncMock(side_effect=OSError("secret")))
+    await commands(env).thanks(interaction, True, None)
+    assert sent(interaction.response.send_message.call_args) == (
+        WENT_WRONG,
+        None,
+        None,
+        True,
+    )
+    interaction.response.send_modal.assert_not_awaited()
 
 
 async def test_modal_answers_when_the_database_fails(env, interaction, monkeypatch):
-    monkeypatch.setattr(store, "set_message", AsyncMock(side_effect=OSError))
+    monkeypatch.setattr(store, "set_message", AsyncMock(side_effect=OSError("secret")))
     await vanityCommands.embed_modal().on_submit(interaction)
-    text = ":x: Something went wrong saving your thank-you message. Please try again."
-    assert sent(interaction.response.send_message.call_args) == (text, None, None, True)
+    assert sent(interaction.response.send_message.call_args) == (
+        WENT_WRONG,
+        None,
+        None,
+        True,
+    )
 
 
 @pytest.mark.parametrize("order", [("Commands", "Event"), ("Event", "Commands")])
@@ -537,17 +670,23 @@ async def test_disable_command_answers_disabled_when_the_reload_fails(
     env, interaction, monkeypatch
 ):
     monkeypatch.setattr(env.cog, "load", AsyncMock(side_effect=OSError))
-    await commands(env).disable(interaction)
-    assert sent(interaction.followup.send.call_args)[1] == "Vanity roles disabled!"
+    click = await press(interaction, commands(env).disable(interaction), "yes")
+    assert click.response.edit_message.await_args.kwargs["content"].startswith(
+        f"{YES} Vanity roles are turned off"
+    )
 
 
 async def test_migrate_command_answers_when_the_database_fails(
     env, interaction, monkeypatch
 ):
-    monkeypatch.setattr(store, "enable", AsyncMock(side_effect=OSError))
+    monkeypatch.setattr(store, "enable", AsyncMock(side_effect=OSError("secret")))
     await commands(env).migrate(interaction)
-    text = ":x: Something went wrong migrating your server. Please try again or contact support."
-    assert sent(interaction.response.send_message.call_args) == (text, None, None, True)
+    assert sent(interaction.response.send_message.call_args) == (
+        WENT_WRONG,
+        None,
+        None,
+        True,
+    )
 
 
 async def test_deleted_role_is_announced_once(env):
