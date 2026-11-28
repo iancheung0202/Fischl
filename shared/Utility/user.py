@@ -34,7 +34,7 @@ class User(commands.Cog):
         name="user", description="Shows the details of a server member"
     )
     @app_commands.describe(
-        user="Specify any user",
+        user="The member to look up",
     )
     async def user(
         self, interaction: discord.Interaction, user: discord.Member = None
@@ -50,10 +50,10 @@ class User(commands.Cog):
             embed.set_image(url=user.banner.url)
         fields = {
             "Username": user.name,
-            "Server Nick": user.nick if hasattr(user, "nick") else "None",
+            "Server Nickname": user.nick if hasattr(user, "nick") else "None",
             "User ID": f"`{user.id}`",
-            "Account created": f"<t:{int(user.created_at.timestamp())}:R>",
-            "Joined this server": f"<t:{int(user.joined_at.timestamp())}:R>",
+            "Account Created": f"<t:{int(user.created_at.timestamp())}:R>",
+            "Joined Server": f"<t:{int(user.joined_at.timestamp())}:R>",
         }
         for name, value in fields.items():
             embed.add_field(name=name, value=value, inline=True)

@@ -117,9 +117,9 @@ async def test_server_shows_the_servers_details():
     assert fields(embed) == [
         ("Server Name", "Tavern", True),
         ("Server ID", "`5`", True),
-        ("Members Count", "12", True),
+        ("Members", "12", True),
         ("Text Channels", "2", True),
-        ("Voice channels", "1", True),
+        ("Voice Channels", "1", True),
         ("Created At", f"<t:{STAMP}:R>", True),
         ("Owner", "<@9>", True),
         ("Emojis", "3/50", True),
@@ -156,17 +156,17 @@ async def test_user_shows_a_member_and_defaults_to_the_caller():
     assert embed.image.url is None and embed.timestamp is not None
     assert fields(embed) == [
         ("Username", "amy", True),
-        ("Server Nick", "Amy", True),
+        ("Server Nickname", "Amy", True),
         ("User ID", "`7`", True),
-        ("Account created", f"<t:{STAMP}:R>", True),
-        ("Joined this server", f"<t:{STAMP}:R>", True),
+        ("Account Created", f"<t:{STAMP}:R>", True),
+        ("Joined Server", f"<t:{STAMP}:R>", True),
         ("Roles", "<@&12>, <@&13>, <@&11>", False),
     ]
     other = someone(banner=SimpleNamespace(url="banner.png"), nick=None)
     await cog.user.callback(cog, it, other)
     embed = it.response.send_message.await_args.kwargs["embed"]
     assert embed.image.url == "banner.png"
-    assert fields(embed)[1] == ("Server Nick", "None", True)
+    assert fields(embed)[1] == ("Server Nickname", "None", True)
     assert fields(embed)[-1] == ("Roles", "None", False)
 
 

@@ -29,9 +29,9 @@ class Server(commands.Cog):
         fields = {
             "Server Name": guild.name,
             "Server ID": f"`{guild.id}`",
-            "Members Count": guild.member_count,
+            "Members": guild.member_count,
             "Text Channels": len(guild.text_channels),
-            "Voice channels": len(guild.voice_channels),
+            "Voice Channels": len(guild.voice_channels),
             "Created At": f"<t:{int(guild.created_at.timestamp())}:R>",
             "Owner": f"<@{guild.owner_id}>",
             "Emojis": f"{len(guild.emojis)}/{guild.emoji_limit}",
