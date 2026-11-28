@@ -11,9 +11,7 @@ from commands.Birthday.birthdayTexts import characters, characters_dict
 MINUTES = (0, 15, 30, 45)  # the minutes of an hour at which birthdays are checked
 DATE = "%m-%d %H:%M"
 CHOSEN = 'Use "/birthday set" to have your favorite character celebrate your birthday with you!'
-RANDOM = (
-    'Use "/birthday set" to update your birthday with timezones & favorite character!'
-)
+RANDOM = 'Use "/birthday set" to choose your timezone and favorite character!'
 
 
 def readable(date):
@@ -132,12 +130,12 @@ class BirthdayCog(commands.Cog):
         )
         embed = discord.Embed(
             title="Happy Birthday! 🎉🎂🥳",
-            description=f"Happy birthday, {member.mention}! **{guild.name}** and its staff team wishes you a fantastic day. May your special day be as amazing as you are!\n\n*PS: **{character}** has something to say to you... :eyes:*",
+            description=f"Happy birthday, {member.mention}! **{guild.name}** and its staff team wish you a fantastic day. May your special day be as amazing as you are!\n\n*PS: **{character}** has something to say to you... :eyes:*",
             color=discord.Colour.random(),
         )
         embed.set_thumbnail(url=icon)
         embed.set_footer(
-            text=f"You received this DM because you've set your birthday and {guild.name} has birthday notifications enabled!"
+            text=f"You received this DM because you've set your birthday and {guild.name} has birthday wishes turned on."
         )
         try:
             await member.send(embed=embed, view=view)

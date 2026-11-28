@@ -1,3 +1,4 @@
+import asyncio
 import datetime
 from unittest.mock import AsyncMock, MagicMock
 
@@ -7,6 +8,8 @@ import pytest
 from commands.Birthday import birthday, birthdayEvent
 from commands.Birthday import birthdayStore as store
 from commands.Birthday.birthdayTexts import characters, characters_dict
+from utils import replies
+from utils.replies import NO, YES
 
 GUILD, CHANNEL, WEBHOOK, ROLE, MEMBER = 10, 20, 30, 40, 50
 UTC = datetime.timezone.utc
@@ -30,9 +33,12 @@ def interaction(user=MEMBER):
     found.user.id = user
     found.guild.id = GUILD
     found.guild.name = "Teyvat"
+    found.response.is_done.return_value = False
     found.response.send_message = AsyncMock()
+    found.response.edit_message = AsyncMock()
     found.response.defer = AsyncMock()
     found.followup.send = AsyncMock()
+    found.edit_original_response = AsyncMock()
     return found
 
 
@@ -40,6 +46,36 @@ def answer(found):
     """Gives the embed and whether only the member saw it."""
     call = found.response.send_message.await_args
     return call.kwargs["embed"], call.kwargs.get("ephemeral", False)
+
+
+def refused(found):
+    """Gives the text of a refusal, which only the member may see."""
+    call = found.response.send_message.await_args
+    assert call.kwargs == {"ephemeral": True}
+    return call.args[0]
+
+
+async def asked(command, cog, found, press="yes"):
+    """Runs a command up to its confirm question and presses a button; gives the question, its view and the press."""
+    task = asyncio.create_task(command.callback(cog, found))
+    while not found.response.send_message.await_count:
+        await asyncio.sleep(0.01)
+    call = found.response.send_message.await_args
+    assert call.kwargs["ephemeral"] is True
+    view, pressed = call.kwargs["view"], interaction(found.user.id)
+    if press:
+        await getattr(view, press).callback(pressed)
+    else:
+        view.stop()
+    await task
+    return call.args[0], view, pressed
+
+
+def edited(pressed):
+    """Gives what the confirm question was replaced with."""
+    call = pressed.response.edit_message.await_args
+    assert call.kwargs["view"] is None
+    return call.kwargs["content"]
 
 
 async def saved(pool):
@@ -66,8 +102,8 @@ def test_commands_look_the_same():
         "sync": "Sync data from Birthday Bot (Admin only)",
         "set": "Set your birth date and timezone",
         "get": "Get the birthday of a member",
-        "remove": "Remove your birthday from the database",
-        "export": "Exports all birthdays of your server members (Admin only)",
+        "remove": "Remove your saved birthday",
+        "export": "Export the birthdays of this server's members (Admin only)",
         "enable": "Enable birthday wishes in a channel",
         "disable": "Disable birthday wishes in the server",
     }
@@ -83,6 +119,21 @@ def test_commands_look_the_same():
         "character",
     ]
     assert [choice.name for choice in options[0].choices] == birthday.months
+    described = {
+        option.name: option.description
+        for name in ("set", "get", "enable")
+        for option in getattr(birthday.Birthday, f"birthday_{name}").parameters
+    }
+    assert described == {
+        "month": "The month of your birth date",
+        "day": "The day of your birth date",
+        "timezone": "The timezone you live in (find yours at https://arilyn.cc)",
+        "character": "Your favorite Genshin character, who will wish you a happy birthday",
+        "user": "The member whose birthday to show (yourself if not provided)",
+        "channel": "The channel to send birthday wishes in",
+        "role": "The role to give members on their birthday",
+        "create_birthday_thread": "Whether to create a thread under each birthday wish",
+    }
 
 
 async def test_menus_offer_the_first_25_then_what_matches():
@@ -97,21 +148,41 @@ async def test_menus_offer_the_first_25_then_what_matches():
     assert len(await birthday.menu(characters)(None, "a")) == 25
 
 
+async def test_sync_adds_the_new_birthdays_and_says_how_many(
+    cog, pool, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "assets").mkdir()
+    data = tmp_path / "assets" / "BirthdayBotData.txt"
+    data.write_text("Birthdays\n● Mar-05: 1 amber", encoding="utf-8")
+    file = MagicMock()
+    file.save = AsyncMock(
+        side_effect=lambda path: data.write_text(
+            "Birthdays\n● Mar-05: 1 amber\n● Jul-09: 2 bennett - Time zone: Asia/Tokyo",
+            encoding="utf-8",
+        )
+    )
+    found = interaction()
+    await birthday.Birthday.birthday_sync.callback(cog, found, file)
+    found.followup.send.assert_awaited_once_with(f"{YES} Added **1** new birthday.")
+    assert await saved(pool) == [(2, 7, 9, "Asia/Tokyo", "07-08 15:00", "None")]
+
+
 async def test_set_saves_the_utc_start_and_answers(cog, pool):
     found = interaction()
     await set_birthday(cog, found)
     assert await saved(pool) == [(MEMBER, 3, 5, "Asia/Tokyo", "03-04 15:00", "Fischl")]
     embed, private = answer(found)
     assert not private
-    assert (embed.title, embed.color.value) == ("✅ Birthday Saved", 0x04C607)
+    assert (embed.title, embed.color.value) == ("Birthday Saved", 0x04C607)
     assert embed.description == (
-        ":birthday: You have set your birthday to **March 5** *(Asia/Tokyo)*. \n"
-        "*<:YanfeiNote:1335644122253623458> Your birthday in UTC time is "
-        "**03-04 15:00** :clock3:*"
+        f"{YES} Your birthday is set to **March 5**. Wishes arrive at 00:00 in "
+        "your timezone, **Asia/Tokyo**.\n**Fischl** will be the one to wish you."
     )
+    assert "03-04" not in embed.description and "UTC" not in embed.description
     assert embed.thumbnail.url == characters_dict["Fischl"]["icon"]
     assert embed.footer.text == (
-        "Missing your favorite character? Join discord.gg/BXkc8CC4uJ and let us know!"
+        "Missing your favorite character? Join discord.gg/BXkc8CC4uJ and let us know."
     )
 
 
@@ -124,7 +195,12 @@ async def test_setting_again_replaces_and_moves_to_the_end(cog, pool):
         (2, 3, 5, "Asia/Tokyo", "03-04 15:00", "Fischl"),
         (1, 7, 9, "Asia/Tokyo", "07-08 15:00", "None"),
     ]
-    assert not answer(found)[0].thumbnail
+    embed = answer(found)[0]
+    assert not embed.thumbnail
+    assert embed.description == (
+        f"{YES} Your birthday is set to **July 9**. Wishes arrive at 00:00 in "
+        "your timezone, **Asia/Tokyo**."
+    )
 
 
 @pytest.mark.parametrize(
@@ -134,27 +210,29 @@ async def test_setting_again_replaces_and_moves_to_the_end(cog, pool):
             "March",
             "5",
             {"timezone": "Mars"},
-            "**Invalid timezone.** Please search and select from the menu or refer to https://arilyn.cc/.",
+            "That timezone isn't on the list. Pick one from the menu, or find yours at https://arilyn.cc.",
         ),
-        (
-            "March",
-            "32",
-            {},
-            "**Invalid day.** Please search and select from the menu.",
-        ),
+        ("March", "32", {}, "That day isn't valid. Pick a day from the menu."),
+        ("March", "five", {}, "That day isn't valid. Pick a day from the menu."),
+        ("March", "-5", {}, "That day isn't valid. Pick a day from the menu."),
         (
             "March",
             "5",
             {"character": "Nobody"},
-            "**Invalid character.** Please search and select from the menu.",
+            "That character isn't on the list. Pick one from the menu.",
         ),
         (
             "February",
             "30",
             {},
-            "The date you specified is not a valid calendar date.",
+            "**February 30** isn't a calendar date. Pick a day that February has.",
         ),
-        ("April", "31", {}, "The date you specified is not a valid calendar date."),
+        (
+            "April",
+            "31",
+            {},
+            "**April 31** isn't a calendar date. Pick a day that April has.",
+        ),
     ],
 )
 async def test_set_refuses_what_is_not_on_the_menus(
@@ -162,15 +240,18 @@ async def test_set_refuses_what_is_not_on_the_menus(
 ):
     found = interaction()
     await set_birthday(cog, found, month, day, **changes)
-    embed, private = answer(found)
-    assert private
-    assert embed.description == f"<:no:1036810470860013639> {problem}"
-    assert embed.color.value == 0xFF0000
+    assert refused(found) == f"{NO} {problem}"
     assert await saved(pool) == []
 
 
 async def test_set_takes_feb_29_and_the_last_days(cog, pool):
-    await set_birthday(cog, interaction(1), "February", "29")
+    found = interaction(1)
+    await set_birthday(cog, found, "February", "29")
+    assert answer(found)[0].description == (
+        f"{YES} Your birthday is set to **February 29**. Wishes arrive at 00:00 in "
+        "your timezone, **Asia/Tokyo**. In years without a February 29, they arrive "
+        "on February 28.\n**Fischl** will be the one to wish you."
+    )
     await set_birthday(cog, interaction(2), "January", "31")
     assert [row[4] for row in await saved(pool)] == ["02-28 15:00", "01-30 15:00"]
 
@@ -182,56 +263,79 @@ async def test_get_shows_your_own_and_another_members(cog, pool):
     embed, private = answer(found)
     assert not private and embed.color.value == 0xF1EE0C
     assert embed.description == (
-        ":birthday: Your birthday is **March 5** *(Asia/Tokyo)*.\n"
-        " Your birthday in UTC time is **03-04 15:00** :clock3:"
+        ":birthday: Your birthday is **March 5**. Wishes arrive at 00:00 in your "
+        "timezone, **Asia/Tokyo**."
     )
     assert embed.thumbnail.url == characters_dict["Fischl"]["icon"]
 
     found, other = interaction(7), MagicMock(id=MEMBER, mention="<@50>")
     await birthday.Birthday.birthday_get.callback(cog, found, other)
     assert answer(found)[0].description == (
-        ":birthday: <@50>'s birthday is **March 5** *(Asia/Tokyo)*.\n"
-        " In UTC time, it is **03-04 15:00** :clock3:"
+        ":birthday: <@50>'s birthday is **March 5**. Wishes arrive at 00:00 in their "
+        "timezone, **Asia/Tokyo**."
     )
 
 
 async def test_get_says_when_nothing_is_saved(cog):
     found = interaction()
     await birthday.Birthday.birthday_get.callback(cog, found)
-    embed, private = answer(found)
-    assert private and embed.color.value == 0xFF0000
-    assert embed.description.startswith(
-        "<:no:1036810470860013639> We don't have your birthday in our database. Use "
+    assert refused(found) == (
+        f"{NO} You haven't set your birthday yet. Set it with `/birthday set`."
     )
-    assert embed.description.endswith(" to set your birthday!")
 
     found, other = interaction(), MagicMock(id=7, mention="<@7>")
     await birthday.Birthday.birthday_get.callback(cog, found, other)
-    embed, private = answer(found)
-    assert private and embed.description == (
-        "<:no:1036810470860013639> We don't have <@7>'s birthday in our database."
-    )
+    assert refused(found) == f"{NO} <@7> hasn't set a birthday."
 
 
-async def test_remove_forgets_once(cog, pool):
+REMOVE = birthday.Birthday.birthday_remove
+NO_BIRTHDAY = f"{NO} You don't have a birthday saved. Set one with `/birthday set`."
+
+
+async def test_remove_asks_first_and_forgets_on_confirm(cog, pool):
     await set_birthday(cog, interaction())
-    found = interaction()
-    await birthday.Birthday.birthday_remove.callback(cog, found)
-    embed, private = answer(found)
-    assert (embed.title, embed.color.value, private) == (
-        "Birthday Removed :pensive:",
-        0xE35417,
-        False,
+    question, view, pressed = await asked(REMOVE, cog, interaction())
+    assert question == (
+        "⚠️ Remove your birthday? This deletes your saved date, timezone and favorite "
+        "character, and you won't get birthday wishes in any server."
+    )
+    assert (view.yes.label, view.yes.style) == (
+        "Remove Birthday",
+        discord.ButtonStyle.danger,
+    )
+    assert edited(pressed) == (
+        f"{YES} Your birthday was removed. You can set it again with `/birthday set`."
     )
     assert await saved(pool) == []
+
+
+@pytest.mark.parametrize("press", ["no", None])
+async def test_remove_keeps_the_birthday_when_cancelled_or_left(cog, pool, press):
+    await set_birthday(cog, interaction())
     found = interaction()
-    await birthday.Birthday.birthday_remove.callback(cog, found)
-    embed, private = answer(found)
-    assert (embed.title, embed.color.value, private) == (
-        "We could not find your birthday",
-        0xCDCB20,
-        False,
-    )
+    _, _, pressed = await asked(REMOVE, cog, found, press)
+    said = edited(pressed) if press else found.edit_original_response.await_args
+    assert "nothing was changed" in str(said)
+    assert len(await saved(pool)) == 1
+
+
+async def test_remove_without_a_birthday_says_so_and_asks_nothing(cog):
+    found = interaction()
+    await REMOVE.callback(cog, found)
+    assert refused(found) == NO_BIRTHDAY
+
+
+async def test_remove_says_so_when_it_was_removed_while_asking(cog, pool):
+    await set_birthday(cog, interaction())
+    found = interaction()
+    task = asyncio.create_task(REMOVE.callback(cog, found))
+    while not found.response.send_message.await_count:
+        await asyncio.sleep(0.01)
+    await store.remove(pool, MEMBER)
+    pressed = interaction()
+    await found.response.send_message.await_args.kwargs["view"].yes.callback(pressed)
+    await task
+    assert edited(pressed) == NO_BIRTHDAY
 
 
 async def test_export_lists_members_here_by_utc_date(cog, pool):
@@ -285,15 +389,23 @@ async def test_enable_makes_a_webhook_and_replaces_the_old_settings(cog, pool):
     assert await places(pool) == [(GUILD, CHANNEL, WEBHOOK, ROLE, False)]
     embed, private = answer(found)
     assert (embed.title, embed.colour.value, private) == (
-        "Birthday wishes enabled!",
+        "Birthday Wishes Enabled",
         0x00FF00,
         False,
     )
-    assert "in <#20> and grant them the <@&40> temporarily." in embed.description
+    assert embed.description == (
+        f"{YES} Members who set their birthday with `/birthday set` get a wish in "
+        "<#20> and <@&40> for the day.\n\n-# Next, make sure <@&40> is below my "
+        "highest role, or I can't give it."
+    )
     assert embed.timestamp is not None
 
-    await enable(cog, interaction(), thread=True)
+    found = interaction()
+    await enable(cog, found, thread=True)
     assert await places(pool) == [(GUILD, CHANNEL, WEBHOOK, ROLE, True)]
+    assert (
+        "for the day, with a thread under each wish.\n" in answer(found)[0].description
+    )
 
 
 async def test_enable_refuses_the_everyone_role(cog, pool):
@@ -301,14 +413,30 @@ async def test_enable_refuses_the_everyone_role(cog, pool):
     await birthday.Birthday.birthday_enable.callback(
         cog, found, MagicMock(), found.guild.default_role
     )
-    found.response.send_message.assert_awaited_once_with(
-        "<:no:1036810470860013639> You have specified an unknown role!",
-        ephemeral=True,
+    assert refused(found) == (
+        f"{NO} The everyone role can't be the birthday role. Pick a different role."
     )
     assert await places(pool) == []
 
 
-async def test_a_failed_webhook_leaves_the_server_off_as_before(cog, pool):
+async def test_a_failed_webhook_is_explained_and_keeps_the_old_settings(cog, pool):
+    await enable(cog, interaction())
+    channel = MagicMock(mention="<#21>")
+    error = discord.Forbidden(MagicMock(status=403), "Missing Permissions")
+    channel.create_webhook = AsyncMock(side_effect=error)
+    found = interaction()
+    await birthday.Birthday.birthday_enable.callback(
+        cog, found, channel, MagicMock(id=ROLE)
+    )
+    assert refused(found) == (
+        f"{NO} I couldn't create a webhook in <#21>. Check that I have the **Manage "
+        "Webhooks** permission there and that the channel has room for one more "
+        "webhook."
+    )
+    assert await places(pool) == [(GUILD, CHANNEL, WEBHOOK, ROLE, False)]
+
+
+async def test_any_other_enable_failure_keeps_the_old_settings(cog, pool):
     await enable(cog, interaction())
     channel = MagicMock()
     channel.create_webhook = AsyncMock(side_effect=RuntimeError("no"))
@@ -316,34 +444,108 @@ async def test_a_failed_webhook_leaves_the_server_off_as_before(cog, pool):
         await birthday.Birthday.birthday_enable.callback(
             cog, interaction(), channel, MagicMock(id=ROLE)
         )
+    assert await places(pool) == [(GUILD, CHANNEL, WEBHOOK, ROLE, False)]
+
+
+DISABLE = birthday.Birthday.birthday_disable
+NOT_SET_UP = (
+    f"{NO} Birthday wishes aren't set up in this server yet. An admin can turn them "
+    "on with `/birthday enable`."
+)
+
+
+async def test_disable_asks_first_and_turns_off_on_confirm(cog, pool):
+    await enable(cog, interaction())
+    await set_birthday(cog, interaction())
+    question, view, pressed = await asked(DISABLE, cog, interaction())
+    assert question == (
+        "⚠️ Turn off birthday wishes in this server? This deletes the saved wish "
+        "channel (<#20>), birthday role (<@&40>) and thread choice. Members' "
+        "birthdays are kept."
+    )
+    assert (view.yes.label, view.yes.style) == ("Turn Off", discord.ButtonStyle.danger)
+    assert edited(pressed) == (
+        f"{YES} Birthday wishes are turned off. You can turn them on again with "
+        "`/birthday enable`."
+    )
     assert await places(pool) == []
+    assert len(await saved(pool)) == 1
 
 
-async def test_disable_answers_whether_it_was_on(cog, pool):
+@pytest.mark.parametrize("press", ["no", None])
+async def test_disable_keeps_the_settings_when_cancelled_or_left(cog, pool, press):
     await enable(cog, interaction())
     found = interaction()
-    await birthday.Birthday.birthday_disable.callback(cog, found)
-    embed, private = answer(found)
-    assert (embed.title, embed.colour.value, private) == (
-        "Birthday Wishes disabled!",
-        0xFF0000,
-        False,
-    )
-    assert await places(pool) == []
-    found = interaction()
-    await birthday.Birthday.birthday_disable.callback(cog, found)
-    embed, private = answer(found)
-    assert (embed.title, embed.colour.value, private) == (
-        "Birthday Wishes is not enabled!",
-        0xFFFF00,
-        True,
-    )
+    _, _, pressed = await asked(DISABLE, cog, found, press)
+    said = edited(pressed) if press else found.edit_original_response.await_args
+    assert "nothing was changed" in str(said)
+    assert await places(pool) == [(GUILD, CHANNEL, WEBHOOK, ROLE, False)]
 
 
-async def test_errors_are_shown_to_the_member(cog):
+async def test_disable_when_wishes_are_off_says_so_and_asks_nothing(cog):
     found = interaction()
+    await DISABLE.callback(cog, found)
+    assert refused(found) == NOT_SET_UP
+
+
+async def test_disable_says_so_when_it_was_turned_off_while_asking(cog, pool):
+    await enable(cog, interaction())
+    found = interaction()
+    task = asyncio.create_task(DISABLE.callback(cog, found))
+    while not found.response.send_message.await_count:
+        await asyncio.sleep(0.01)
+    await store.disable(pool, GUILD)
+    pressed = interaction()
+    await found.response.send_message.await_args.kwargs["view"].yes.callback(pressed)
+    await task
+    assert edited(pressed) == NOT_SET_UP
+
+
+async def test_confirm_buttons_turn_other_members_away(cog, pool):
+    await enable(cog, interaction())
+    found, other = interaction(), interaction(7)
+    task = asyncio.create_task(DISABLE.callback(cog, found))
+    while not found.response.send_message.await_count:
+        await asyncio.sleep(0.01)
+    view = found.response.send_message.await_args.kwargs["view"]
+    assert not await view.interaction_check(other)
+    assert refused(other) == replies.NOT_YOURS
+    view.stop()
+    await task
+    assert await places(pool) == [(GUILD, CHANNEL, WEBHOOK, ROLE, False)]
+
+
+async def test_errors_never_show_the_error_text(cog, caplog):
+    found = interaction()
+    error = discord.app_commands.CommandInvokeError(MagicMock(), RuntimeError("boom"))
+    await cog.birthday_error(found, error)
+    assert refused(found) == replies.WENT_WRONG
+    assert "boom" not in replies.WENT_WRONG
+    assert caplog.records[-1].exc_info[1] is error
+
+
+async def test_errors_after_a_deferred_reply_are_sent_as_a_followup(cog):
+    found = interaction()
+    found.response.is_done.return_value = True
     await cog.birthday_error(found, RuntimeError("boom"))
-    found.response.send_message.assert_awaited_once_with("```boom```", ephemeral=True)
+    found.followup.send.assert_awaited_once_with(replies.WENT_WRONG, ephemeral=True)
+    found.response.send_message.assert_not_awaited()
+
+
+async def test_permission_errors_name_the_permission(cog):
+    found = interaction()
+    missing_permissions = discord.app_commands.MissingPermissions(["administrator"])
+    await cog.birthday_error(found, missing_permissions)
+    assert refused(found) == (
+        f"{NO} You need the **Administrator** permission to use this."
+    )
+    found = interaction()
+    await cog.birthday_error(
+        found, discord.app_commands.BotMissingPermissions(["manage_webhooks"])
+    )
+    assert (
+        refused(found) == f"{NO} I need the **Manage Webhooks** permission to do this."
+    )
 
 
 # The wishes
@@ -426,14 +628,14 @@ async def test_wish_posts_gives_the_role_and_dms(wishes, pool):
     dm = server.member.send.await_args.kwargs
     assert dm["embed"].title == "Happy Birthday! 🎉🎂🥳"
     assert dm["embed"].description == (
-        "Happy birthday, <@50>! **Teyvat** and its staff team wishes you a fantastic "
+        "Happy birthday, <@50>! **Teyvat** and its staff team wish you a fantastic "
         "day. May your special day be as amazing as you are!\n\n*PS: **Fischl** has "
         "something to say to you... :eyes:*"
     )
     assert dm["embed"].thumbnail.url == characters_dict["Fischl"]["icon"]
     assert dm["embed"].footer.text == (
         "You received this DM because you've set your birthday and Teyvat has "
-        "birthday notifications enabled!"
+        "birthday wishes turned on."
     )
     button = dm["view"].children[0]
     assert (button.label, button.url, button.style) == (
@@ -453,7 +655,7 @@ async def test_no_favorite_gets_a_random_character_and_another_footer(
     sent = server.webhook.send.await_args.kwargs
     assert sent["username"] == characters[3]
     assert sent["embed"].footer.text == (
-        'Use "/birthday set" to update your birthday with timezones & favorite character!'
+        'Use "/birthday set" to choose your timezone and favorite character!'
     )
 
 

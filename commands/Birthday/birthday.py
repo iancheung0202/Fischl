@@ -14,12 +14,10 @@ from commands.Birthday.birthdayTexts import (
     month_map,
     months,
     months_short,
-    time_to_emoji,
     timezones,
 )
 from utils.commands import SlashCommand
-
-NO = "<:no:1036810470860013639>"
+from utils.replies import NO, YES, confirm, failed, log, say
 
 
 def utc_start(month, day, timezone):
@@ -38,12 +36,9 @@ def menu(options):
     return autocomplete
 
 
-async def refuse(interaction, problem):
-    """Tells only the member what was wrong with what they entered."""
-    await interaction.response.send_message(
-        embed=discord.Embed(description=f"{NO} {problem}", color=0xFF0000),
-        ephemeral=True,
-    )
+def wishes_at(timezone, whose="your"):
+    """Gives the sentence saying when the wishes for a birthday in this timezone arrive."""
+    return f"Wishes arrive at 00:00 in {whose} timezone, **{timezone}**."
 
 
 @app_commands.guild_only()
@@ -98,7 +93,9 @@ class Birthday(commands.GroupCog, name="birthday"):
                 self.bot.pool, user_id, month, day, timezone, start, "None"
             )
             count += 1
-        await interaction.followup.send(f"Added **{count}** birthday records.")
+        await interaction.followup.send(
+            f"{YES} Added **{count}** new birthday{'' if count == 1 else 's'}."
+        )
 
     @app_commands.command(name="set", description="Set your birth date and timezone")
     @app_commands.choices(
@@ -125,8 +122,8 @@ class Birthday(commands.GroupCog, name="birthday"):
     @app_commands.describe(
         month="The month of your birth date",
         day="The day of your birth date",
-        timezone="The timezone of your birth location (go to https://arilyn.cc to find your timezone)",
-        character="Your favorite Genshin character who will wish you a happy birthday",
+        timezone="The timezone you live in (find yours at https://arilyn.cc)",
+        character="Your favorite Genshin character, who will wish you a happy birthday",
     )
     async def birthday_set(
         self,
@@ -141,23 +138,24 @@ class Birthday(commands.GroupCog, name="birthday"):
         month = int(month.value)
 
         if timezone not in timezones:
-            return await refuse(
+            return await say(
                 interaction,
-                "**Invalid timezone.** Please search and select from the menu or refer to https://arilyn.cc/.",
+                f"{NO} That timezone isn't on the list. Pick one from the menu, or find yours at https://arilyn.cc.",
             )
-        if int(day) not in days:
-            return await refuse(
-                interaction, "**Invalid day.** Please search and select from the menu."
+        if not day.isdecimal() or int(day) not in days:
+            return await say(
+                interaction, f"{NO} That day isn't valid. Pick a day from the menu."
             )
         if character not in characters and character != "None":
-            return await refuse(
+            return await say(
                 interaction,
-                "**Invalid character.** Please search and select from the menu.",
+                f"{NO} That character isn't on the list. Pick one from the menu.",
             )
         day = int(day)
         if day > (29 if month == 2 else 30 if month in [4, 6, 9, 11] else 31):
-            return await refuse(
-                interaction, "The date you specified is not a valid calendar date."
+            return await say(
+                interaction,
+                f"{NO} **{monthName} {day}** isn't a calendar date. Pick a day that {monthName} has.",
             )
         display_utc_date = utc_start(month, day, timezone)
         await store.save(
@@ -170,23 +168,28 @@ class Birthday(commands.GroupCog, name="birthday"):
             character,
         )
 
+        description = f"{YES} Your birthday is set to **{monthName} {day}**. {wishes_at(timezone)}"
+        if (month, day) == (2, 29):
+            description += (
+                " In years without a February 29, they arrive on February 28."
+            )
+        if character != "None":
+            description += f"\n**{character}** will be the one to wish you."
         embed = discord.Embed(
-            title="✅ Birthday Saved",
-            description=f":birthday: You have set your birthday to **{monthName} {day}** *({timezone})*. \n*<:YanfeiNote:1335644122253623458> Your birthday in UTC time is **{display_utc_date}** {time_to_emoji(display_utc_date.split(' ')[1])}*",
-            color=0x04C607,
+            title="Birthday Saved", description=description, color=0x04C607
         )
         if character != "None" and character in characters_dict:
             icon_link = characters_dict[character]["icon"]
             embed.set_thumbnail(url=icon_link)
 
         embed.set_footer(
-            text="Missing your favorite character? Join discord.gg/BXkc8CC4uJ and let us know!"
+            text="Missing your favorite character? Join discord.gg/BXkc8CC4uJ and let us know."
         )
         await interaction.response.send_message(embed=embed)
 
     @app_commands.command(name="get", description="Get the birthday of a member")
     @app_commands.describe(
-        user="The member you wish to get the birthday of",
+        user="The member whose birthday to show (yourself if not provided)",
     )
     async def birthday_get(
         self, interaction: discord.Interaction, user: discord.Member = None
@@ -198,23 +201,17 @@ class Birthday(commands.GroupCog, name="birthday"):
         saved = await store.find(self.bot.pool, user.id)
         if saved is None:
             if user == interaction.user:
-                problem = f"We don't have your birthday in our database. Use {SlashCommand('birthday set')} to set your birthday!"
+                problem = f"You haven't set your birthday yet. Set it with {SlashCommand('birthday set')}."
             else:
-                problem = f"We don't have {user.mention}'s birthday in our database."
-            return await refuse(interaction, problem)
-        month, day, timezone = saved["month"], saved["day"], saved["timezone"]
-        display_utc_date, character = saved["display_utc_date"], saved["fav_character"]
-
+                problem = f"{user.mention} hasn't set a birthday."
+            return await say(interaction, f"{NO} {problem}")
+        date = f"**{months[saved['month'] - 1]} {saved['day']}**"
         if user == interaction.user:
-            embed = discord.Embed(
-                description=f":birthday: Your birthday is **{months[month-1]} {day}** *({timezone})*.\n Your birthday in UTC time is **{display_utc_date}** {time_to_emoji(display_utc_date.split(' ')[1])}",
-                color=0xF1EE0C,
-            )
+            text = f"Your birthday is {date}. {wishes_at(saved['timezone'])}"
         else:
-            embed = discord.Embed(
-                description=f":birthday: {user.mention}'s birthday is **{months[month-1]} {day}** *({timezone})*.\n In UTC time, it is **{display_utc_date}** {time_to_emoji(display_utc_date.split(' ')[1])}",
-                color=0xF1EE0C,
-            )
+            text = f"{user.mention}'s birthday is {date}. {wishes_at(saved['timezone'], 'their')}"
+        embed = discord.Embed(description=f":birthday: {text}", color=0xF1EE0C)
+        character = saved["fav_character"]
 
         if character != "None" and character in characters_dict:
             icon_link = characters_dict[character]["icon"]
@@ -222,34 +219,32 @@ class Birthday(commands.GroupCog, name="birthday"):
 
         await interaction.response.send_message(embed=embed)
 
-    @app_commands.command(
-        name="remove", description="Remove your birthday from the database"
-    )
+    @app_commands.command(name="remove", description="Remove your saved birthday")
     async def birthday_remove(
         self,
         interaction: discord.Interaction,
     ) -> None:
-        """Forgets the member's birthday."""
-        found = await store.remove(self.bot.pool, interaction.user.id)
-
-        if not found:
-            embed = discord.Embed(
-                title="We could not find your birthday",
-                description=f"Maybe you have already removed your birthday, or you have never set one in the first place. Anyways, no records found in our database.\n\n*What are you doing anyways, go **set your birthday** by using {SlashCommand('birthday set')}!*",
-                color=0xCDCB20,
-            )
-        else:
-            embed = discord.Embed(
-                title="Birthday Removed :pensive:",
-                description=f"It's sad to see you go ~ your birthday is a very important milestone, and we want to celebrate it with you! Please consider changing your mind and **set your birthday** by using {SlashCommand('birthday set')}.",
-                color=0xE35417,
-            )
-
-        await interaction.response.send_message(embed=embed)
+        """Forgets the member's birthday once they confirm."""
+        none = f"{NO} You don't have a birthday saved. Set one with {SlashCommand('birthday set')}."
+        if await store.find(self.bot.pool, interaction.user.id) is None:
+            return await say(interaction, none)
+        pressed = await confirm(
+            interaction,
+            "Remove your birthday? This deletes your saved date, timezone and favorite character, and you won't get birthday wishes in any server.",
+            "Remove Birthday",
+        )
+        if pressed is None:
+            return
+        if not await store.remove(self.bot.pool, interaction.user.id):
+            return await pressed.response.edit_message(content=none, view=None)
+        await pressed.response.edit_message(
+            content=f"{YES} Your birthday was removed. You can set it again with {SlashCommand('birthday set')}.",
+            view=None,
+        )
 
     @app_commands.command(
         name="export",
-        description="Exports all birthdays of your server members (Admin only)",
+        description="Export the birthdays of this server's members (Admin only)",
     )
     @app_commands.checks.has_permissions(administrator=True)
     async def birthday_export(
@@ -285,8 +280,8 @@ class Birthday(commands.GroupCog, name="birthday"):
     )
     @app_commands.describe(
         channel="The channel to send birthday wishes in",
-        role="The role to given those who are celebrating their birthdays",
-        create_birthday_thread="Whether if a thread is created for each birthday wish",
+        role="The role to give members on their birthday",
+        create_birthday_thread="Whether to create a thread under each birthday wish",
     )
     @app_commands.checks.bot_has_permissions(
         manage_roles=True, create_public_threads=True, manage_webhooks=True
@@ -303,15 +298,22 @@ class Birthday(commands.GroupCog, name="birthday"):
     ) -> None:
         """Turns wishes on for the server, with a new webhook in the channel."""
         if role == interaction.guild.default_role:
-            return await interaction.response.send_message(
-                "<:no:1036810470860013639> You have specified an unknown role!",
-                ephemeral=True,
+            return await say(
+                interaction,
+                f"{NO} The everyone role can't be the birthday role. Pick a different role.",
             )
 
-        await store.disable(self.bot.pool, interaction.guild.id)
-        webhook = await channel.create_webhook(
-            name="Birthday Wishes", reason=f"Created by user ID: {interaction.user.id}"
-        )
+        try:
+            webhook = await channel.create_webhook(
+                name="Birthday Wishes",
+                reason=f"Created by user ID: {interaction.user.id}",
+            )
+        except discord.HTTPException as error:
+            log.warning("/birthday enable could not create a webhook: %s", error)
+            return await say(
+                interaction,
+                f"{NO} I couldn't create a webhook in {channel.mention}. Check that I have the **Manage Webhooks** permission there and that the channel has room for one more webhook.",
+            )
         await store.enable(
             self.bot.pool,
             interaction.guild.id,
@@ -321,9 +323,10 @@ class Birthday(commands.GroupCog, name="birthday"):
             create_birthday_thread,
         )
 
+        thread = ", with a thread under each wish" if create_birthday_thread else ""
         embed = discord.Embed(
-            title="Birthday wishes enabled!",
-            description=f"If a member in your server has set their birthday in this bot using {SlashCommand('birthday set')}, then I will wish them a happy birthday when the day comes in {channel.mention} and grant them the {role.mention} temporarily.\n\n-# **Make sure that {role.mention} is below my bot role**! Otherwise, I cannot add/remove {role.mention} when the day comes.",
+            title="Birthday Wishes Enabled",
+            description=f"{YES} Members who set their birthday with {SlashCommand('birthday set')} get a wish in {channel.mention} and {role.mention} for the day{thread}.\n\n-# Next, make sure {role.mention} is below my highest role, or I can't give it.",
             colour=0x00FF00,
         )
         embed.timestamp = datetime.datetime.now(datetime.timezone.utc)
@@ -337,25 +340,24 @@ class Birthday(commands.GroupCog, name="birthday"):
         self,
         interaction: discord.Interaction,
     ) -> None:
-        """Turns wishes off for the server."""
-        found = await store.disable(self.bot.pool, interaction.guild.id)
-
-        if found:
-            embed = discord.Embed(
-                title="Birthday Wishes disabled!",
-                description=f"Sad to see you go. If you change your mind at anytime, you could use {SlashCommand('birthday enable')} to enable birthday wishes again.",
-                colour=0xFF0000,
-            )
-            embed.timestamp = datetime.datetime.now(datetime.timezone.utc)
-            await interaction.response.send_message(embed=embed)
-        else:
-            embed = discord.Embed(
-                title="Birthday Wishes is not enabled!",
-                description=f"What are you thinking? Birthday wishes are even enabled in this server in the first place. To enable the function, use {SlashCommand('birthday enable')}.",
-                colour=0xFFFF00,
-            )
-            embed.timestamp = datetime.datetime.now(datetime.timezone.utc)
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+        """Turns wishes off for the server once an admin confirms."""
+        none = f"{NO} Birthday wishes aren't set up in this server yet. An admin can turn them on with {SlashCommand('birthday enable')}."
+        place = await store.server(self.bot.pool, interaction.guild.id)
+        if place is None:
+            return await say(interaction, none)
+        pressed = await confirm(
+            interaction,
+            f"Turn off birthday wishes in this server? This deletes the saved wish channel (<#{place['channel_id']}>), birthday role (<@&{place['role_id']}>) and thread choice. Members' birthdays are kept.",
+            "Turn Off",
+        )
+        if pressed is None:
+            return
+        if not await store.disable(self.bot.pool, interaction.guild.id):
+            return await pressed.response.edit_message(content=none, view=None)
+        await pressed.response.edit_message(
+            content=f"{YES} Birthday wishes are turned off. You can turn them on again with {SlashCommand('birthday enable')}.",
+            view=None,
+        )
 
     @birthday_sync.error
     @birthday_set.error
@@ -365,7 +367,8 @@ class Birthday(commands.GroupCog, name="birthday"):
     @birthday_enable.error
     @birthday_disable.error
     async def birthday_error(self, interaction: discord.Interaction, error: Exception):
-        await interaction.response.send_message(f"```{str(error)}```", ephemeral=True)
+        """Tells the member why the command failed, without the error text."""
+        await failed(interaction, error)
 
 
 async def setup(bot: commands.Bot) -> None:
