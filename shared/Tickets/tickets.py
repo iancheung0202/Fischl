@@ -27,10 +27,14 @@ from discord.ui import (
 )
 from firebase_admin import db
 
+from ..Utility.replies import CANCELLED, confirm, failed, soon, trouble
+
 YES = "<:yes:1036811164891480194>"
 NO = "<:no:1036810470860013639>"
 REPLY = "<:reply:1036792837821435976>"
-CLOSE_COMMAND = "</ticket close:1254927191129456641>"
+COMMAND_ID = 1254927191129456641
+CLOSE_COMMAND = f"</ticket close:{COMMAND_ID}>"
+SETTINGS_COMMAND = f"</ticket settings:{COMMAND_ID}>"
 CLOSE_HINT = (
     f"You can use {CLOSE_COMMAND} or click the red button below to close this ticket."
 )
@@ -38,9 +42,14 @@ CLOSED_MARK = ":no_entry_sign:"
 # Fischl's own channel that hears about every ticket; other bots cannot see it.
 GLOBAL_LOG = 1417408712980697099
 MISSING_PERMISSIONS = (
-    f"{NO} **I'm missing permissions to create or edit text channels!** \nPlease make"
-    " sure my role has `MANAGE_CHANNELS` permissions."
+    f"{NO} I couldn't create the ticket channel. An admin needs to give my role the"
+    " **Manage Channels** permission."
 )
+NOT_SET_UP = (
+    f"{NO} Tickets aren't set up in this server yet. An admin can turn them on with"
+    f" {SETTINGS_COMMAND}."
+)
+NOT_A_TICKET = f"{NO} This only works in a ticket channel."
 PANEL_LIMIT = 25
 OPTION_LIMIT = 25
 BUTTON_LIMIT = 5
@@ -158,20 +167,6 @@ async def send_global_log(client, embed: discord.Embed, **kwargs) -> None:
         await channel.send(embed=embed, **kwargs)
 
 
-def not_enabled(text: str) -> discord.Embed:
-    """Gives the notice that the server has not set tickets up."""
-    return stamped(
-        discord.Embed(
-            title="Ticket not enabled!",
-            description=(
-                "This server doesn't have a ticket category or a log channel."
-                f" {text}"
-            ),
-            colour=0xFF0000,
-        )
-    )
-
-
 def owner_of(channel):
     """Gives the member ID an open ticket channel belongs to, or None."""
     topic = getattr(channel, "topic", None) or ""
@@ -267,16 +262,13 @@ async def refusal(interaction: discord.Interaction, config, category):
     guild, user = interaction.guild, interaction.user
     existing = ticket_of(category, user.id)
     if existing:
-        return f"{NO} You already had your ticket created at <#{existing.id}>."
+        return f"{NO} You already have an open ticket at <#{existing.id}>."
     if await read(f"/Ticket Blacklist/{guild.id}/{user.id}"):
-        return f"{NO} You are blacklisted from creating tickets in **{guild.name}**."
+        return f"{NO} You have been blocked from opening tickets in **{guild.name}**."
     last = await read(f"/Tickets Cooldown/{guild.id}/users/{user.id}/last_created")
     left = (config.get("Cooldown") or 0) - (time.time() - (last or 0))
     if last and left > 0:
-        return (
-            f"{NO} You are on a cooldown! Try again in"
-            f" **{int(left // 3600)}h {int((left % 3600) // 60)}m**."
-        )
+        return f"{NO} You can open another ticket {soon(left)}."
     return None
 
 
@@ -295,9 +287,7 @@ async def start_ticket(
     guild, user = interaction.guild, interaction.user
     _, config = await server_config(guild.id)
     if not config:
-        hint = "Please ask the server moderator to use `/ticket settings` to setup tickets!"
-        await interaction.followup.send(embed=not_enabled(hint), ephemeral=True)
-        return
+        return await interaction.followup.send(NOT_SET_UP, ephemeral=True)
     key = (guild.id, user.id)
     if key in opening:
         return await interaction.followup.send(
@@ -341,10 +331,9 @@ async def open_ticket(interaction, config, topic, opening_message, closing_messa
     except Exception:
         return await interaction.followup.send(MISSING_PERMISSIONS, ephemeral=True)
     embed = discord.Embed(
-        title="Ticket created",
+        title="Ticket Created",
         description=(
-            f"**{user.mention}** created a new ticket"
-            f" <t:{int(now().timestamp())}:R>!"
+            f"{user.mention} created a new ticket <t:{int(now().timestamp())}:R>."
         ),
         color=discord.Colour.green(),
     )
@@ -353,11 +342,11 @@ async def open_ticket(interaction, config, topic, opening_message, closing_messa
     stamped(with_author(embed, user.name, user.avatar))
     embed.set_footer(text=f"Ticket ID: {channel.id}")
     await log.send(embed=embed, view=ticket_link(channel))
-    embed.title = f"Ticket created in {guild.name}"
+    embed.title = f"Ticket Created in {guild.name}"
     await send_global_log(interaction.client, embed)
     first = discord.Embed(
         title=topic if topic else "New Ticket",
-        description=f"Type your message here in this channel!\n{CLOSE_HINT}",
+        description=f"Type your message in this channel.\n{CLOSE_HINT}",
         color=discord.Colour.gold(),
     )
     if opening_message:
@@ -372,7 +361,7 @@ async def open_ticket(interaction, config, topic, opening_message, closing_messa
     if special is not None:
         await channel.send(embed=special)
     await interaction.followup.send(
-        f"{YES} Ticket created at <#{channel.id}>", ephemeral=True
+        f"{YES} Ticket created at <#{channel.id}>.", ephemeral=True
     )
     if closing_message:
         await write(f"/Ticket Closing Messages/{channel.id}", closing_message)
@@ -656,14 +645,14 @@ def message_boxes(choice: dict) -> tuple:
     )
 
 
-EMOJI_HINT = "Format: <:name:id> or unicode emoji"
+EMOJI_HINT = "A unicode emoji or <:name:id>"
 
 
 class DropdownOptionModal(ItemModal):
     """Adds or edits one option of a dropdown panel."""
 
     limit = OPTION_LIMIT
-    limit_text = f"Dropdown panels can have a maximum of {OPTION_LIMIT} options."
+    limit_text = f"{NO} A dropdown panel can have at most {OPTION_LIMIT} options."
 
     def __init__(self, editor: TicketPanelEditor, option_index=None):
         option = dict.fromkeys(
@@ -710,7 +699,7 @@ class ButtonOptionModal(ItemModal):
     """Adds or edits one button of a button panel."""
 
     limit = BUTTON_LIMIT
-    limit_text = f"Button panels can have a maximum of {BUTTON_LIMIT} buttons."
+    limit_text = f"{NO} A button panel can have at most {BUTTON_LIMIT} buttons."
 
     def __init__(self, editor: TicketPanelEditor, button_index=None):
         button = dict.fromkeys(
@@ -772,8 +761,8 @@ class SaveModal(Modal):
             return ButtonOptionModal.limit_text
         if self.is_new and len(await read(editor.path) or {}) >= PANEL_LIMIT:
             return (
-                f"Server {editor.panel_type} panel limit reached ({PANEL_LIMIT})."
-                " Cannot save new panel."
+                f"{NO} This server already has {PANEL_LIMIT} {editor.panel_type}"
+                " panels. Delete one before saving a new one."
             )
         return None
 
@@ -792,8 +781,7 @@ class SaveModal(Modal):
         await write(f"{editor.path}/{panel_id}", data)
         editor.panel_id = panel_id
         await interaction.response.send_message(
-            f"{YES} Panel saved as **{editor.name}** (ID: `{panel_id}`)",
-            ephemeral=True,
+            f"{YES} Panel saved as **{editor.name}**.", ephemeral=True
         )
 
 
@@ -865,7 +853,7 @@ class ItemsView(EditorView):
         self.clear_items()
         if self.items:
             select = Select(
-                placeholder=f"Select {self.article} {self.noun.lower()} to edit{self.dots}",
+                placeholder=f"Select {self.article} {self.noun.lower()} to edit",
                 options=[self.option(i, item) for i, item in enumerate(self.items)],
                 row=0,
                 **({"custom_id": self.select_id} if self.select_id else {}),
@@ -923,9 +911,9 @@ class ItemsView(EditorView):
 class FieldsEditorView(ItemsView):
     """Manages the embed's fields."""
 
-    noun, article, dots = "Field", "a", ""
+    noun, article = "Field", "a"
     modal = FieldModal
-    nothing_selected = "Please select a field first!"
+    nothing_selected = f"{NO} Select a field first."
     follows_changes = False
 
     @property
@@ -943,33 +931,33 @@ class FieldsEditorView(ItemsView):
 
     def screen(self) -> dict:
         embed = self.editor.shown(
-            "Fields Editor", "Add and manage embed fields for your ticket panel."
+            "Fields Editor", "Add and manage the embed fields of your ticket panel."
         )
         return {"content": None, "embed": embed}
 
-    async def move(self, interaction: discord.Interaction, step: int, way: str):
-        """Swaps the selected field with its neighbour."""
+    async def move(self, interaction: discord.Interaction, step: int, end: str):
+        """Swaps the selected field with its neighbour, unless it is at that end."""
         here = self.selected_index
         there = None if here is None else here + step
         if there is None or not 0 <= there < len(self.items):
             return await interaction.response.send_message(
-                f"Cannot move this field {way}!", ephemeral=True
+                f"{NO} This field is already at the {end}.", ephemeral=True
             )
         self.items[here], self.items[there] = self.items[there], self.items[here]
         self.selected_index = there
         await self.update_message(interaction)
 
     async def move_up(self, interaction: discord.Interaction):
-        await self.move(interaction, -1, "up")
+        await self.move(interaction, -1, "top")
 
     async def move_down(self, interaction: discord.Interaction):
-        await self.move(interaction, 1, "down")
+        await self.move(interaction, 1, "bottom")
 
 
 class ChoicesView(ItemsView):
     """Manages what a panel offers: its dropdown options or its buttons."""
 
-    article, dots = "an", "..."
+    article = "an"
     title = description = field_name = ""
 
     @property
@@ -997,10 +985,10 @@ class DropdownOptionsView(ChoicesView):
 
     noun = "Option"
     modal = DropdownOptionModal
-    nothing_selected = f"{NO} No option selected!"
+    nothing_selected = f"{NO} Select an option first."
     select_id = "options_select"
-    title = "Dropdown Options Manager"
-    description = "Manage the options for your dropdown ticket panel."
+    title = "Dropdown Options"
+    description = "Manage the options of your dropdown ticket panel."
     field_name = "Current Options"
 
     def option(self, index, option):
@@ -1025,10 +1013,10 @@ class ButtonOptionsView(ChoicesView):
 
     noun, article = "Button", "a"
     modal = ButtonOptionModal
-    nothing_selected = f"{NO} No button selected!"
+    nothing_selected = f"{NO} Select a button first."
     select_id = "buttons_select"
-    title = "Button Options Manager"
-    description = "Manage the buttons for your ticket panel."
+    title = "Panel Buttons"
+    description = "Manage the buttons of your ticket panel."
     field_name = "Current Buttons"
 
     def option(self, index, button):
@@ -1069,7 +1057,7 @@ class TicketPanelMainView(EditorView):
     def screen(self) -> dict:
         embed = self.editor.shown(
             "No Content Yet",
-            "Use the buttons below to start building your ticket panel!",
+            "Use the buttons below to start building your ticket panel.",
         )
         return {"content": None, "embed": embed}
 
@@ -1110,54 +1098,65 @@ class TicketPanelMainView(EditorView):
     async def update_posted(self, interaction: discord.Interaction):
         if not self.editor.message_id:
             return await interaction.response.send_message(
-                f"{NO} This panel hasn't been posted yet!", ephemeral=True
+                f"{NO} This panel hasn't been posted yet. Use **Post Panel** first.",
+                ephemeral=True,
             )
         try:
             message = await self.posted_message(interaction)
             view = panel_view(self.editor)
             await message.edit(embed=self.editor.to_embed(), view=view)
             posted[message.id] = copy.deepcopy(self.editor.choices)
-            answer = f"{YES} Posted panel updated!"
+            answer = f"{YES} Posted panel updated."
+        except discord.NotFound:
+            answer = (
+                f"{NO} I couldn't find the posted panel. It may have been deleted;"
+                " post it again with **Post Panel**."
+            )
         except Exception as error:
-            answer = f"{NO} Failed to update panel: {error}"
+            answer = trouble(error, "edit the posted panel")
         await interaction.response.send_message(answer, ephemeral=True)
 
     async def delete_panel(self, interaction: discord.Interaction):
         editor = self.editor
+        was_posted = bool(editor.message_id)
+        named = f"the saved panel **{editor.name}**" if editor.name else "this panel"
+        question = f"Delete {named}?"
+        if was_posted:
+            question += " Its posted message will be deleted too."
+        press = await confirm(interaction, question, "Delete Panel")
+        if not press:
+            return
         try:
-            was_posted = bool(editor.message_id)
             if was_posted:
                 with contextlib.suppress(discord.NotFound):
                     await (await self.posted_message(interaction)).delete()
                 posted.pop(editor.message_id, None)
             await remove(f"{editor.path}/{editor.panel_id}")
-            editor.panel_id = editor.message_id = editor.channel_id = None
-            await interaction.response.send_message(
-                f"{YES} Panel deleted!"
-                f" {'Posted message is also removed.' if was_posted else ''}",
-                ephemeral=True,
-            )
-            view = TicketPanelMainView(self.cog, editor, self.original_interaction)
-            await view.update_message()
         except Exception as error:
-            await interaction.response.send_message(
-                f"{NO} Failed to delete panel: {error}", ephemeral=True
+            return await press.response.edit_message(
+                content=trouble(error, "delete the posted panel"), view=None
             )
+        editor.panel_id = editor.message_id = editor.channel_id = None
+        done = f"{YES} Panel deleted."
+        if was_posted:
+            done += " Its posted message was deleted too."
+        await press.response.edit_message(content=done, view=None)
+        view = TicketPanelMainView(self.cog, editor, self.original_interaction)
+        await view.update_message()
 
 
 class PostPanelView(EditorView):
     """Asks which channel the panel goes to and posts it there."""
 
     PROMPT = (
-        f"### 📤 Choose where to post your ticket panel.\n{REPLY} If you want to save"
-        " the panel as a template, you can go back and do so! Posting a panel does not"
-        " automatically save it as a template."
+        f"### 📤 Choose where to post your ticket panel\n{REPLY} Posting does not save"
+        " the panel. To keep it for later, go back and use **Save**."
     )
 
     def __init__(self, cog, editor, original_interaction):
         super().__init__(cog, editor, original_interaction, timeout=1800)
         self.selected_channel = None
-        self.channel_select = ChannelSelect(placeholder="Select channel to post...")
+        self.channel_select = ChannelSelect(placeholder="Select a channel to post in")
         self.channel_select.callback = self.select_channel
         self.add_item(self.channel_select)
         style = discord.ButtonStyle
@@ -1176,12 +1175,13 @@ class PostPanelView(EditorView):
         editor = self.editor
         if not self.selected_channel:
             return await interaction.response.send_message(
-                "Please select a channel first!", ephemeral=True
+                f"{NO} Select a channel first.", ephemeral=True
             )
         view = panel_view(editor)
         if not view:
+            kind = "option" if editor.panel_type == "dropdown" else "button"
             return await interaction.response.send_message(
-                f"{NO} Cannot post panel: no options/buttons configured!",
+                f"{NO} Add at least one {kind} before posting this panel.",
                 ephemeral=True,
             )
         try:
@@ -1190,7 +1190,7 @@ class PostPanelView(EditorView):
             )
         except Exception as error:
             return await interaction.response.send_message(
-                f"{NO} Failed to post panel: {error}", ephemeral=True
+                trouble(error, "post in that channel"), ephemeral=True
             )
         posted[message.id] = copy.deepcopy(editor.choices)
         editor.message_id, editor.channel_id = message.id, message.channel.id
@@ -1200,7 +1200,7 @@ class PostPanelView(EditorView):
             await asyncio.to_thread(db.reference(saved).update, where)
         await self.to_main(interaction)
         await interaction.followup.send(
-            f"{YES} Panel posted! [View Message]({message.jump_url})", ephemeral=True
+            f"{YES} Panel posted. [View Message]({message.jump_url})", ephemeral=True
         )
 
 
@@ -1247,7 +1247,7 @@ class PanelSelectView(View):
             for panel_id, data in self.panel_data.items()
         ]
         if options:
-            select = Select(placeholder="Choose a panel...", options=options)
+            select = Select(placeholder="Choose a panel", options=options)
             select.callback = self.select_panel
         else:
             select = Select(
@@ -1466,29 +1466,22 @@ async def ask_to_close(interaction, closing_message, offer_message=False):
     """Asks whether to close the ticket, when the channel is an open one."""
     channel = interaction.channel
     if is_closed(channel):
-        embed = notice(
-            f"Ticket already closed {CLOSED_MARK}", "This ticket is already closed."
+        return await interaction.response.send_message(
+            f"{NO} This ticket is already closed.", ephemeral=True
         )
-        return await interaction.response.send_message(embed=embed, ephemeral=True)
     owner = owner_of(channel)
     if owner is None:
-        embed = notice(
-            "Invalid Action", "This command can only be used in ticket channels."
-        )
-        return await interaction.response.send_message(embed=embed, ephemeral=True)
+        return await interaction.response.send_message(NOT_A_TICKET, ephemeral=True)
     if closing_message and interaction.user.id == owner:
         return await interaction.response.send_message(
-            "Only staff can override the closing message.", ephemeral=True
+            f"{NO} Only staff can set a closing message.", ephemeral=True
         )
     view = ConfirmCloseTicketButtons(
         override_closing_message=closing_message,
         ticket_owner_id=owner if offer_message else None,
         interaction_user_id=interaction.user.id,
     )
-    embed = notice(
-        "Are you sure about that?",
-        "Only moderators and administrators can reopen the ticket.",
-    )
+    embed = notice("⚠️ Close This Ticket?", "Only staff can reopen it.")
     await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
 
@@ -1499,7 +1492,7 @@ async def delete_soon(channel) -> None:
     await remove(f"/Ticket Closing Messages/{channel.id}")
 
 
-DELETING = ("Deleting Ticket...", "Ticket will be deleted in 5 seconds")
+DELETING = ("Deleting Ticket", "This ticket will be deleted in 5 seconds.")
 
 
 class TicketAdminButtons(View):
@@ -1520,7 +1513,7 @@ class TicketAdminButtons(View):
             user = await interaction.client.fetch_user(closed_owner_of(channel))
         except Exception:
             return await interaction.response.send_message(
-                "Unable to fetch the user. They probably left the server.",
+                f"{NO} I couldn't find this ticket's owner, so it can't be reopened.",
                 ephemeral=True,
             )
         await interaction.response.defer(ephemeral=True)
@@ -1538,31 +1531,34 @@ class TicketAdminButtons(View):
             await log.send(embed=embed, view=ticket_link(channel))
         embed = discord.Embed(
             title="Ticket Reopened",
-            description=f"Your ticket is reopened by {staff.mention}.",
+            description=(
+                f"Your ticket in **{interaction.guild.name}** was reopened by"
+                f" {staff.mention}."
+            ),
             color=0xE44D41,
         )
         try:
-            view = ticket_link(channel, "Head over to your ticket", "🎫")
+            view = ticket_link(channel, emoji="🎫")
             await user.send(embed=stamped(embed), view=view)
         except Exception:
             pass
         embed = discord.Embed(
             title="🔓 Ticket Reopened",
             description=(
-                f"Ticket reopened by {staff.mention} and is visible to"
-                f" {user.mention} again."
+                f"{staff.mention} reopened this ticket. {user.mention} can see it"
+                " again."
             ),
             color=0xFFFF00,
         )
         await interaction.message.delete()
         await channel.send(embed=stamped(embed), view=CloseTicketButton())
-        await interaction.followup.send("Ticket is reopened.", ephemeral=True)
+        await interaction.followup.send(f"{YES} Ticket reopened.", ephemeral=True)
 
     @discord.ui.button(
         label="Delete Ticket",
         style=discord.ButtonStyle.grey,
         custom_id="delete",
-        emoji="✉️",
+        emoji="🗑️",
     )
     async def delete(self, interaction: discord.Interaction, button: Button):
         await interaction.response.defer()
@@ -1767,7 +1763,7 @@ SUMMARY_PROMPT = (
     "Do not include any metadata or user info. Only focus on the conversation content.\n\n"
     "Full transcript:\n"
 )
-CONFIRMED = f"{YES} **Ticket Closure Confirmed**"
+CONFIRMED = f"{YES} Closing this ticket."
 
 
 async def summary_of(page: str) -> str:
@@ -1776,7 +1772,7 @@ async def summary_of(page: str) -> str:
         return await generate(SUMMARY_PROMPT + page.split("<!DOCTYPE html>")[1])
     except Exception as error:
         print(error)
-        return "`AI Summary Temporarily Unavailable`"
+        return "No summary available."
 
 
 async def ticket_topic(channel):
@@ -1791,23 +1787,22 @@ def closed_log(interaction, user, involved, counts) -> discord.Embed:
     closer = interaction.user.mention
     if user:
         embed = discord.Embed(
-            title="Ticket closed",
-            description=f"Ticket created by {user.mention} is closed by {closer}",
+            title="Ticket Closed",
+            description=f"{user.mention}'s ticket was closed by {closer}.",
             color=0xE44D41,
         )
         with_author(embed, user.name, user.avatar)
         embed.set_footer(text=f"Ticket ID: {interaction.channel.id}")
     else:
         embed = discord.Embed(
-            title="Ticket closed",
+            title="Ticket Closed",
             description=(
-                "Ticket created by a member who has left the server is closed by"
-                f" {closer}"
+                f"A ticket whose owner could not be found was closed by {closer}."
             ),
             color=0xE44D41,
         )
     people = "\n".join(f"- {one.mention} `({counts[one]})`" for one in involved)
-    embed.add_field(name="Users Involved", value=people or "`None`", inline=True)
+    embed.add_field(name="Members Involved", value=people or "None", inline=True)
     return stamped(embed)
 
 
@@ -1827,7 +1822,7 @@ async def log_closure(interaction, embed, page: str):
     embed.add_field(name="Ticket Summary", value=summary)
     if log:
         await sent.edit(embed=embed)
-    embed.title = f"Ticket closed in {interaction.guild.name}"
+    embed.title = f"Ticket Closed in {interaction.guild.name}"
     await send_global_log(
         interaction.client, embed, file=discord.File(io.BytesIO(data), name)
     )
@@ -1842,9 +1837,7 @@ async def tell_owner(interaction, user, closing_message, view) -> None:
         description=f"Your ticket in **{guild.name}** is now closed.",
         color=0xE44D41,
     )
-    embed.set_footer(
-        text="You can always create a new ticket for additional assistance!"
-    )
+    embed.set_footer(text="You can open a new ticket whenever you need more help.")
     if closing_message:
         embed.description += f"\n\n> {closing_message}"
     try:
@@ -1875,7 +1868,7 @@ async def close_ticket(interaction: discord.Interaction, closing_message=None):
     """Closes the ticket: transcript, logs, a DM to its owner and the staff panel."""
     channel = interaction.channel
     farewell = await channel.send(
-        embed=notice("Closing Ticket...", "Ticket will be closed in 3 seconds")
+        embed=notice("Closing Ticket", "Saving the transcript and closing this ticket.")
     )
     try:
         user = await interaction.client.fetch_user(owner_of(channel))
@@ -1887,35 +1880,38 @@ async def close_ticket(interaction: discord.Interaction, closing_message=None):
     if closing_message is None:
         closing_message = await read(f"/Ticket Closing Messages/{channel.id}")
     if user:
-        view = link_view("Transcript Link", url, "📜") if url else View()
+        view = link_view("View Transcript", url, "📜") if url else View()
         await tell_owner(interaction, user, closing_message, view)
     await farewell.delete()
     closer = interaction.user.mention
     if user:
         embed = discord.Embed(
+            title="Ticket Closed",
             description=(
-                f"Ticket is closed by {closer} and no longer visible to {user.mention}."
+                f"{closer} closed this ticket. {user.mention} can no longer see it."
             ),
             color=0xE44D41,
         )
         if closing_message:
             embed.add_field(name="Closing Message", value=closing_message, inline=False)
-            embed.title = "Ticket Closed"
     else:
         embed = discord.Embed(
-            description="Member left the server. Ticket is still closed.",
+            title="Ticket Closed",
+            description=f"{closer} closed this ticket. Its owner could not be found.",
             color=0xE44D41,
         )
     await channel.send(embed=embed)
     embed = discord.Embed(
-        title="", description="""```STAFF CONTROLS PANEL```""", color=0xE44D41
+        title="Staff Controls",
+        description="Reopen or delete this ticket.",
+        color=0xE44D41,
     )
     view = TicketAdminButtons()
     if url:
         view.add_item(
             Button(
                 style=discord.ButtonStyle.link,
-                label="Transcript Link",
+                label="View Transcript",
                 emoji="📜",
                 url=url,
             )
@@ -1937,7 +1933,7 @@ class ClosingMessageModal(Modal):
         self.add_item(
             TextInput(
                 label="Closing Message",
-                placeholder="Enter a message to send when closing the ticket",
+                placeholder="Sent to the ticket's owner with the closure",
                 style=discord.TextStyle.paragraph,
                 required=True,
             )
@@ -1973,22 +1969,20 @@ class ConfirmCloseTicketButtons(View):
         if staff and interaction_user_id != ticket_owner_id:
             self.add_item(SetClosingMessageButton())
 
-    @discord.ui.button(label="Yes", style=discord.ButtonStyle.green, custom_id="yes")
+    @discord.ui.button(
+        label="Close Ticket", style=discord.ButtonStyle.red, custom_id="yes"
+    )
     async def yes(self, interaction: discord.Interaction, button: Button):
         await interaction.response.edit_message(embed=confirmed(), view=None)
         await perform_ticket_close(interaction, self.override_closing_message)
 
-    @discord.ui.button(label="No", style=discord.ButtonStyle.red, custom_id="no")
+    @discord.ui.button(
+        label="Cancel", style=discord.ButtonStyle.secondary, custom_id="no"
+    )
     async def red(self, interaction: discord.Interaction, button: Button):
-        embed = notice(
-            "Action Cancelled",
-            f"Alright {interaction.user.mention}! I will not close the ticket!",
+        await interaction.response.edit_message(
+            content=CANCELLED, embed=None, view=None
         )
-        await interaction.response.edit_message(embed=embed, view=None)
-
-
-INVALID_CHANNEL = f"{NO} This is not a valid ticket channel."
-SETUP_HINT = "Please use `/ticket settings` to setup tickets first!"
 
 
 async def snippet_autocomplete(
@@ -2015,15 +2009,6 @@ async def panel_command(cog, interaction: discord.Interaction, panel_type: str):
     await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
 
-async def answer_error(interaction: discord.Interaction, error: Exception) -> None:
-    """Shows a failed command's error to the one who used it."""
-    text = f"```{str(error)}```"
-    if interaction.response.is_done():
-        await interaction.followup.send(text, ephemeral=True)
-    else:
-        await interaction.response.send_message(text, ephemeral=True)
-
-
 @app_commands.guild_only()
 class Ticket(commands.GroupCog, name="ticket"):
     """The /ticket commands."""
@@ -2033,71 +2018,67 @@ class Ticket(commands.GroupCog, name="ticket"):
         super().__init__()
 
     async def cog_app_command_error(self, interaction, error):
-        await answer_error(interaction, error)
+        await failed(interaction, error)
 
     @app_commands.command(
         name="notify",
-        description="Send a DM to ticket author requiring their attention",
+        description="DM the ticket's owner that their ticket needs a reply",
     )
-    @app_commands.describe(message="Optional message to be included in the DMs")
+    @app_commands.describe(message="A message to include in the DM")
     async def ticket_notify(
         self, interaction: discord.Interaction, message: str = None
     ) -> None:
         channel, guild = interaction.channel, interaction.guild
-        message = " " if message is None else f"\n\n> {message}"
+        message = "" if message is None else f"\n\n> {message}"
         try:
             user = await interaction.client.fetch_user(owner_of(channel))
         except Exception:
-            return await interaction.response.send_message(
-                INVALID_CHANNEL, ephemeral=True
-            )
+            return await interaction.response.send_message(NOT_A_TICKET, ephemeral=True)
         if interaction.user.id == user.id:
             return await interaction.response.send_message(
-                f"{NO} You cannot notify yourself!", ephemeral=True
+                f"{NO} You can't notify yourself.", ephemeral=True
             )
         embed = discord.Embed(
-            title="⚠️ Notification ⚠️",
+            title="Your Ticket Needs a Reply",
             description=(
-                f"The ticket you created in **{guild.name}** needs your attention!"
-                f" Please kindly respond.{message}\n\nIf you no longer need assistance"
-                " or your issue has been resolved, **please still let us know in the"
-                " ticket** so we can help close the ticket."
+                f"Your ticket in **{guild.name}** is waiting for a reply from"
+                f" you.{message}\n\nIf your issue is solved, please say so in the"
+                " ticket so staff can close it."
             ),
             color=0xE44D41,
         )
         try:
-            view = ticket_link(channel, "Head over to your ticket", "🎫")
+            view = ticket_link(channel, emoji="🎫")
             await user.send(embed=stamped(embed), view=view)
         except Exception:
             return await interaction.response.send_message(
-                f"{NO} Unable to DM user!", ephemeral=True
+                f"{NO} I couldn't DM {user.mention}. Their DMs may be closed.",
+                ephemeral=True,
             )
         await interaction.response.send_message(
-            f"{user.mention} received a DM notification."
+            f"{YES} {user.mention} was notified by DM."
         )
 
     @app_commands.command(
-        name="delete", description="Deletes an existing ticket channel"
+        name="delete", description="Delete this closed ticket channel"
     )
     @app_commands.checks.bot_has_permissions(manage_channels=True)
     @app_commands.checks.has_permissions(manage_channels=True)
     async def ticket_delete(self, interaction: discord.Interaction) -> None:
         if closed_owner_of(interaction.channel) is None:
-            embed = notice(
-                "Invalid Action",
-                "This command can only be used in ticket channels, or this ticket has"
-                " not been closed.",
+            return await interaction.response.send_message(
+                f"{NO} This only works in a closed ticket. Close the ticket first.",
+                ephemeral=True,
             )
-            return await interaction.response.send_message(embed=embed, ephemeral=True)
         await interaction.response.send_message(embed=notice(*DELETING))
         await delete_soon(interaction.channel)
 
     @app_commands.command(
         name="close",
-        description="Closes the current ticket and prevents ticket author from viewing the ticket",
+        description="Close this ticket and hide it from its owner",
     )
     @app_commands.describe(
-        closing_message="Optional custom closing message (staff only)"
+        closing_message="A closing message for the ticket's owner (staff only)"
     )
     async def ticket_close(
         self, interaction: discord.Interaction, closing_message: str = None
@@ -2106,7 +2087,7 @@ class Ticket(commands.GroupCog, name="ticket"):
 
     @app_commands.command(
         name="dropdown",
-        description="Create or edit dropdown ticket panels with advanced customization",
+        description="Create or edit dropdown ticket panels",
     )
     @app_commands.checks.bot_has_permissions(manage_channels=True)
     @app_commands.checks.has_permissions(manage_channels=True)
@@ -2115,7 +2096,7 @@ class Ticket(commands.GroupCog, name="ticket"):
 
     @app_commands.command(
         name="button",
-        description="Create or edit button ticket panels with advanced customization",
+        description="Create or edit button ticket panels",
     )
     @app_commands.checks.bot_has_permissions(manage_channels=True)
     @app_commands.checks.has_permissions(manage_channels=True)
@@ -2123,17 +2104,15 @@ class Ticket(commands.GroupCog, name="ticket"):
         await panel_command(self, interaction, "button")
 
     @app_commands.command(
-        name="add", description="Add a user to the current ticket (Mods only)"
+        name="add", description="Add a member to this ticket (staff only)"
     )
-    @app_commands.describe(user="User to add to channel")
+    @app_commands.describe(user="The member to add")
     @app_commands.checks.has_permissions(manage_channels=True)
     async def ticket_add(self, interaction: discord.Interaction, user: discord.Member):
         channel = interaction.channel
         owner_id = owner_of(channel)
         if owner_id is None:
-            return await interaction.response.send_message(
-                INVALID_CHANNEL, ephemeral=True
-            )
+            return await interaction.response.send_message(NOT_A_TICKET, ephemeral=True)
         await channel.set_permissions(user, read_messages=True, send_messages=True)
         embed = discord.Embed(
             description=f"{user.mention} has been added to this ticket.", color=0x00FF00
@@ -2148,7 +2127,7 @@ class Ticket(commands.GroupCog, name="ticket"):
         except Exception:
             whose = "a ticket created by someone who left the server."
         embed = discord.Embed(
-            title="User Added",
+            title="Member Added",
             description=(
                 f"{user.mention} was added by {interaction.user.mention} to {whose}"
             ),
@@ -2159,9 +2138,9 @@ class Ticket(commands.GroupCog, name="ticket"):
 
     @app_commands.command(
         name="create",
-        description="Create a ticket for a user (Mods only, bypasses cooldown & blacklist)",
+        description="Open a ticket for a member (staff only, skips cooldown and blacklist)",
     )
-    @app_commands.describe(user="Specify a user")
+    @app_commands.describe(user="The member to open a ticket for")
     @app_commands.checks.has_permissions(manage_channels=True)
     async def ticket_create(
         self, interaction: discord.Interaction, user: discord.Member
@@ -2171,14 +2150,12 @@ class Ticket(commands.GroupCog, name="ticket"):
         _, config = await server_config(guild.id)
         category = guild.get_channel(config["Category ID"]) if config else None
         if not category:
-            return await interaction.followup.send(
-                embed=not_enabled(SETUP_HINT), ephemeral=True
-            )
+            return await interaction.followup.send(NOT_SET_UP, ephemeral=True)
         existing = ticket_of(category, user.id)
         if existing:
             return await interaction.followup.send(
                 content=(
-                    f"{NO} {user.mention} already has their ticket created at"
+                    f"{NO} {user.mention} already has an open ticket at"
                     f" <#{existing.id}>."
                 ),
                 ephemeral=True,
@@ -2199,26 +2176,25 @@ class Ticket(commands.GroupCog, name="ticket"):
         finally:
             opening.discard(key)
         embed = discord.Embed(
-            title="Ticket created",
+            title="Ticket Created",
             description=(
-                f"Staff {staff.mention} created a new ticket for {user.mention}"
-                f" <t:{int(now().timestamp())}:R>!"
+                f"{staff.mention} created a new ticket for {user.mention}"
+                f" <t:{int(now().timestamp())}:R>."
             ),
             color=discord.Colour.green(),
         )
         embed.add_field(name="Ticket Topic", value="Created by server staff")
-        stamped(with_author(embed, user.name, staff.avatar))
+        stamped(with_author(embed, user.name, user.avatar))
         embed.set_footer(text=f"Ticket ID: {channel.id}")
         log = guild.get_channel(config["Log Channel ID"])
         if log:
             await log.send(embed=embed, view=ticket_link(channel))
-        embed.title = f"Ticket created in {guild.name}"
+        embed.title = f"Ticket Created in {guild.name}"
         await send_global_log(interaction.client, embed)
         first = discord.Embed(
             title="New Ticket",
             description=(
-                f"This ticket is created *by {staff.mention}* for {user.mention}!"
-                f" \n{CLOSE_HINT}"
+                f"{staff.mention} opened this ticket for {user.mention}.\n{CLOSE_HINT}"
             ),
             color=discord.Colour.gold(),
         )
@@ -2230,26 +2206,26 @@ class Ticket(commands.GroupCog, name="ticket"):
         )
         try:
             await user.send(
-                f":warning: A staff in **{guild.name}** has created a ticket for you"
-                f" and requires your attention.\n{REPLY} <#{channel.id}>"
+                f"Staff in **{guild.name}** opened a ticket for you and would like a"
+                f" reply.\n{REPLY} <#{channel.id}>"
             )
-            status = "and the user is notified via DM"
+            status = "They were notified by DM."
         except Exception:
-            status = "but I'm unable to DM the user"
+            status = "I couldn't DM them."
         await interaction.followup.send(
             content=(
-                f"{YES} Ticket for {user.mention} created at <#{channel.id}> {status}"
+                f"{YES} Ticket for {user.mention} created at <#{channel.id}>. {status}"
             ),
             ephemeral=True,
         )
 
     @app_commands.command(
-        name="snippet", description="Send a prewritten snippet response in the ticket"
+        name="snippet", description="Send a prewritten reply in this ticket"
     )
     @app_commands.describe(
-        alias="The snippet alias to send",
-        anonymous="Remove author from the embed (default: False)",
-        ping="Ping the ticket creator (default: False)",
+        alias="The snippet to send",
+        anonymous="Hide who sent it",
+        ping="Ping the ticket's owner",
     )
     @app_commands.autocomplete(alias=snippet_autocomplete)
     async def ticket_snippet(
@@ -2263,18 +2239,18 @@ class Ticket(commands.GroupCog, name="ticket"):
         owner_id = owner_of(channel)
         refused = None
         if (getattr(channel, "topic", None) or "").startswith(CLOSED_MARK):
-            refused = "This ticket is closed and cannot send snippets!"
+            refused = f"{NO} This ticket is closed, so snippets can't be sent here."
         elif owner_id is None:
-            refused = "This command can only be used in ticket channels!"
+            refused = NOT_A_TICKET
         elif owner_id == user.id:
-            refused = "You cannot use this command in your own ticket!"
+            refused = f"{NO} You can't send snippets in your own ticket."
         if refused:
             return await interaction.response.send_message(refused, ephemeral=True)
         snippets = await read(f"/Ticket Snippets/{interaction.guild.id}") or {}
         response = snippets.get(alias)
         if not response:
             return await interaction.response.send_message(
-                f"Snippet '{alias}' not found!", ephemeral=True
+                f"{NO} There is no snippet called **{alias}**.", ephemeral=True
             )
         embed = discord.Embed(color=discord.Color.gold())
         if not anonymous:
@@ -2285,11 +2261,11 @@ class Ticket(commands.GroupCog, name="ticket"):
         content = (f"<@{owner_id}> " if ping else "") + response
         await channel.send(content=content, embed=embed)
         await interaction.response.send_message(
-            f"Snippet '{alias}' sent successfully!", ephemeral=True
+            f"{YES} Snippet **{alias}** sent.", ephemeral=True
         )
 
     @app_commands.command(
-        name="settings", description="Configure all ticket settings in one place"
+        name="settings", description="Set up and manage tickets in this server"
     )
     @app_commands.checks.bot_has_permissions(manage_channels=True)
     @app_commands.checks.has_permissions(manage_guild=True)
@@ -2304,16 +2280,12 @@ UNITS = (("d", 86400), ("h", 3600), ("m", 60), ("s", 1))
 BAD_KEY = re.compile(r"[.$#\[\]/]")
 FIELD_LIMIT = 1024
 SETTINGS_INTRO = (
-    "Configure all aspects of your ticket system below. "
-    "Use the dropdown menus and buttons to modify settings.\n\n"
-    "**Need help?** Join our [support server](https://discord.gg/BXkc8CC4uJ) for"
-    " assistance!"
+    "Use the menus and buttons below to change how tickets work.\n\n"
+    "**Need help?** Join our [support server](https://discord.gg/BXkc8CC4uJ)."
 )
 DISABLED_INTRO = (
-    "The ticket system is currently **disabled**. "
-    "Click the **Enable System** button below to get started! "
-    "This will create the necessary category and log channel for tickets."
-    "You can always change the channels and settings later."
+    "Tickets aren't set up in this server yet. Press **Set Up Tickets** to create a"
+    " ticket category and a log channel. You can change both later."
 )
 PANEL_COMMANDS = (
     "- </ticket dropdown:1254927191129456641> - Create or edit dropdown ticket"
@@ -2321,11 +2293,9 @@ PANEL_COMMANDS = (
     "- </ticket button:1254927191129456641> - Create or edit button ticket panels"
 )
 DISABLE_WARNING = (
-    "Are you sure you want to disable the ticket system? This will:\n\n"
-    "- Remove all ticket configuration\n"
-    "- Keep existing ticket channels (you'll need to delete them manually)\n"
-    "- Clear all saved panels and settings\n\n"
-    "**This action cannot be undone!**"
+    "This deletes this server's ticket settings, saved panels, snippets, blacklist"
+    " and cooldowns. Posted panels stop working and existing ticket channels stay"
+    " until you delete them.\n\n**This cannot be undone.**"
 )
 # What a server keeps besides its settings record; all of it goes when tickets are disabled.
 SERVER_PATHS = (
@@ -2387,7 +2357,7 @@ class TicketSettingsView(View):
             ChannelSelect,
             self.selected_category,
             self.select_category,
-            placeholder="Select ticket category...",
+            placeholder="Select the ticket category",
             channel_types=[discord.ChannelType.category],
             custom_id="category_select",
         )
@@ -2395,7 +2365,7 @@ class TicketSettingsView(View):
             ChannelSelect,
             self.selected_log_channel,
             self.select_log_channel,
-            placeholder="Select log channel...",
+            placeholder="Select the log channel",
             channel_types=[discord.ChannelType.text],
             custom_id="log_select",
         )
@@ -2403,7 +2373,7 @@ class TicketSettingsView(View):
             RoleSelect,
             self.selected_ping_role,
             self.select_ping_role,
-            placeholder="Select ping role (optional)...",
+            placeholder="Select a ping role (optional)",
             custom_id="role_select",
         )
         for button in (
@@ -2429,12 +2399,12 @@ class TicketSettingsView(View):
         """Gives the screen's embed: an invitation with tickets off, the settings with them on."""
         if not self.server_config:
             return discord.Embed(
-                title="🎫 Ticket System Settings",
+                title="🎫 Ticket Settings",
                 description=DISABLED_INTRO,
                 color=discord.Color.orange(),
             )
         embed = discord.Embed(
-            title="🎫 Ticket System Settings",
+            title="🎫 Ticket Settings",
             description=SETTINGS_INTRO,
             color=discord.Color.blue(),
         )
@@ -2445,7 +2415,7 @@ class TicketSettingsView(View):
         role = self.selected_ping_role
         cooldown = self.format_cooldown(self.server_config.get("Cooldown", 0))
         embed.add_field(
-            name="📁 Current Configuration",
+            name="📁 Current Settings",
             value=(
                 f"-# - **Category:** {category.name if category else 'Not set'}\n"
                 f"-# - **Log Channel:** {log.mention if log else 'Not set'}\n"
@@ -2455,12 +2425,12 @@ class TicketSettingsView(View):
             inline=True,
         )
         embed.add_field(
-            name="📊 System Stats",
+            name="📊 Stats",
             value=(
                 f"-# - **Dropdown Panels:** `{len(panels.get('dropdown') or {})}`\n"
                 f"-# - **Button Panels:** `{len(panels.get('button') or {})}`\n"
                 f"-# - **Access Roles:** `{len(self.get_access_roles())}`\n"
-                f"-# - **Blacklisted Users:** `{len(blacklisted)}`"
+                f"-# - **Blacklisted Members:** `{len(blacklisted)}`"
             ),
             inline=True,
         )
@@ -2487,7 +2457,8 @@ class TicketSettingsView(View):
         chosen = interaction.guild.get_channel(int(interaction.data["values"][0]))
         if not chosen:
             return await interaction.response.send_message(
-                "Category not found.", ephemeral=True
+                f"{NO} I couldn't find that category. Pick another one.",
+                ephemeral=True,
             )
         self.selected_category = chosen
         await self.update_database_setting("Category ID", chosen.id)
@@ -2497,7 +2468,8 @@ class TicketSettingsView(View):
         chosen = interaction.guild.get_channel(int(interaction.data["values"][0]))
         if not chosen:
             return await interaction.response.send_message(
-                "Log channel not found.", ephemeral=True
+                f"{NO} I couldn't find that channel. Pick another one.",
+                ephemeral=True,
             )
         self.selected_log_channel = chosen
         await self.update_database_setting("Log Channel ID", chosen.id)
@@ -2507,7 +2479,7 @@ class TicketSettingsView(View):
         chosen = interaction.guild.get_role(int(interaction.data["values"][0]))
         if not chosen:
             return await interaction.response.send_message(
-                "Role not found.", ephemeral=True
+                f"{NO} I couldn't find that role. Pick another one.", ephemeral=True
             )
         self.selected_ping_role = chosen
         await self.update_database_setting("Ping Role ID", chosen.id)
@@ -2535,7 +2507,7 @@ class EnableSystemButton(Button):
 
     def __init__(self):
         super().__init__(
-            label="Enable System", style=discord.ButtonStyle.green, emoji="✅"
+            label="Set Up Tickets", style=discord.ButtonStyle.green, emoji="🎫"
         )
 
     async def callback(self, interaction: discord.Interaction):
@@ -2574,7 +2546,7 @@ class CooldownModal(Modal):
         self.add_item(
             TextInput(
                 label="Cooldown Duration",
-                placeholder="Example: 1d2h30m (1 day, 2 hours, 30 minutes)",
+                placeholder="1d2h30m is 1 day, 2 hours and 30 minutes. Leave empty for none",
                 default="".join(cooldown_parts(current)),
                 required=False,
             )
@@ -2602,11 +2574,13 @@ class DisableSystemButton(Button):
     """Asks before turning tickets off."""
 
     def __init__(self):
-        super().__init__(label="Disable System", style=discord.ButtonStyle.red, row=4)
+        super().__init__(label="Turn Off Tickets", style=discord.ButtonStyle.red, row=4)
 
     async def callback(self, interaction: discord.Interaction):
         embed = discord.Embed(
-            title="⚠️ Caution", description=DISABLE_WARNING, color=discord.Color.red()
+            title="⚠️ Turn Off Tickets?",
+            description=DISABLE_WARNING,
+            color=discord.Color.red(),
         )
         view = ConfirmDisableView(self.view)
         await interaction.response.edit_message(embed=embed, view=view)
@@ -2619,7 +2593,7 @@ class ConfirmDisableView(View):
         super().__init__(timeout=60)
         self.parent_view = parent_view
 
-    @discord.ui.button(label="Yes, Disable System", style=discord.ButtonStyle.danger)
+    @discord.ui.button(label="Turn Off Tickets", style=discord.ButtonStyle.danger)
     async def confirm_disable(self, interaction: discord.Interaction, button: Button):
         parent, guild_id = self.parent_view, interaction.guild.id
         key, _ = await server_config(guild_id)
@@ -2630,7 +2604,7 @@ class ConfirmDisableView(View):
         view = TicketSettingsView(parent.bot, parent.interaction, None)
         await view.update_message(interaction)
 
-    @discord.ui.button(label="No, Go Back", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
     async def cancel_disable(self, interaction: discord.Interaction, button: Button):
         await self.parent_view.update_message(interaction)
 
@@ -2661,7 +2635,7 @@ async def chosen_or_ask(interaction, chosen, what: str):
     """Gives what was chosen in the select; asks for a choice when nothing was."""
     if not chosen:
         await interaction.response.send_message(
-            f"Please select a {what} first!", ephemeral=True
+            f"{NO} Select a {what} first.", ephemeral=True
         )
     return chosen
 
@@ -2674,18 +2648,18 @@ class RoleAccessView(SubSettingsView):
     async def show_role_access(self, interaction: discord.Interaction):
         roles = self.parent_view.get_access_roles()
         embed = discord.Embed(
-            title="👥 Role Access Management",
-            description="Manage which roles can view and manage tickets.",
+            title="👥 Role Access",
+            description="Choose which roles can see and manage tickets.",
             color=discord.Color.blue(),
         )
         listed = "\n".join(f"- {role.mention}" for role in roles)
         embed.add_field(
             name="Current Access Roles",
-            value=shortened(listed) or "No roles configured",
+            value=shortened(listed) or "No roles yet",
             inline=False,
         )
         self.clear_items()
-        select = RoleSelect(placeholder="Select a role...")
+        select = RoleSelect(placeholder="Select a role")
         select.callback = self.select_role
         self.add_item(select)
         self.add_item(GrantAccessButton())
@@ -2767,22 +2741,22 @@ class BlacklistView(SubSettingsView):
     async def show_blacklist(self, interaction: discord.Interaction):
         blacklisted = await read(f"/Ticket Blacklist/{interaction.guild.id}") or {}
         embed = discord.Embed(
-            title="🚫 Blacklist Management",
-            description="Manage users who are blocked from creating tickets.",
+            title="🚫 Blacklist",
+            description="Members on this list can't open tickets.",
             color=discord.Color.blue(),
         )
         users = [f"- <@{user_id}> ({user_id})" for user_id in blacklisted]
         embed.add_field(
-            name="Blacklisted Users",
-            value="\n".join(users[:10]) or "No users blacklisted",
+            name="Blacklisted Members",
+            value="\n".join(users[:10]) or "No one is blacklisted",
             inline=False,
         )
         if len(users) > 10:
             embed.add_field(
-                name="...", value=f"Plus {len(users) - 10} more users", inline=False
+                name="More", value=f"Plus {len(users) - 10} more", inline=False
             )
         self.clear_items()
-        select = UserSelect(placeholder="Select a user...")
+        select = UserSelect(placeholder="Select a member")
         select.callback = self.select_user
         self.add_item(select)
         self.add_item(BlacklistUserButton())
@@ -2796,7 +2770,7 @@ class BlacklistView(SubSettingsView):
 
     async def set_blacklisted(self, interaction: discord.Interaction, blocked: bool):
         """Puts the chosen member on the blacklist or takes them off."""
-        user_id = await chosen_or_ask(interaction, self.selected_user, "user")
+        user_id = await chosen_or_ask(interaction, self.selected_user, "member")
         if not user_id:
             return
         path = f"/Ticket Blacklist/{interaction.guild.id}/{user_id}"
@@ -2809,7 +2783,7 @@ class BlacklistUserButton(Button):
 
     def __init__(self):
         super().__init__(
-            label="Blacklist User", style=discord.ButtonStyle.red, emoji="🔨"
+            label="Blacklist Member", style=discord.ButtonStyle.red, emoji="🔨"
         )
 
     async def callback(self, interaction: discord.Interaction):
@@ -2821,7 +2795,7 @@ class UnblacklistUserButton(Button):
 
     def __init__(self):
         super().__init__(
-            label="Unblacklist User", style=discord.ButtonStyle.green, emoji="🔓"
+            label="Unblacklist Member", style=discord.ButtonStyle.green, emoji="🔓"
         )
 
     async def callback(self, interaction: discord.Interaction):
@@ -2846,7 +2820,7 @@ class SnippetSelect(Select):
 
     def __init__(self, options):
         super().__init__(
-            placeholder="Select a snippet to edit/remove...", options=options
+            placeholder="Select a snippet to edit or remove", options=options
         )
 
     async def callback(self, interaction: discord.Interaction):
@@ -2866,8 +2840,8 @@ class SnippetsView(SubSettingsView):
     async def show_snippets(self, interaction: discord.Interaction):
         snippets = await read(self.path()) or {}
         embed = discord.Embed(
-            title="📝 Snippet Management",
-            description="Manage prewritten responses for tickets.",
+            title="📝 Snippets",
+            description="Prewritten replies staff can send with `/ticket snippet`.",
             color=discord.Color.blue(),
         )
         listed = "\n".join(
@@ -2876,7 +2850,7 @@ class SnippetsView(SubSettingsView):
         )
         embed.add_field(
             name=f"Current Snippets ({len(snippets)}/{SNIPPET_LIMIT})",
-            value=shortened(listed) or "No snippets configured",
+            value=shortened(listed) or "No snippets yet",
             inline=False,
         )
         self.clear_items()
@@ -2908,7 +2882,9 @@ class AddSnippetButton(Button):
         snippets = await read(self.view.path()) or {}
         if len(snippets) >= SNIPPET_LIMIT:
             return await interaction.response.send_message(
-                "Maximum 25 snippets allowed per server!", ephemeral=True
+                f"{NO} A server can have at most {SNIPPET_LIMIT} snippets. Remove"
+                " one first.",
+                ephemeral=True,
             )
         await interaction.response.send_modal(SnippetModal(view=self.view))
 
@@ -2930,8 +2906,27 @@ class EditSnippetButton(Button):
         await interaction.response.send_modal(modal)
 
 
+class ConfirmRemoveSnippetView(View):
+    """Removes one snippet, or goes back to the list."""
+
+    def __init__(self, snippets, alias: str):
+        super().__init__(timeout=60)
+        self.snippets = snippets
+        self.alias = alias
+
+    @discord.ui.button(label="Remove Snippet", style=discord.ButtonStyle.danger)
+    async def confirm_remove(self, interaction: discord.Interaction, button: Button):
+        await remove(self.snippets.path(self.alias))
+        self.snippets.selected_snippet = None
+        await self.snippets.show_snippets(interaction)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel_remove(self, interaction: discord.Interaction, button: Button):
+        await self.snippets.show_snippets(interaction)
+
+
 class RemoveSnippetButton(Button):
-    """Removes the chosen snippet."""
+    """Asks before removing the chosen snippet."""
 
     def __init__(self):
         super().__init__(
@@ -2942,9 +2937,13 @@ class RemoveSnippetButton(Button):
         alias = await chosen_or_ask(interaction, self.view.selected_snippet, "snippet")
         if not alias:
             return
-        await remove(self.view.path(alias))
-        self.view.selected_snippet = None
-        await self.view.show_snippets(interaction)
+        embed = discord.Embed(
+            title="⚠️ Remove This Snippet?",
+            description=f"The snippet **{alias}** and its text will be deleted.",
+            color=discord.Color.red(),
+        )
+        view = ConfirmRemoveSnippetView(self.view, alias)
+        await interaction.response.edit_message(embed=embed, view=view)
 
 
 class SnippetModal(Modal):
@@ -2979,11 +2978,13 @@ class SnippetModal(Modal):
         response = self.children[1].value.strip()
         if not alias or not response:
             return await interaction.response.send_message(
-                "Both alias and response are required!", ephemeral=True
+                f"{NO} Enter both an alias and a response.", ephemeral=True
             )
         if BAD_KEY.search(alias):
             return await interaction.response.send_message(
-                "The alias cannot contain `.` `$` `#` `[` `]` or `/`!", ephemeral=True
+                f"{NO} That alias has a character I can't save. Use letters, numbers,"
+                " spaces, - and _.",
+                ephemeral=True,
             )
         if self.old_alias and self.old_alias != alias:
             await remove(self.view.path(self.old_alias))
