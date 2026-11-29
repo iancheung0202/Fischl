@@ -154,7 +154,7 @@ def categories():
         (
             "Sticky Messages",
             "🫧",
-            f"Keeps a message at the bottom of a channel, however many messages are sent after it. Start with {SlashCommand('sticky enable')}.",
+            f"Keeps a message at the bottom of a channel, however many messages are sent after it. Start with {SlashCommand('sticky settings')}.",
             named("sticky"),
             full,
         ),

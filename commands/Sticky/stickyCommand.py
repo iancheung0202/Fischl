@@ -1,14 +1,62 @@
-import datetime
+"""Sticky messages: the /sticky settings panel that adds, edits and removes them."""
+
+import contextlib
+import functools
+import re
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
 from commands.Sticky import stickyStore as store
-from utils.commands import SlashCommand
-from utils.replies import NO, YES, confirm, failed, say
+from shared.Utility import designer, panels, pickers
+from utils.replies import NO, WENT_WRONG, YES, failed, say
 
-LIMIT = 2000  # characters Discord allows in one message
+# Characters of a sticky message shown in the panel.
+PREVIEW = 100
+# What I need in a channel to post a sticky message and find the old one again.
+NEEDS = ("view_channel", "send_messages", "read_message_history")
+# The kinds of channel a sticky message can be in.
+PLACES = (
+    discord.ChannelType.text,
+    discord.ChannelType.news,
+    discord.ChannelType.voice,
+    discord.ChannelType.stage_voice,
+    discord.ChannelType.public_thread,
+    discord.ChannelType.private_thread,
+    discord.ChannelType.news_thread,
+)
+# Markdown that would spill over the lines after a preview.
+LOUD = re.compile(r"```|^(?:-# |#{1,3} )+", re.MULTILINE)
+ADD_HINT = (
+    "Pick a channel, then write the message. Picking a channel that already has one"
+    " opens it for editing."
+)
+SEVERAL = "This channel has {} sticky messages that take turns. This one is next."
+PAUSED = "Turned off, so I don't post it again."
+CANNOT_SEND = (
+    f"{NO} I can't send messages in {{}}. Give me the **Send Messages** permission"
+    " there and try again."
+)
+CHANNEL_GONE = f"{NO} That channel no longer exists."
+NOTHING_YET = (
+    f"{NO} There is no sticky message to turn on yet. Pick a channel under"
+    " **Add Sticky Message** to write the first one."
+)
+ALREADY_REMOVED = f"{NO} The sticky message in {{}} was already removed."
+REMOVE_QUESTION = (
+    "Remove the sticky message in {}? This deletes its saved text and the message"
+    " itself."
+)
+OFF_ONE = (
+    "Turn off sticky messages? This removes the sticky message in <#{}>. Its saved"
+    " text and the message itself are deleted."
+)
+OFF_ALL = (
+    "Turn off sticky messages? This removes all {} sticky messages in this server."
+    " Their saved text and the messages themselves are deleted."
+)
+OTHERS_STAY = " The other sticky messages in the channel stay."
 
 
 async def refresh(bot):
@@ -32,6 +80,162 @@ async def unstick(bot, channel):
     return True
 
 
+async def stick(bot, channel, text):
+    """Sticks a message to a channel, in place of its oldest one, and watches the channel; gives a sentence when it cannot be sent."""
+    try:
+        msg = await channel.send(text)
+    except discord.Forbidden:
+        return CANNOT_SEND.format(channel.mention)
+    await unstick(bot, channel)
+    await store.add(bot.pool, channel.id, msg.id, text)
+    await store.enable(bot.pool, channel.id)
+    await refresh(bot)
+
+
+def preview(text: str) -> str:
+    """Gives the first line of a sticky message, short enough for the panel."""
+    lines = (line.strip() for line in LOUD.sub("", text).splitlines())
+    first = next((line for line in lines if line), "")
+    if len(first) > PREVIEW:
+        first = first[: PREVIEW - 1]
+        if first.rfind("<") > first.rfind(">"):
+            first = first[: first.rfind("<")]
+        first = f"{first.rstrip()}…"
+    return first or "Opens with a preview."
+
+
+class StickyPanel(panels.Panel):
+    """The /sticky settings panel: one line for every channel of the server with a sticky message."""
+
+    title = "Sticky Messages"
+    intro = (
+        "Keeps a message at the bottom of a channel, however many messages are sent"
+        " after it."
+    )
+    apology = WENT_WRONG
+
+    def __init__(self, interaction: discord.Interaction):
+        super().__init__(interaction)
+        self.bot = interaction.client
+        self.stuck = []
+
+    async def load(self):
+        """Reads the sticky messages of the server's channels; they are on when at least one is posted again."""
+        guild = self.guild
+        places = sorted(guild.channels, key=lambda place: (place.position, place.id))
+        places += sorted(guild.threads, key=lambda place: place.id)
+        rows = await store.listed(self.bot.pool, [place.id for place in places])
+        found = {row["channel_id"]: row for row in rows}
+        self.stuck = [found[place.id] for place in places if place.id in found]
+        self.on = any(row["watched"] for row in rows)
+
+    def settings(self):
+        """Lists the channel picker that adds a sticky message, then every channel that has one."""
+        add = self.channel_select(
+            self.write, needs=NEEDS, types=PLACES, clearable=False
+        )
+        return [
+            panels.Setting("Add Sticky Message", ADD_HINT, add),
+            *(self.entry(row) for row in self.stuck),
+        ]
+
+    def entry(self, row) -> panels.Setting:
+        """Gives the line of one channel: its message's first line, what is unusual about it, and the menu that changes it."""
+        notes = [preview(row["content"])]
+        if row["count"] > 1:
+            notes.append(SEVERAL.format(row["count"]))
+        actions = {"edit": "Edit Message", "remove": "Remove Sticky"}
+        if not row["watched"]:
+            notes.append(PAUSED)
+            actions = {"on": "Turn On", **actions}
+        menu = self.choice(
+            functools.partial(self.change, row["channel_id"]),
+            actions,
+            placeholder="Edit or remove",
+        )
+        return panels.Setting(f"<#{row['channel_id']}>", "\n".join(notes), menu)
+
+    def off_warning(self):
+        """Names what turning off deletes: every sticky message of the server."""
+        total = sum(row["count"] for row in self.stuck)
+        if total == 1:
+            return OFF_ONE.format(self.stuck[0]["channel_id"])
+        return OFF_ALL.format(total)
+
+    async def turn_on(self, interaction):
+        """Has every sticky message of the server posted again."""
+        if not self.stuck:
+            return await say(interaction, NOTHING_YET)
+        for row in self.stuck:
+            await store.enable(self.bot.pool, row["channel_id"])
+        await refresh(self.bot)
+
+    async def turn_off(self, interaction):
+        """Removes every sticky message of the server, as removing them one by one does."""
+        for row in self.stuck:
+            channel = self.guild.get_channel_or_thread(row["channel_id"])
+            while channel and await unstick(self.bot, channel):
+                await store.leave(self.bot.pool, channel.id)
+        await refresh(self.bot)
+
+    async def change(self, channel_id, interaction, action):
+        """Runs what was picked in a channel's menu."""
+        channel = self.guild.get_channel_or_thread(channel_id)
+        if channel is None:
+            return await say(interaction, CHANNEL_GONE)
+        if action == "on":
+            await store.enable(self.bot.pool, channel_id)
+            return await refresh(self.bot)
+        if action == "remove":
+            return await self.remove(interaction, channel)
+        problem = pickers.channel_problem(channel, self.guild.me, NEEDS)
+        if problem:
+            return await say(interaction, problem)
+        await self.write(interaction, channel)
+
+    async def write(self, interaction, channel):
+        """Opens the designer on the channel's sticky message, or on an empty one."""
+        channel = self.guild.get_channel_or_thread(channel.id)
+        if channel is None:
+            return await say(interaction, pickers.CHANNEL_GONE)
+        row = await store.oldest(self.bot.pool, channel.id)
+        message = designer.blank()
+        designer.set_part(message, "content", row["content"] if row else "")
+        await designer.open(
+            interaction,
+            message,
+            save=functools.partial(self.save, channel),
+            done=self.refresh,
+            parts=("content",),
+            title=f"Sticky Message in #{channel.name}",
+        )
+
+    async def save(self, channel, interaction, message):
+        """Posts the designed message as the channel's sticky message, or says why it cannot."""
+        text = designer.part(message, "content") or ""
+        if not text.strip():
+            return designer.EMPTY
+        return await stick(self.bot, channel, text)
+
+    async def remove(self, interaction, channel):
+        """Removes the channel's oldest sticky message once the member confirms."""
+        row = next((r for r in self.stuck if r["channel_id"] == channel.id), None)
+        question = REMOVE_QUESTION.format(channel.mention)
+        if row and row["count"] > 1:
+            question += OTHERS_STAY
+        press = await self.ask(interaction, question, "Remove Sticky")
+        if press is None:
+            return
+        await press.response.defer()
+        done = ALREADY_REMOVED.format(channel.mention)
+        if await unstick(self.bot, channel):
+            await store.leave(self.bot.pool, channel.id)
+            await refresh(self.bot)
+            done = f"{YES} The sticky message in {channel.mention} was removed."
+        with contextlib.suppress(discord.HTTPException):
+            await press.edit_original_response(content=done, view=None)
+
+
 @app_commands.guild_only()
 class Sticky(commands.GroupCog, name="sticky"):
     def __init__(self, bot: commands.Bot) -> None:
@@ -39,85 +243,15 @@ class Sticky(commands.GroupCog, name="sticky"):
         super().__init__()
 
     @app_commands.command(
-        name="enable", description="Enable sticky messages in a channel"
-    )
-    @app_commands.describe(
-        message="The text to keep at the bottom of the channel",
-        channel="The channel to enable sticky messages in (current channel if not provided)",
+        name="settings", description="Set up and manage sticky messages in this server"
     )
     @app_commands.checks.bot_has_permissions(manage_messages=True)
-    @app_commands.checks.has_permissions(manage_messages=True)
-    async def sticky_enable(
-        self,
-        interaction: discord.Interaction,
-        message: str,
-        channel: discord.TextChannel = None,
-    ) -> None:
-        """Sticks a message to a channel, in place of its oldest one."""
-        if channel is None:
-            channel = interaction.channel
+    @app_commands.checks.has_permissions(manage_guild=True)
+    async def settings(self, interaction: discord.Interaction) -> None:
+        """Opens the settings panel."""
+        await StickyPanel.open(interaction)
 
-        if len(message) > LIMIT:
-            return await say(
-                interaction,
-                f"{NO} A sticky message can be up to {LIMIT:,} characters long, and yours has {len(message):,}. Shorten it and try again.",
-            )
-        try:
-            msg = await channel.send(message)
-        except discord.Forbidden:
-            return await say(
-                interaction,
-                f"{NO} I can't send messages in {channel.mention}. Give me the **Send Messages** permission there and try again.",
-            )
-        await unstick(self.bot, channel)
-        await store.add(self.bot.pool, channel.id, msg.id, message)
-
-        embed = discord.Embed(
-            title="Sticky Message Enabled",
-            description=f"{YES} Your message now stays at the bottom of {channel.mention}. Use {SlashCommand('sticky enable')} again to change it, or {SlashCommand('sticky disable')} to remove it.",
-            colour=0x00FF00,
-        )
-        embed.timestamp = datetime.datetime.now(datetime.timezone.utc)
-        await interaction.response.send_message(embed=embed, ephemeral=True)
-        await store.enable(self.bot.pool, channel.id)
-        await refresh(self.bot)
-
-    @app_commands.command(
-        name="disable", description="Disable sticky messages in a channel"
-    )
-    @app_commands.describe(
-        channel="The channel to disable sticky messages in (current channel if not provided)"
-    )
-    @app_commands.checks.bot_has_permissions(manage_messages=True)
-    @app_commands.checks.has_permissions(manage_messages=True)
-    async def sticky_disable(
-        self, interaction: discord.Interaction, channel: discord.TextChannel = None
-    ) -> None:
-        """Removes the channel's oldest stuck message once the member confirms."""
-        if channel is None:
-            channel = interaction.channel
-
-        none = f"{NO} Sticky messages aren't set up in {channel.mention} yet. You can turn them on with {SlashCommand('sticky enable')}."
-        if await store.oldest(self.bot.pool, channel.id) is None:
-            return await say(interaction, none)
-        pressed = await confirm(
-            interaction,
-            f"Remove the sticky message in {channel.mention}? This deletes its saved text and the message itself.",
-            "Remove Sticky",
-        )
-        if pressed is None:
-            return
-        if not await unstick(self.bot, channel):
-            return await pressed.response.edit_message(content=none, view=None)
-        await pressed.response.edit_message(
-            content=f"{YES} The sticky message in {channel.mention} was removed. You can add a new one with {SlashCommand('sticky enable')}.",
-            view=None,
-        )
-        await store.leave(self.bot.pool, channel.id)
-        await refresh(self.bot)
-
-    @sticky_enable.error
-    @sticky_disable.error
+    @settings.error
     async def sticky_error(self, interaction: discord.Interaction, error: Exception):
         """Tells the member why the command failed, without the error text."""
         await failed(interaction, error)

@@ -5,14 +5,17 @@ from unittest.mock import AsyncMock, MagicMock
 import discord
 import pytest
 from discord.ext import commands as ext
+from discord.ui import Button, ChannelSelect, Select, TextDisplay
 
 from commands.Help import help as help_page
 from commands.Sticky import stickyCommand, stickyEvent
 from commands.Sticky import stickyStore as store
+from shared.Utility import designer, panels
+from tests.pressing import AMY, BEN, control, press, typed, use
 from utils import replies
 from utils.replies import NO, YES
 
-CHANNEL, OTHER = 111, 222
+CHANNEL, OTHER, THIRD = 111, 222, 333
 
 
 def channel(channel_id=CHANNEL):
@@ -20,6 +23,8 @@ def channel(channel_id=CHANNEL):
     found = MagicMock()
     found.id = channel_id
     found.mention = f"<#{channel_id}>"
+    found.name = f"room-{channel_id}"
+    found.position = channel_id
     found.deleted = []
     found.next_id = channel_id * 10
 
@@ -165,278 +170,756 @@ async def test_new_place_is_saved_even_when_the_wait_is_cancelled(env):
     assert await stuck(env.pool) == [(CHANNEL, 1111, "rules")]
 
 
-def interaction(env, here=None, user=1):
-    found = MagicMock()
-    found.client = env.bot
-    found.channel = here or env.channel
-    found.user.id = user
-    found.response.is_done.return_value = False
-    found.response.send_message = AsyncMock()
-    found.response.edit_message = AsyncMock()
-    found.edit_original_response = AsyncMock()
+def room(channel_id, **permissions):
+    """A text channel of the server; the bot may do anything in it unless a permission is named."""
+    found = channel(channel_id)
+    found.__class__ = discord.TextChannel
+    allowed = discord.Permissions.all()
+    allowed.update(**permissions)
+    found.permissions_for = MagicMock(return_value=allowed)
     return found
 
 
-def commands(env):
-    cog = stickyCommand.Sticky(env.bot)
-    return types.SimpleNamespace(
-        enable=cog.sticky_enable.callback.__get__(cog),
-        disable=cog.sticky_disable.callback.__get__(cog),
-        cog=cog,
-    )
+def server(env, *rooms, threads=()):
+    """Gives the server these channels and active threads."""
+    places = {place.id: place for place in (*rooms, *threads)}
+    env.guild = MagicMock(id=5, channels=list(rooms), threads=list(threads))
+    env.guild.get_channel_or_thread = places.get
+    return env.guild
 
 
-def answer(found):
-    embed = found.response.send_message.call_args.kwargs["embed"]
-    return embed.title, embed.colour.value
+@pytest.fixture
+async def panel_env(env):
+    """The server has the channels 111, 222 and 333."""
+    env.channel = room(CHANNEL)
+    env.other, env.third = room(OTHER), room(THIRD)
+    server(env, env.channel, env.other, env.third)
+    env.drafts = []
+    yield env
+    for draft in env.drafts:
+        draft.rest()
 
 
-def refused(found):
-    """Gives the text of a refusal, which only the member may see."""
-    call = found.response.send_message.await_args
-    assert call.kwargs == {"ephemeral": True}
-    return call.args[0]
+def member(env, user=AMY):
+    """A press by a member of the server."""
+    return press(user, guild=env.guild, client=env.bot)
 
 
-async def disable(env, found=None, press="yes", meanwhile=None, target=None):
-    """Runs disable up to its confirm question and presses a button; gives the question, its view and the press."""
-    found = found or interaction(env)
-    task = asyncio.create_task(commands(env).disable(found, target))
-    while not found.response.send_message.await_count:
+async def opened(env):
+    """Opens the panel for Amy."""
+    it = member(env)
+    panel = await stickyCommand.StickyPanel.open(it)
+    env.panels = [*getattr(env, "panels", []), panel]
+    return panel
+
+
+@pytest.fixture(autouse=True)
+async def no_timers_left(env):
+    """Drops the expiry timers of the panels a test opened."""
+    yield
+    for panel in getattr(env, "panels", []):
+        panel.retire()
+
+
+def texts(panel):
+    return [
+        one.content for one in panel.walk_children() if isinstance(one, TextDisplay)
+    ]
+
+
+def labels(panel):
+    return [one.label for one in panel.walk_children() if isinstance(one, Button)]
+
+
+def menus(panel):
+    """Gives what each channel's menu offers, in the order shown."""
+    found = [one for one in panel.walk_children() if type(one) is Select]
+    return [[option.label for option in menu.options] for menu in found]
+
+
+def menu(panel, index=0):
+    return [one for one in panel.walk_children() if type(one) is Select][index]
+
+
+async def choose(env, panel, value, index=0, it=None):
+    """Picks an action in a channel's menu."""
+    picked = menu(panel, index)
+    picked._values = [value]
+    it = it or member(env)
+    await use(panel, picked, it)
+    return it
+
+
+async def pick(env, panel, place, it=None):
+    """Picks a channel under Add Sticky Message."""
+    select = control(panel, "Select a channel")
+    select._values = [place]
+    it = it or member(env)
+    await use(panel, select, it)
+    return it
+
+
+def designing(env, it):
+    """Gives the designer that was opened on a press, and what it showed."""
+    shown = it.followup.send.await_args.kwargs
+    assert shown["ephemeral"] is True
+    env.drafts.append(shown["view"].editor)
+    return shown["view"], shown
+
+
+async def write(env, screen, text):
+    """Types the message text in the designer."""
+    it = member(env)
+    await use(screen, control(screen, "Edit Text"), it)
+    form = it.response.send_modal.await_args.args[0]
+    await typed(form, text).on_submit(member(env))
+    return screen.editor.screen
+
+
+async def save(env, screen):
+    it = member(env)
+    await use(screen, control(screen, "Save"), it)
+    return it
+
+
+def said(it):
+    """Gives what a press was told, which only the member may see."""
+    for call in (it.followup.send.await_args, it.response.send_message.await_args):
+        if call:
+            assert call.kwargs["ephemeral"] is True
+            return call.args[0]
+
+
+async def asked(env, panel, index=0, answer="yes", meanwhile=None, by=AMY):
+    """Picks Remove Sticky and answers the question; gives the question and the answering press."""
+    it = member(env)
+    task = asyncio.create_task(choose(env, panel, "remove", index, it))
+    while not it.followup.send.await_count:
         await asyncio.sleep(0.01)
-    call = found.response.send_message.await_args
+    call = it.followup.send.await_args
     assert call.kwargs["ephemeral"] is True
-    view, pressed = call.kwargs["view"], interaction(env)
+    question, answering = call.kwargs["view"], member(env, by)
+    assert [b.label for b in question.children] == ["Remove Sticky", "Cancel"]
     if meanwhile:
         await meanwhile()
-    if press:
-        await getattr(view, press).callback(pressed)
+    if answer:
+        await use(question, getattr(question, answer), answering)
     else:
-        view.stop()
+        question.stop()
     await task
-    return call.args[0], view, pressed
+    return call.args[0], answering
 
 
-def edited(pressed):
-    """Gives what the confirm question was replaced with."""
-    call = pressed.response.edit_message.await_args
+def replaced(answering):
+    """Gives what the question was replaced with."""
+    call = answering.edit_original_response.await_args
     assert call.kwargs["view"] is None
     return call.kwargs["content"]
 
 
-NOT_SET_UP = (
-    f"{NO} Sticky messages aren't set up in <#111> yet. You can turn them on with "
-    "`/sticky enable`."
+HEAD = (
+    "## Sticky Messages\nKeeps a message at the bottom of a channel, however many"
+    " messages are sent after it."
 )
-REMOVED = (
-    f"{YES} The sticky message in <#111> was removed. You can add a new one with "
-    "`/sticky enable`."
+ADD = (
+    "**Add Sticky Message**\nPick a channel, then write the message. Picking a"
+    " channel that already has one opens it for editing."
 )
+QUESTION = (
+    "⚠️ Remove the sticky message in <#111>? This deletes its saved text and the"
+    " message itself."
+)
+REMOVED = f"{YES} The sticky message in <#111> was removed."
 
 
-async def test_enable_sticks_the_message_and_watches_the_channel(env):
-    found = interaction(env)
-    await commands(env).enable(found, "rules")
-    env.channel.send.assert_awaited_once_with("rules")
-    assert await stuck(env.pool) == [(CHANNEL, 1111, "rules")]
-    assert env.cog.enabled == {CHANNEL}
-    assert answer(found) == ("Sticky Message Enabled", 0x00FF00)
-    sent = found.response.send_message.call_args.kwargs
-    assert sent["ephemeral"] is True
-    assert sent["embed"].description == (
-        f"{YES} Your message now stays at the bottom of <#111>. Use `/sticky enable` "
-        "again to change it, or `/sticky disable` to remove it."
+async def test_panel_without_sticky_messages_is_off_and_offers_to_add_one(panel_env):
+    panel = await opened(panel_env)
+    assert texts(panel) == [HEAD, "**Status**\nTurned off", ADD]
+    assert labels(panel) == ["Turn On"] and menus(panel) == []
+    select = control(panel, "Select a channel")
+    assert isinstance(select, ChannelSelect) and select.min_values == 1
+    assert select.channel_types == list(stickyCommand.PLACES)
+    assert panel.children[0].accent_color == panels.OFF_COLOR
+
+
+async def test_turn_on_without_sticky_messages_points_to_add(panel_env):
+    panel = await opened(panel_env)
+    it = member(panel_env)
+    await use(panel, control(panel, "Turn On"), it)
+    assert said(it) == (
+        f"{NO} There is no sticky message to turn on yet. Pick a channel under"
+        " **Add Sticky Message** to write the first one."
     )
+    assert await store.enabled(panel_env.pool) == set()
 
 
-async def test_enable_again_replaces_the_oldest_message(env):
-    await watch(env, (5, "one"), (6, "two"))
-    await commands(env).enable(interaction(env), "three")
-    assert env.channel.deleted == [5]
-    assert await stuck(env.pool) == [(CHANNEL, 6, "two"), (CHANNEL, 1111, "three")]
-    assert await env.pool.fetchval("SELECT times FROM sticky_enabled") == 1
+async def test_panel_lists_every_channel_of_the_server_in_channel_order(panel_env):
+    env = panel_env
+    await store.add(env.pool, THIRD, 1, "# Rules\nBe kind.")
+    await store.add(env.pool, CHANNEL, 2, "x" * 150)
+    await store.add(env.pool, 999, 3, "another server")
+    for place in (CHANNEL, THIRD, 999):
+        await store.enable(env.pool, place)
+    panel = await opened(env)
+    assert texts(panel) == [
+        HEAD,
+        "**Status**\nTurned on",
+        ADD,
+        f"**<#111>**\n{'x' * 99}…",
+        "**<#333>**\nRules",
+    ]
+    assert labels(panel) == ["Turn Off"]
+    assert menus(panel) == [["Edit Message", "Remove Sticky"]] * 2
+    assert panel.children[0].accent_color == panels.ON_COLOR
 
 
-async def test_enable_for_another_channel_posts_in_the_chosen_channel(env):
-    here = channel(OTHER)
-    await commands(env).enable(interaction(env, here), "rules", env.channel)
-    env.channel.send.assert_awaited_once_with("rules")
-    here.send.assert_not_awaited()
-    assert await stuck(env.pool) == [(CHANNEL, 1111, "rules")]
+async def test_sticky_in_an_active_thread_is_listed_after_the_channels(panel_env):
+    env = panel_env
+    thread = channel(444)
+    server(env, env.channel, threads=[thread])
+    await watch(env, (1, "rules"))
+    await store.add(env.pool, 444, 2, "thread rules")
+    await store.enable(env.pool, 444)
+    panel = await opened(env)
+    assert texts(panel)[3:] == ["**<#111>**\nrules", "**<#444>**\nthread rules"]
+
+
+@pytest.mark.parametrize(
+    "text, shown",
+    [
+        ("\n\n  hello  \nworld", "hello"),
+        ("-# small print", "small print"),
+        ("```py\nprint(1)\n```", "py"),
+        ("```\n```", "Opens with a preview."),
+        ("y" * 95 + "<@123456789>", "y" * 95 + "…"),
+        ("z" * 100, "z" * 100),
+    ],
+)
+def test_preview_is_the_first_line_and_never_breaks_the_panel(text, shown):
+    assert stickyCommand.preview(text) == shown
+
+
+async def test_legacy_records_show_as_they_behave(panel_env):
+    env = panel_env
+    await store.add(env.pool, CHANNEL, 1, "first")
+    await store.add(env.pool, CHANNEL, 2, "second")
+    await env.pool.execute("INSERT INTO sticky_enabled VALUES ($1, 3)", CHANNEL)
+    await store.add(env.pool, OTHER, 3, "left behind")
+    panel = await opened(env)
+    assert texts(panel)[1:] == [
+        "**Status**\nTurned on",
+        ADD,
+        "**<#111>**\nfirst\nThis channel has 2 sticky messages that take turns."
+        " This one is next.",
+        "**<#222>**\nleft behind\nTurned off, so I don't post it again.",
+    ]
+    assert menus(panel) == [
+        ["Edit Message", "Remove Sticky"],
+        ["Turn On", "Edit Message", "Remove Sticky"],
+    ]
+
+
+async def test_a_channel_that_is_turned_off_is_turned_on_from_its_menu(panel_env):
+    env = panel_env
+    await store.add(env.pool, CHANNEL, 1, "rules")
+    panel = await opened(env)
+    assert texts(panel)[1] == "**Status**\nTurned off"
+    await choose(env, panel, "on")
     assert env.cog.enabled == {CHANNEL}
-
-
-async def test_enable_answers_even_when_the_reload_fails(env, monkeypatch):
-    monkeypatch.setattr(env.cog, "load", AsyncMock(side_effect=OSError))
-    found = interaction(env)
-    await commands(env).enable(found, "rules")
-    assert answer(found) == ("Sticky Message Enabled", 0x00FF00)
-
-
-async def test_enable_refuses_a_message_too_long_to_send(env):
-    await watch(env, (5, "rules"))
-    found = interaction(env)
-    await commands(env).enable(found, "x" * 2001)
-    assert refused(found) == (
-        f"{NO} A sticky message can be up to 2,000 characters long, and yours has "
-        "2,001. Shorten it and try again."
-    )
+    assert texts(panel)[1:] == ["**Status**\nTurned on", ADD, "**<#111>**\nrules"]
+    assert await stuck(env.pool) == [(CHANNEL, 1, "rules")]
     env.channel.send.assert_not_awaited()
-    assert env.channel.deleted == []
-    assert await stuck(env.pool) == [(CHANNEL, 5, "rules")]
-    await commands(env).enable(interaction(env), "x" * 2000)
-    assert env.channel.deleted == [5]
 
 
-async def test_enable_where_the_bot_cannot_send_says_so_and_keeps_the_old_one(env):
-    await watch(env, (5, "rules"))
-    env.channel.send.side_effect = discord.Forbidden(MagicMock(status=403), "no")
-    found = interaction(env)
-    await commands(env).enable(found, "new")
-    assert refused(found) == (
-        f"{NO} I can't send messages in <#111>. Give me the **Send Messages** "
-        "permission there and try again."
-    )
-    assert env.channel.deleted == []
-    assert await stuck(env.pool) == [(CHANNEL, 5, "rules")]
-
-
-async def test_disable_asks_first_then_removes_the_oldest_and_stops_watching(env):
-    await watch(env, (5, "rules"))
-    question, view, pressed = await disable(env)
-    assert question == (
-        "⚠️ Remove the sticky message in <#111>? This deletes its saved text and the "
-        "message itself."
-    )
-    assert (view.yes.label, view.yes.style) == (
-        "Remove Sticky",
-        discord.ButtonStyle.danger,
-    )
-    assert env.channel.deleted == [5]
-    assert await stuck(env.pool) == []
-    assert env.cog.enabled == set()
-    assert edited(pressed) == REMOVED
-
-
-@pytest.mark.parametrize("press", ["no", None])
-async def test_disable_keeps_the_message_when_cancelled_or_left(env, press):
-    await watch(env, (5, "rules"))
-    found = interaction(env)
-    _, _, pressed = await disable(env, found, press)
-    said = edited(pressed) if press else found.edit_original_response.await_args
-    assert "nothing was changed" in str(said)
-    assert env.channel.deleted == []
-    assert await stuck(env.pool) == [(CHANNEL, 5, "rules")]
-    assert env.cog.enabled == {CHANNEL}
-
-
-async def test_disable_buttons_turn_other_members_away(env):
-    await watch(env, (5, "rules"))
-    found, other = interaction(env), interaction(env, user=2)
-    task = asyncio.create_task(commands(env).disable(found))
-    while not found.response.send_message.await_count:
-        await asyncio.sleep(0.01)
-    view = found.response.send_message.await_args.kwargs["view"]
-    assert not await view.interaction_check(other)
-    assert refused(other) == replies.NOT_YOURS
-    view.stop()
+async def test_turn_on_watches_every_channel_that_has_a_message(panel_env):
+    env = panel_env
+    await store.add(env.pool, CHANNEL, 1, "rules")
+    await store.add(env.pool, OTHER, 2, "more")
+    panel = await opened(env)
+    await use(panel, control(panel, "Turn On"), member(env))
+    assert env.cog.enabled == {CHANNEL, OTHER}
+    assert texts(panel)[1] == "**Status**\nTurned on"
+    assert menus(panel) == [["Edit Message", "Remove Sticky"]] * 2
+    task = await message(env)
     await task
+    assert await stuck(env.pool) == [(OTHER, 2, "more"), (CHANNEL, 1111, "rules")]
+
+
+async def test_add_picks_a_channel_then_designs_and_sticks_the_message(panel_env):
+    env = panel_env
+    panel = await opened(env)
+    it = await pick(env, panel, env.other)
+    screen, shown = designing(env, it)
+    assert "Sticky Message in #room-222" in f"{shown['embeds'][-1].to_dict()}"
+    assert [b.label for b in screen.walk_children() if isinstance(b, Button)] == [
+        "Edit Text",
+        "Save",
+        "Cancel",
+    ]
+    screen = await write(env, screen, "Read the **rules**\nplease")
+    env.other.send.assert_not_awaited()
+    done = await save(env, screen)
+    env.other.send.assert_awaited_once_with("Read the **rules**\nplease")
+    assert await stuck(env.pool) == [(OTHER, 2221, "Read the **rules**\nplease")]
+    assert env.cog.enabled == {OTHER}
+    done.delete_original_response.assert_awaited_once()
+    assert texts(panel)[1:] == [
+        "**Status**\nTurned on",
+        ADD,
+        "**<#222>**\nRead the **rules**",
+    ]
+
+
+async def test_cancel_in_the_designer_sticks_nothing(panel_env):
+    env = panel_env
+    panel = await opened(env)
+    screen, _ = designing(env, await pick(env, panel, env.channel))
+    screen = await write(env, screen, "rules")
+    await use(screen, control(screen, "Cancel"), member(env))
+    assert await stuck(env.pool) == [] and env.cog.enabled == set()
+    env.channel.send.assert_not_awaited()
+    assert texts(panel) == [HEAD, "**Status**\nTurned off", ADD]
+
+
+@pytest.mark.parametrize("text", [None, "   \n "])
+async def test_an_empty_message_is_not_saved(panel_env, text):
+    env = panel_env
+    panel = await opened(env)
+    screen, _ = designing(env, await pick(env, panel, env.channel))
+    if text:
+        screen = await write(env, screen, text)
+    it = await save(env, screen)
+    assert said(it) == designer.EMPTY
+    assert await stuck(env.pool) == []
+    env.channel.send.assert_not_awaited()
+
+
+async def test_a_message_too_long_to_send_is_not_saved(panel_env):
+    env = panel_env
+    await watch(env, (5, "x" * 1999))
+    panel = await opened(env)
+    screen, _ = designing(env, await choose(env, panel, "edit"))
+    assert control(screen, "Edit Text") is not None
+    screen.editor.message_content = "x" * 2001
+    it = await save(env, screen)
+    assert said(it) == (
+        f"{NO} **Message Text** would be 2001 characters long when posted and"
+        " Discord allows 2000. Shorten it."
+    )
+    assert await stuck(env.pool) == [(CHANNEL, 5, "x" * 1999)]
+    env.channel.send.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "missing, named",
+    [
+        ("send_messages", "Send Messages"),
+        ("view_channel", "View Channel"),
+        ("read_message_history", "Read Message History"),
+    ],
+)
+async def test_a_channel_i_cannot_post_in_is_refused(panel_env, missing, named):
+    env = panel_env
+    closed = room(555, **{missing: False})
+    server(env, env.channel, closed)
+    panel = await opened(env)
+    it = await pick(env, panel, closed)
+    assert (
+        said(it) == f"{NO} I can't use <#555>. I need the **{named}** permission there."
+    )
+    assert "view" not in it.followup.send.await_args.kwargs
+    assert await stuck(env.pool) == []
+
+
+async def test_a_thread_i_have_not_loaded_is_refused(panel_env):
+    env = panel_env
+    archived = channel(666)
+    archived.parent = env.channel
+    panel = await opened(env)
+    it = await pick(env, panel, archived)
+    assert said(it) == f"{NO} I couldn't find that channel. Pick another one."
+    archived.send.assert_not_awaited()
+    assert await stuck(env.pool) == []
+
+
+async def test_edit_in_a_channel_i_can_no_longer_post_in_is_refused(panel_env):
+    env = panel_env
+    await watch(env, (5, "rules"))
+    panel = await opened(env)
+    env.channel.permissions_for.return_value = discord.Permissions.none()
+    it = await choose(env, panel, "edit")
+    assert said(it).startswith(f"{NO} I can't use <#111>.")
     assert await stuck(env.pool) == [(CHANNEL, 5, "rules")]
 
 
-async def test_disable_without_a_message_says_not_set_up_and_asks_nothing(env):
-    await store.enable(env.pool, CHANNEL)
-    await env.cog.load()
-    found = interaction(env)
-    await commands(env).disable(found)
-    assert refused(found) == NOT_SET_UP
-    assert env.cog.enabled == {CHANNEL}
-
-
-async def test_disable_says_so_when_the_message_was_removed_while_asking(env):
+async def test_send_refused_by_discord_keeps_the_designer_and_the_old_message(
+    panel_env,
+):
+    env = panel_env
     await watch(env, (5, "rules"))
-    _, _, pressed = await disable(env, meanwhile=lambda: store.take(env.pool, CHANNEL))
-    assert edited(pressed) == NOT_SET_UP
-    assert env.cog.enabled == {CHANNEL}
-
-
-async def test_disable_for_another_channel_names_that_channel(env):
-    await watch(env, (5, "rules"))
-    here = channel(OTHER)
-    question, _, pressed = await disable(
-        env, interaction(env, here), target=env.channel
+    panel = await opened(env)
+    screen, _ = designing(env, await choose(env, panel, "edit"))
+    screen = await write(env, screen, "new rules")
+    env.channel.send.side_effect = discord.Forbidden(MagicMock(status=403), "no")
+    it = await save(env, screen)
+    assert said(it) == (
+        f"{NO} I can't send messages in <#111>. Give me the **Send Messages**"
+        " permission there and try again."
     )
-    assert "in <#111>?" in question and edited(pressed) == REMOVED
+    it.delete_original_response.assert_not_awaited()
+    assert await stuck(env.pool) == [(CHANNEL, 5, "rules")]
+    assert env.channel.deleted == []
+
+
+async def test_edit_opens_the_saved_text_and_replaces_the_message(panel_env):
+    env = panel_env
+    await watch(env, (5, "rules"))
+    panel = await opened(env)
+    screen, shown = designing(env, await choose(env, panel, "edit"))
+    assert shown["content"] == "rules"
+    assert screen.editor.message_content == "rules"
+    screen = await write(env, screen, "new rules")
+    await save(env, screen)
+    assert await stuck(env.pool) == [(CHANNEL, 1111, "new rules")]
+    assert env.channel.deleted == [5]
+    assert texts(panel)[3:] == ["**<#111>**\nnew rules"]
+    assert env.cog.enabled == {CHANNEL}
+
+
+async def test_picking_a_channel_that_has_a_message_opens_it_for_editing(panel_env):
+    env = panel_env
+    await watch(env, (5, "rules"))
+    panel = await opened(env)
+    screen, _ = designing(env, await pick(env, panel, env.channel))
+    assert screen.editor.message_content == "rules"
+
+
+async def test_a_message_saved_as_it_was_opened_is_stored_unchanged(panel_env):
+    env = panel_env
+    text = "  # Rules\n\n<@&5> be kind {user} \\n ✨\n"
+    await watch(env, (5, text))
+    panel = await opened(env)
+    screen, _ = designing(env, await choose(env, panel, "edit"))
+    await save(env, screen)
+    assert await stuck(env.pool) == [(CHANNEL, 1111, text)]
+    env.channel.send.assert_awaited_once_with(text)
+    rows = await env.pool.fetch("SELECT * FROM sticky_enabled")
+    assert [tuple(row) for row in rows] == [(CHANNEL, 1)]
+
+
+async def test_edit_replaces_the_oldest_of_several_messages(panel_env):
+    env = panel_env
+    await watch(env, (5, "first"), (6, "second"))
+    panel = await opened(env)
+    screen, _ = designing(env, await choose(env, panel, "edit"))
+    assert screen.editor.message_content == "first"
+    screen = await write(env, screen, "third")
+    await save(env, screen)
+    assert await stuck(env.pool) == [(CHANNEL, 6, "second"), (CHANNEL, 1111, "third")]
     assert env.channel.deleted == [5]
 
 
-async def test_channel_listed_twice_needs_two_disables(env):
-    await watch(env, (5, "one"), (6, "two"))
-    await env.pool.execute("UPDATE sticky_enabled SET times = 2")
-    await disable(env)
-    assert env.cog.enabled == {CHANNEL}
-    assert await stuck(env.pool) == [(CHANNEL, 6, "two")]
-    await disable(env)
+async def test_save_still_closes_the_designer_when_the_reload_fails(
+    panel_env, monkeypatch
+):
+    env = panel_env
+    panel = await opened(env)
+    screen, _ = designing(env, await pick(env, panel, env.channel))
+    screen = await write(env, screen, "rules")
+    monkeypatch.setattr(env.cog, "load", AsyncMock(side_effect=RuntimeError("no")))
+    it = await save(env, screen)
+    it.delete_original_response.assert_awaited_once()
+    assert await stuck(env.pool) == [(CHANNEL, 1111, "rules")]
+    assert await store.enabled(env.pool) == {CHANNEL}
+
+
+async def test_remove_asks_first_then_removes_the_message_and_stops_watching(
+    panel_env,
+):
+    env = panel_env
+    await watch(env, (5, "rules"))
+    panel = await opened(env)
+    question, answering = await asked(env, panel)
+    assert question == QUESTION
+    assert replaced(answering) == REMOVED
+    assert await stuck(env.pool) == [] and env.channel.deleted == [5]
     assert env.cog.enabled == set()
+    assert texts(panel) == [HEAD, "**Status**\nTurned off", ADD]
 
 
-async def test_disable_in_a_channel_that_was_not_listed_only_removes(env):
+@pytest.mark.parametrize("answer", ["no", None])
+async def test_remove_keeps_the_message_when_cancelled_or_left(panel_env, answer):
+    env = panel_env
+    await watch(env, (5, "rules"))
+    panel = await opened(env)
+    await asked(env, panel, answer=answer)
+    assert await stuck(env.pool) == [(CHANNEL, 5, "rules")]
+    assert env.cog.enabled == {CHANNEL} and env.channel.deleted == []
+    assert texts(panel)[3:] == ["**<#111>**\nrules"]
+
+
+async def test_remove_question_turns_other_members_away(panel_env):
+    env = panel_env
+    await watch(env, (5, "rules"))
+    panel = await opened(env)
+    it = member(env)
+    task = asyncio.create_task(choose(env, panel, "remove", it=it))
+    while not it.followup.send.await_count:
+        await asyncio.sleep(0.01)
+    question = it.followup.send.await_args.kwargs["view"]
+    other = member(env, BEN)
+    await use(question, question.yes, other)
+    assert said(other) == replies.NOT_YOURS
+    assert await stuck(env.pool) == [(CHANNEL, 5, "rules")]
+    await use(question, question.no, member(env))
+    await task
+
+
+async def test_remove_says_so_when_the_message_was_removed_while_asking(panel_env):
+    env = panel_env
+    await watch(env, (5, "rules"))
+    panel = await opened(env)
+
+    async def meanwhile():
+        await store.take(env.pool, CHANNEL)
+
+    _, answering = await asked(env, panel, meanwhile=meanwhile)
+    assert replaced(answering) == (
+        f"{NO} The sticky message in <#111> was already removed."
+    )
+    rows = await env.pool.fetch("SELECT * FROM sticky_enabled")
+    assert [tuple(row) for row in rows] == [(CHANNEL, 1)]
+
+
+async def test_remove_takes_one_of_several_and_says_the_others_stay(panel_env):
+    env = panel_env
+    await watch(env, (5, "first"), (6, "second"))
+    await store.enable(env.pool, OTHER)
+    panel = await opened(env)
+    question, answering = await asked(env, panel)
+    assert question == f"{QUESTION} The other sticky messages in the channel stay."
+    assert replaced(answering) == REMOVED
+    assert await stuck(env.pool) == [(CHANNEL, 6, "second")]
+    assert texts(panel)[3:] == [
+        "**<#111>**\nsecond\nTurned off, so I don't post it again."
+    ]
+
+
+async def test_channel_listed_twice_stays_watched_after_one_remove(panel_env):
+    env = panel_env
+    await watch(env, (5, "first"), (6, "second"))
+    await env.pool.execute("UPDATE sticky_enabled SET times = 2")
+    panel = await opened(env)
+    await asked(env, panel)
+    assert env.cog.enabled == {CHANNEL}
+    assert texts(panel)[3:] == ["**<#111>**\nsecond"]
+    await asked(env, panel)
+    assert env.cog.enabled == set() and await stuck(env.pool) == []
+
+
+async def test_remove_in_a_channel_that_was_not_watched_only_removes(panel_env):
+    env = panel_env
     await store.add(env.pool, CHANNEL, 5, "rules")
-    _, _, pressed = await disable(env)
-    assert edited(pressed) == REMOVED
+    panel = await opened(env)
+    _, answering = await asked(env, panel)
+    assert replaced(answering) == REMOVED
     assert await stuck(env.pool) == []
+
+
+async def test_menu_of_a_channel_deleted_meanwhile_says_so(panel_env):
+    env = panel_env
+    await watch(env, (5, "rules"))
+    panel = await opened(env)
+    server(env, env.other)
+    panel.guild = env.guild
+    it = await choose(env, panel, "edit")
+    assert said(it) == f"{NO} That channel no longer exists."
+    assert await stuck(env.pool) == [(CHANNEL, 5, "rules")]
+    assert texts(panel) == [HEAD, "**Status**\nTurned off", ADD]
+
+
+async def off(env, panel, answer="yes"):
+    """Presses Turn Off and answers the question; gives the question and the answering press."""
+    it = member(env)
+    task = asyncio.create_task(use(panel, control(panel, "Turn Off"), it))
+    while not it.followup.send.await_count:
+        await asyncio.sleep(0.01)
+    call = it.followup.send.await_args
+    question, answering = call.kwargs["view"], member(env)
+    assert [b.label for b in question.children] == ["Turn Off", "Cancel"]
+    await use(question, getattr(question, answer), answering)
+    await task
+    return call.args[0], answering
+
+
+async def test_turn_off_names_the_one_message_and_removes_it(panel_env):
+    env = panel_env
+    await watch(env, (5, "rules"))
+    panel = await opened(env)
+    question, answering = await off(env, panel)
+    assert question == (
+        "⚠️ Turn off sticky messages? This removes the sticky message in <#111>."
+        " Its saved text and the message itself are deleted."
+    )
+    assert replaced(answering) == f"{YES} Sticky Messages turned off."
+    assert await stuck(env.pool) == [] and env.channel.deleted == [5]
+    assert await store.enabled(env.pool) == set() and env.cog.enabled == set()
+    assert texts(panel) == [HEAD, "**Status**\nTurned off", ADD]
+
+
+async def test_turn_off_removes_every_message_of_this_server_only(panel_env):
+    env = panel_env
+    await watch(env, (5, "first"), (6, "second"))
+    await store.add(env.pool, OTHER, 7, "more")
+    await store.add(env.pool, 999, 8, "another server")
+    await store.enable(env.pool, 999)
+    panel = await opened(env)
+    question, _ = await off(env, panel)
+    assert question == (
+        "⚠️ Turn off sticky messages? This removes all 3 sticky messages in this"
+        " server. Their saved text and the messages themselves are deleted."
+    )
+    assert await stuck(env.pool) == [(999, 8, "another server")]
+    assert env.channel.deleted == [5, 6] and env.other.deleted == [7]
+    assert env.cog.enabled == {999}
+
+
+async def test_turn_off_cancelled_keeps_everything(panel_env):
+    env = panel_env
+    await watch(env, (5, "rules"))
+    panel = await opened(env)
+    await off(env, panel, answer="no")
+    assert await stuck(env.pool) == [(CHANNEL, 5, "rules")]
+    assert env.cog.enabled == {CHANNEL}
+    assert texts(panel)[1] == "**Status**\nTurned on"
+
+
+async def test_another_members_press_is_turned_away(panel_env):
+    env = panel_env
+    await watch(env, (5, "rules"))
+    panel = await opened(env)
+    for item, value in (
+        (control(panel, "Turn Off"), None),
+        (menu(panel), "remove"),
+        (control(panel, "Select a channel"), env.other),
+    ):
+        item._values = [value]
+        it = member(env, BEN)
+        await use(panel, item, it)
+        assert said(it) == replies.NOT_YOURS
+        it.response.defer.assert_not_awaited()
+    assert await stuck(env.pool) == [(CHANNEL, 5, "rules")]
+
+
+async def test_more_channels_than_fit_are_paged(panel_env):
+    env = panel_env
+    rooms = [room(1000 + n) for n in range(12)]
+    server(env, *rooms)
+    for n, place in enumerate(rooms):
+        await store.add(env.pool, place.id, n + 1, f"text {n} " + "x" * 200)
+        await store.enable(env.pool, place.id)
+    panel = await opened(env)
+    assert texts(panel)[2] == ADD
+    assert [line.split("\n")[0] for line in texts(panel)[3:]] == [
+        f"**<#{1000 + n}>**" for n in range(7)
+    ]
+    assert labels(panel) == ["Turn Off", "Previous", "Page 1 of 2", "Next"]
+    await use(panel, control(panel, "Next"), member(env))
+    assert [line.split("\n")[0] for line in texts(panel)[2:]] == [
+        f"**<#{1000 + n}>**" for n in range(7, 12)
+    ]
+    await choose(env, panel, "edit", index=4, it=(it := member(env)))
+    screen, _ = designing(env, it)
+    assert screen.editor.message_content.startswith("text 11 ")
+    assert labels(panel)[2] == "Page 2 of 2"
+
+
+async def test_ten_settings_with_the_longest_lines_fit_one_message(panel_env):
+    env = panel_env
+    rooms = [room(10**18 + n) for n in range(9)]
+    server(env, *rooms)
+    for n, place in enumerate(rooms):
+        await store.add(env.pool, place.id, n + 1, "w" * 2000)
+        await store.add(env.pool, place.id, n + 100, "w" * 2000)
+    panel = await opened(env)
+    assert len(menus(panel)) == 9 and "Previous" not in labels(panel)
+    assert len(panel.to_components()) == 1
+
+
+async def test_settings_opens_the_panel_privately(panel_env):
+    env = panel_env
+    await watch(env, (5, "rules"))
+    cog = stickyCommand.Sticky(env.bot)
+    it = member(env)
+    await cog.settings.callback(cog, it)
+    it.response.defer.assert_awaited_once_with(ephemeral=True)
+    sent = it.followup.send.await_args.kwargs
+    assert sent["ephemeral"] is True
+    env.panels = [sent["view"]]
+    assert texts(sent["view"])[3:] == ["**<#111>**\nrules"]
+
+
+async def test_listing_reads_only_the_named_channels(pool):
+    await store.add(pool, CHANNEL, 1, "first")
+    await store.add(pool, CHANNEL, 2, "second")
+    await store.add(pool, OTHER, 3, "more")
+    await store.enable(pool, OTHER)
+    rows = await store.listed(pool, [CHANNEL, OTHER, THIRD])
+    assert sorted(tuple(row) for row in rows) == [
+        (CHANNEL, 2, "first", False),
+        (OTHER, 1, "more", True),
+    ]
+    assert await store.listed(pool, []) == []
 
 
 async def test_command_errors_never_show_the_error_text(env, caplog):
-    found = interaction(env)
-    cog = commands(env).cog
+    found = press()
+    cog = stickyCommand.Sticky(env.bot)
     error = discord.app_commands.CommandInvokeError(MagicMock(), RuntimeError("no"))
     await cog.sticky_error(found, error)
-    assert refused(found) == replies.WENT_WRONG
+    assert said(found) == replies.WENT_WRONG
     assert caplog.records[-1].exc_info[1] is error
-    assert cog.sticky_enable.on_error and cog.sticky_disable.on_error
+    assert cog.settings.on_error
 
 
 async def test_permission_errors_name_the_permission(env):
-    cog = commands(env).cog
-    found = interaction(env)
+    cog = stickyCommand.Sticky(env.bot)
+    found = press()
     await cog.sticky_error(
-        found, discord.app_commands.MissingPermissions(["manage_messages"])
+        found, discord.app_commands.MissingPermissions(["manage_guild"])
     )
-    assert refused(found) == (
-        f"{NO} You need the **Manage Messages** permission to use this."
-    )
-    found = interaction(env)
+    assert said(found) == f"{NO} You need the **Manage Server** permission to use this."
+    found = press()
     await cog.sticky_error(
         found, discord.app_commands.BotMissingPermissions(["manage_messages"])
     )
-    assert refused(found) == (
-        f"{NO} I need the **Manage Messages** permission to do this."
-    )
+    assert said(found) == f"{NO} I need the **Manage Messages** permission to do this."
 
 
-def test_commands_look_the_same():
+def test_settings_is_the_only_command_and_needs_manage_server():
     group = stickyCommand.Sticky(MagicMock()).__cog_app_commands_group__
     assert group.name == "sticky" and group.guild_only
     shown = {
         c.name: (c.description, [p.name for p in c.parameters]) for c in group.commands
     }
     assert shown == {
-        "enable": ("Enable sticky messages in a channel", ["message", "channel"]),
-        "disable": ("Disable sticky messages in a channel", ["channel"]),
+        "settings": ("Set up and manage sticky messages in this server", [])
     }
-    described = {
-        (c.name, p.name): p.description for c in group.commands for p in c.parameters
-    }
-    assert described == {
-        ("enable", "message"): "The text to keep at the bottom of the channel",
-        ("enable", "channel"): (
-            "The channel to enable sticky messages in (current channel if not provided)"
-        ),
-        ("disable", "channel"): (
-            "The channel to disable sticky messages in (current channel if not provided)"
-        ),
-    }
+    settings = group.commands[0]
+    member, bot = MagicMock(), MagicMock()
+    member.permissions = discord.Permissions(manage_messages=True)
+    bot.app_permissions = discord.Permissions(manage_messages=True)
+    needed = []
+    for check in settings.checks:
+        try:
+            check(
+                MagicMock(
+                    permissions=member.permissions, app_permissions=bot.app_permissions
+                )
+            )
+        except discord.app_commands.CheckFailure as error:
+            needed.append((type(error).__name__, error.missing_permissions))
+    assert needed == [("MissingPermissions", ["manage_guild"])]
 
 
 @pytest.mark.parametrize("order", [("Command", "Event"), ("Event", "Command")])

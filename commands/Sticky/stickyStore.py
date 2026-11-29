@@ -118,5 +118,20 @@ async def channels(pool):
     return [row["channel_id"] for row in rows]
 
 
+async def listed(pool, channel_ids):
+    """Gives, for each of these channels with a stuck message, the text sent again next, how many are stuck there and whether the channel is watched."""
+    return await pool.fetch(
+        """SELECT channel_id, count(*) AS count,
+            (array_agg(content ORDER BY id))[1] AS content,
+            EXISTS (
+                SELECT 1 FROM sticky_enabled
+                WHERE sticky_enabled.channel_id = sticky_messages.channel_id
+            ) AS watched
+        FROM sticky_messages WHERE channel_id = ANY($1::bigint[])
+        GROUP BY channel_id""",
+        list(channel_ids),
+    )
+
+
 async def setup(bot):
     pass
