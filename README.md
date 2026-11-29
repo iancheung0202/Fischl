@@ -39,7 +39,7 @@ pre-commit run --all-files
 
 ## Support
 
-If you encounter issues or have questions, join our [support server](https://discord.gg/kaycd3fxHh).
+If you encounter issues or have questions, join our [support server](https://discord.gg/BXkc8CC4uJ).
 
 ## License
 

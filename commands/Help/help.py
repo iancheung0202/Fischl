@@ -30,7 +30,7 @@ LINKS = (
         "https://discord.com/api/oauth2/authorize?client_id=732422232273584198",
         "<a:robot:1366940845697400935>",
     ),
-    ("Support Server", "https://discord.gg/kaycd3fxHh", "<a:join:1366940843088543775>"),
+    ("Support Server", "https://discord.gg/BXkc8CC4uJ", "<a:join:1366940843088543775>"),
     ("Website", "https://fischl.app/", "<a:globe:1366940841829994557>"),
 )
 PLAIN_MINIGAMES = (
@@ -224,7 +224,7 @@ def overview():
     )
     embed.add_field(
         name="<:genshin_impact:1103720959950725190> Support Server",
-        value="Join the **[support server](https://discord.gg/kaycd3fxHh)** for questions, suggestions and bug reports. :writing_hand:",
+        value="Join the **[support server](https://discord.gg/BXkc8CC4uJ)** for questions, suggestions and bug reports. :writing_hand:",
         inline=True,
     )
     embed.add_field(

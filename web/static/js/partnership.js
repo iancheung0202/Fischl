@@ -11,7 +11,7 @@ function submitPartnershipRequest() {
     const inviteLink = document.getElementById('inviteLinkInput').value;
     const code = inviteLink.split('/').pop();
 
-    if (code === 'kaycd3fxHh') {
+    if (code === 'BXkc8CC4uJ') {
     document.getElementById('partnershipInitial').style.display = 'none';
     document.getElementById('partnershipButton').style.display = 'none';
 

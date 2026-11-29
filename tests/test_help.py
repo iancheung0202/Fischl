@@ -23,7 +23,7 @@ OVERVIEW = {
     "fields": [
         {
             "name": "<:genshin_impact:1103720959950725190> Support Server",
-            "value": "Join the **[support server](https://discord.gg/kaycd3fxHh)** for questions, suggestions and bug reports. :writing_hand:",
+            "value": "Join the **[support server](https://discord.gg/BXkc8CC4uJ)** for questions, suggestions and bug reports. :writing_hand:",
             "inline": True,
         },
         {
@@ -161,7 +161,7 @@ async def test_help_command():
             "Support Server",
             discord.ButtonStyle.link,
             None,
-            "https://discord.gg/kaycd3fxHh",
+            "https://discord.gg/BXkc8CC4uJ",
             "<a:join:1366940843088543775>",
             1,
         ),

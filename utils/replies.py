@@ -19,7 +19,7 @@ from shared.Utility.replies import (  # noqa: F401
     trouble,
 )
 
-SUPPORT = "https://discord.gg/kaycd3fxHh"
+SUPPORT = "https://discord.gg/BXkc8CC4uJ"
 WENT_WRONG = (
     f"{NO} Something went wrong on our side. Please try again; if it keeps "
     f"happening, tell us in the [support server]({SUPPORT})."
