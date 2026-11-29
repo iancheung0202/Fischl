@@ -228,7 +228,7 @@ async def test_the_list_holds_eight_a_page_and_can_be_sorted_and_filtered(store)
         store.add(f"Rank {number:02}", number * 10)
     store.add("Devout", 7, currency="guild_sigils")
     view, it = await opened(store)
-    assert len(texts(view)) == 10 and control(view, "Page 1 of 2").disabled
+    assert len(texts(view)) == 10 and not control(view, "1 / 2").disabled
     menu = control(view, "Sort by")
     assert [(o.label, str(o.emoji), o.default) for o in menu.options] == [
         ("Amount, Low to High", config.PRICE_UP_EMOTE, False),
@@ -268,7 +268,7 @@ async def test_an_expired_list_keeps_its_controls_turned_off(store):
     view.draw()
     assert labels(view) == ["Edit Milestones"]
     assert all(one.disabled for one in view.walk_children() if hasattr(one, "disabled"))
-    assert texts(view) == [*live, replies.EXPIRED]
+    assert texts(view) == live
     assert live[-1] == "*Sorted by Threshold in Descending order*"
 
 
@@ -305,7 +305,7 @@ async def test_the_fullest_list_fits_one_message(store):
     view.draw()
     sizes.append(measured(view))
     assert view.pages == 5
-    assert max(parts for parts, _ in sizes) == 26
+    assert max(parts for parts, _ in sizes) == 24
     assert max(text for _, text in sizes) < 3900
 
 
@@ -660,9 +660,9 @@ async def test_a_paged_panel_has_the_shared_page_buttons_as_its_last_row(store):
     ]
     assert [one.label for one in frame.children[-1].children] == [
         None,
-        "Previous",
-        f"Page 1 of {panel.pages}",
-        "Next",
+        None,
+        f"1 / {panel.pages}",
+        None,
         None,
     ]
     json.dumps(panel.to_components())

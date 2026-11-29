@@ -1,7 +1,6 @@
 """Private copies under shared/Utility/copies.py: a public button that gives each presser their own working copy."""
 
 import asyncio
-import re
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
@@ -11,8 +10,6 @@ from discord.ui import Button, Container, LayoutView, TextDisplay, View
 from shared.Utility import copies, replies
 from shared.Utility.replies import NO
 from tests.pressing import lost, press
-
-EXPIRED = f"{NO} This has expired. Press the button again for a new one."
 
 
 def menu() -> View:
@@ -139,19 +136,15 @@ async def test_a_copy_expires_by_disabling_its_controls_and_saying_so(monkeypatc
     view = menu()
     it = await pressed(AsyncMock(return_value={"content": "Page 1", "view": view}))
     await asyncio.sleep(0.01)
-    it.followup.send.return_value.edit.assert_awaited_once_with(
-        content=f"Page 1\n\n{EXPIRED}", view=view
-    )
-    it.followup.fetch_message.assert_awaited_once_with(77)
+    it.followup.send.return_value.edit.assert_awaited_once_with(view=view)
+    it.followup.fetch_message.assert_not_awaited()
     assert view.is_finished() and all(item.disabled for item in view.children)
     view = menu()
     it = await pressed(
         AsyncMock(return_value={"embed": discord.Embed(), "view": view}), shows=""
     )
     await asyncio.sleep(0.01)
-    it.followup.send.return_value.edit.assert_awaited_once_with(
-        content=EXPIRED, view=view
-    )
+    it.followup.send.return_value.edit.assert_awaited_once_with(view=view)
 
 
 async def test_expiry_keeps_the_text_the_copy_shows_by_then(monkeypatch):
@@ -160,9 +153,7 @@ async def test_expiry_keeps_the_text_the_copy_shows_by_then(monkeypatch):
     make = AsyncMock(return_value={"content": "Page 1", "view": view})
     it = await pressed(make, shows="Page 2")
     await asyncio.sleep(0.01)
-    it.followup.send.return_value.edit.assert_awaited_once_with(
-        content=f"Page 2\n\n{EXPIRED}", view=view
-    )
+    it.followup.send.return_value.edit.assert_awaited_once_with(view=view)
 
 
 async def test_expiry_leaves_a_text_alone_that_has_no_room_for_the_note(monkeypatch):
@@ -196,18 +187,18 @@ async def test_a_components_v2_copy_says_it_expired_in_its_own_layout(monkeypatc
     it = await pressed(AsyncMock(return_value={"view": view}))
     await asyncio.sleep(0.01)
     it.followup.send.return_value.edit.assert_awaited_once_with(view=view)
-    assert view.children[-1].content == EXPIRED and view.is_finished()
+    assert len(view.children) == 1 and view.is_finished()
 
 
 async def test_expiry_survives_a_copy_that_was_dismissed(monkeypatch):
     monkeypatch.setattr(copies, "LIFETIME", 0)
     view = menu()
     it = copy_press(client=bot_with(AsyncMock(return_value={"view": view})))
-    it.followup.fetch_message = AsyncMock(side_effect=lost())
+    it.followup.send.return_value.edit = AsyncMock(side_effect=lost())
     await copies.answer(it)
     await asyncio.sleep(0.01)
     assert view.copy_timer.exception() is None and view.is_finished()
-    it.followup.send.return_value.edit.assert_not_awaited()
+    it.followup.send.return_value.edit.assert_awaited_once_with(view=view)
 
 
 async def test_a_button_whose_copy_is_no_longer_offered_says_so():
@@ -227,8 +218,3 @@ async def test_a_copy_that_cannot_be_made_gets_the_apology_and_is_logged(caplog)
     it.followup.send.side_effect = lost()
     await copies.answer(it)
     assert it.followup.send.await_count == 2
-
-
-def test_the_expiry_note_follows_the_stock_one():
-    assert re.match(rf"{NO} This has expired\. ", copies.EXPIRED_COPY)
-    assert replies.EXPIRED.startswith(f"{NO} This has expired. ")

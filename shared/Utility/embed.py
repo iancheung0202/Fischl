@@ -14,7 +14,7 @@ from discord.ui import Button, ChannelSelect, Modal, Select, TextInput, View
 from firebase_admin import db
 
 from .panels import BACK, LIFETIME
-from .replies import EXPIRED, NO, WENT_WRONG, YES, confirm, failed, switch_off, trouble
+from .replies import NO, WENT_WRONG, YES, confirm, failed, switch_off, trouble
 
 SERVER_TEMPLATE_LIMIT = 25
 USER_TEMPLATE_LIMIT = 4
@@ -448,13 +448,11 @@ class WebhookModal(Modal):
         await interaction.response.defer()
 
 
-async def expire(view, anchor, content=None) -> None:
-    """Turns off a timed-out screen's controls where they are and says it expired; `anchor` is the newest interaction that can edit its message."""
+async def expire(view, anchor) -> None:
+    """Turns off a timed-out screen's controls where they are; `anchor` is the newest interaction that can edit its message."""
     switch_off(view)
     with contextlib.suppress(discord.HTTPException):
-        await anchor.edit_original_response(
-            content=f"{content or ''}\n\n{EXPIRED}".strip(), view=view
-        )
+        await anchor.edit_original_response(view=view)
 
 
 class EditorView(View):
@@ -491,8 +489,8 @@ class EditorView(View):
             await self.original_interaction.edit_original_response(**shown)
 
     async def on_timeout(self) -> None:
-        """Leaves the screen where it is, turned off, and says the editor expired."""
-        await expire(self, self.original_interaction, self.content())
+        """Leaves the screen where it is, turned off."""
+        await expire(self, self.original_interaction)
 
     async def ask(self, interaction: discord.Interaction, modal: Modal):
         """Shows a modal, waits for it and redraws this screen through the sent modal, the newest way to edit the message, unless the screen was left or expired meanwhile."""
@@ -919,7 +917,7 @@ class TemplateSelectView(View):
         self.anchor = None
 
     async def on_timeout(self) -> None:
-        """Leaves the menu where it is, turned off, and says it expired."""
+        """Leaves the menu where it is, turned off."""
         await expire(self, self.anchor)
 
     async def load_templates(self, bot):
@@ -985,7 +983,7 @@ class StartView(View):
             self.from_template.label = "Load from Template"
 
     async def on_timeout(self) -> None:
-        """Leaves the two buttons where they are, turned off, and says the choice expired."""
+        """Leaves the two buttons where they are, turned off."""
         await expire(self, self.anchor)
 
     @discord.ui.button(

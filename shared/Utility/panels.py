@@ -23,7 +23,6 @@ from discord.ui import (
 
 from . import pickers
 from .replies import (
-    EXPIRED,
     NO,
     NOT_YOURS,
     WENT_WRONG,
@@ -49,7 +48,8 @@ ON_DOT, OFF_DOT = YES, NO
 # What a panel with nothing to show says while its system is off.
 START = "Press **Turn On** to set it up."
 BACK = "↩️"
-PREVIOUS, NEXT = "Previous", "Next"
+# The title of the form that jumps to a page.
+JUMP = "Jump to Page"
 # The marks on the page buttons: to the first page, a page back, a page ahead, to the last page.
 FIRST_EMOJI = "<:fastbackward:1351972112696479824>"
 PREVIOUS_EMOJI = "<:backarrow:1351972111010369618>"
@@ -114,7 +114,32 @@ def written(setting: Setting) -> str:
 
 def page_of(page: int, pages: int) -> str:
     """Gives where a member is in a paged list, counting from one."""
-    return f"Page {page + 1} of {pages}"
+    return f"{page + 1} / {pages}"
+
+
+def landed(typed: str, page: int, pages: int) -> int:
+    """Gives the page a member asked to jump to, the nearest end for a number past it, or the open page when no number was typed."""
+    typed = typed.strip()
+    return max(0, min(int(typed) - 1, pages - 1)) if typed.isdecimal() else page
+
+
+def page_box(page: int, pages: int) -> TextInput:
+    """Gives the box of the form that jumps to a page, filled with the open one."""
+    return box(f"Page Number (1 to {pages})", f"{page + 1}", max_length=6)
+
+
+class Jump(Modal, title=JUMP):
+    """The form behind a list's page count: the page typed goes to `go(page, interaction)`."""
+
+    def __init__(self, page: int, pages: int, go):
+        super().__init__(timeout=LIFETIME)
+        self.page, self.pages, self.go = page, pages, go
+        self.box = page_box(page, pages)
+        self.add_item(self.box)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        """Turns to the page that was typed."""
+        await self.go(landed(self.box.value, self.page, self.pages), interaction)
 
 
 def state(on: bool) -> str:
@@ -258,7 +283,7 @@ class Panel(LayoutView):
         self._timer = asyncio.create_task(self.expire_later())
 
     async def expire_later(self) -> None:
-        """Waits out the panel's lifetime, then disables its controls and says it expired."""
+        """Waits out the panel's lifetime, then disables its controls where they are."""
         await asyncio.sleep(LIFETIME)
         self.retire()
         self.draw()
@@ -368,20 +393,30 @@ class Panel(LayoutView):
         return shown
 
     def pager(self) -> ActionRow:
-        """Gives the row that turns the pages, the same in every list: first, Previous, where the member is, Next, last."""
+        """Gives the row that turns the pages, the same in every list: first, back, where the member is, ahead, last; the middle one asks for a page to jump to."""
         last = self.pages - 1
         row = ActionRow()
-        for label, emoji, page in (
-            (None, FIRST_EMOJI, 0),
-            (PREVIOUS, PREVIOUS_EMOJI, self.page - 1),
-            (page_of(self.page, self.pages), None, self.page),
-            (NEXT, NEXT_EMOJI, self.page + 1),
-            (None, LAST_EMOJI, last),
+        for emoji, page in (
+            (FIRST_EMOJI, 0),
+            (PREVIOUS_EMOJI, self.page - 1),
+            (None, None),
+            (NEXT_EMOJI, self.page + 1),
+            (LAST_EMOJI, last),
         ):
-            made = self.button(label, functools.partial(self.turn, page), emoji=emoji)
-            made.disabled = page == self.page or not 0 <= page <= last
+            if emoji:
+                made = self.button(
+                    None, functools.partial(self.turn, page), emoji=emoji
+                )
+                made.disabled = page == self.page or not 0 <= page <= last
+            else:
+                boxes = [page_box(self.page, self.pages)]
+                made = self.form(page_of(self.page, self.pages), JUMP, boxes, self.jump)
             row.add_item(made)
         return row
+
+    async def jump(self, interaction: discord.Interaction, typed: str) -> None:
+        """Goes to the page typed in the form."""
+        await self.turn(landed(typed, self.page, self.pages), interaction)
 
     async def turn(self, page: int, interaction: discord.Interaction) -> None:
         """Goes to a page."""
@@ -400,17 +435,8 @@ class Panel(LayoutView):
             frame.add_item(item)
         self.add_item(frame)
         self.measure()
-        if not self.expired:
-            return
-        room = COMPONENT_LIMIT - len(list(self.walk_children()))
-        if room < 1:
-            texts = [
-                one for one in frame.walk_children() if isinstance(one, TextDisplay)
-            ]
-            texts[-1].content += f"\n{EXPIRED}"
-        for item in [Separator(), TextDisplay(EXPIRED)][2 - min(room, 2) :]:
-            frame.add_item(item)
-        switch_off(self)
+        if self.expired:
+            switch_off(self)
 
     def parts(self) -> list:
         """Gives the panel from top to bottom: the title with the switch, the settings in groups with their controls, the pages, and the tabs under the divider."""
@@ -487,10 +513,10 @@ class Panel(LayoutView):
         return text, packed(controls)
 
     def measure(self) -> None:
-        """Raises ValueError, for whoever writes the panel, when it would not fit one message; the expiry note takes the room there is, down to a line under the last text."""
+        """Raises ValueError, for whoever writes the panel, when it would not fit one message."""
         parts = list(self.walk_children())
         text = sum(len(one.content) for one in parts if isinstance(one, TextDisplay))
-        count, text = len(parts), text + len(EXPIRED) + 1
+        count = len(parts)
         if count > COMPONENT_LIMIT or text > TEXT_LIMIT:
             raise ValueError(
                 f"{type(self).__name__} has {count} components and {text} characters;"

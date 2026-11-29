@@ -347,8 +347,10 @@ async def test_remove_keeps_the_birthday_when_cancelled_or_left(cog, pool, press
     await set_birthday(cog, interaction())
     found = interaction()
     _, _, pressed = await asked(REMOVE, cog, found, press)
-    said = edited(pressed) if press else found.edit_original_response.await_args
-    assert "nothing was changed" in str(said)
+    if press:
+        assert "nothing was changed" in str(edited(pressed))
+    else:
+        assert list(found.edit_original_response.await_args.kwargs) == ["view"]
     assert len(await saved(pool)) == 1
 
 

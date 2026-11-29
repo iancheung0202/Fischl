@@ -17,7 +17,7 @@ import pytest
 
 from shared.Tickets import tickets as module
 from shared.Utility import panels
-from shared.Utility.replies import EXPIRED, NO, NOT_YOURS, YES
+from shared.Utility.replies import NO, NOT_YOURS, YES
 from tests import wire as wires
 from tests.conftest import ROOT
 from tests.wire import AMY, BEN, CHANNEL, EPHEMERAL, GUILD, TOP_ROLE, V2
@@ -214,7 +214,7 @@ class Server(wires.Wire):
         """Gives the labels and placeholders of a message's controls, top to bottom."""
         parts = wires.flat(self.messages[key]["components"])
         return [
-            one.get("label") or one.get("placeholder")
+            one.get("label") or one.get("placeholder") or wires.mark(one)
             for one in parts
             if one["type"] in (2, 3, 5, 6, 8)
         ]
@@ -231,7 +231,9 @@ class Server(wires.Wire):
         """Starts a press without waiting for it; `values` picks in a menu of texts, `index` chooses among controls sharing a label."""
         parts = wires.flat(self.messages[key]["components"])
         found = [
-            one for one in parts if label in (one.get("label"), one.get("placeholder"))
+            one
+            for one in parts
+            if label in (one.get("label"), one.get("placeholder"), wires.mark(one))
         ]
         one = found[index]
         data = {"custom_id": one["custom_id"], "component_type": one["type"]}
@@ -379,7 +381,7 @@ async def test_a_type_that_is_full_cannot_take_another_panel(server):
     key = await server.open()
     assert server.find(key, "Add Button Panel")["disabled"] is True
     assert not server.find(key, "Add Dropdown Panel").get("disabled")
-    assert "Page 1 of 4" in server.controls(key)
+    assert "1 / 4" in server.controls(key)
 
 
 async def test_a_panel_added_when_the_type_filled_up_meanwhile_is_refused(server):
@@ -1287,7 +1289,7 @@ async def test_a_timed_out_panel_keeps_its_controls_disabled(server, monkeypatch
     assert server.controls(key) == before != []
     parts = wires.flat(server.messages[key]["components"])
     assert all(one["disabled"] for one in parts if one["type"] in (2, 3, 5, 6, 8))
-    assert server.texts(key)[-1] == EXPIRED
+    assert "expired" not in " ".join(server.texts(key))
 
 
 async def test_a_form_sent_after_the_time_ran_out_still_saves(server, monkeypatch):
@@ -1296,7 +1298,6 @@ async def test_a_form_sent_after_the_time_ran_out_still_saves(server, monkeypatc
     await server.press(key, "Add Button Panel")
     monkeypatch.setattr(panels, "LIFETIME", 0)
     await server.press(key, "Edit")
-    assert server.texts(key)[-1] == EXPIRED
     monkeypatch.setattr(panels, "LIFETIME", 840)
     await server.submit(key, "Late")
     assert [one["name"] for one in server.stored("button").values()] == ["Late"]
@@ -1428,20 +1429,20 @@ def size(server, key):
 async def every_page(server, key) -> list:
     """Walks a panel's pages and gives the size of each."""
     sizes = [size(server, key)]
-    while "Next" in server.controls(key) and not server.find(key, "Next").get(
-        "disabled"
-    ):
-        await server.press(key, "Next")
+    while panels.NEXT_EMOJI in server.controls(key) and not server.find(
+        key, panels.NEXT_EMOJI
+    ).get("disabled"):
+        await server.press(key, panels.NEXT_EMOJI)
         sizes.append(size(server, key))
     return sizes
 
 
 async def first_page(server, key) -> None:
     """Goes back to a panel's first page."""
-    while "Previous" in server.controls(key) and not server.find(key, "Previous").get(
-        "disabled"
-    ):
-        await server.press(key, "Previous")
+    while panels.PREVIOUS_EMOJI in server.controls(key) and not server.find(
+        key, panels.PREVIOUS_EMOJI
+    ).get("disabled"):
+        await server.press(key, panels.PREVIOUS_EMOJI)
 
 
 async def manage_first(server, key, kind) -> None:
@@ -1452,7 +1453,7 @@ async def manage_first(server, key, kind) -> None:
         found = [n for n, text in enumerate(rows) if f"{kind} Panel with" in text]
         if found:
             return await server.press(key, "Edit", index=found[0])
-        await server.press(key, "Next")
+        await server.press(key, panels.NEXT_EMOJI)
 
 
 async def test_everything_fits_discord_with_the_longest_real_data(
@@ -1553,7 +1554,7 @@ async def test_a_bot_whose_command_is_not_found_names_it_in_plain_text(
     key = await server.open()
     await server.settle()
     assert server.texts(key)[0].endswith("set them up with `/ticket settings`.*")
-    assert server.texts(key)[-1] == EXPIRED
+    assert "expired" not in " ".join(server.texts(key))
     await server.open()
     assert server.client.tree.fetch_commands.await_count == 1
 

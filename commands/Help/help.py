@@ -15,7 +15,7 @@ from commands.Birthday import birthdayStore
 from commands.CoOp import coOpStore
 from commands.Sticky import stickyStore
 from utils.commands import SlashCommand
-from utils.replies import EXPIRED, NO, NOT_YOURS, YES, say, switch_off
+from utils.replies import NO, NOT_YOURS, YES, say, switch_off
 
 BLANK = "<:blank:1036792889121980426>"
 REPLY = "<:reply:1036792837821435976>"
@@ -470,14 +470,6 @@ class HelpPanel(discord.ui.View):
 
     async def on_timeout(self) -> None:
         switch_off(self)
-        for child in self.children:
-            if isinstance(child, Select):
-                child.add_option(
-                    label=EXPIRED.removeprefix(f"{NO} "),
-                    value="X",
-                    emoji=NO,
-                    default=True,
-                )
         if getattr(self, "message", None):
             with contextlib.suppress(discord.HTTPException):
                 await self.message.edit(view=self)

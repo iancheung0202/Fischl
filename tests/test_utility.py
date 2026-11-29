@@ -295,9 +295,9 @@ async def test_emotes_pages_and_buttons():
     first, back, here, forward, last = view.children
     assert [one.label for one in view.children] == [
         None,
-        "Previous",
-        "Page 1 of 3",
-        "Next",
+        None,
+        "1 / 3",
+        None,
         None,
     ]
     for button, page in [
@@ -1157,10 +1157,7 @@ async def test_database_schema_question_times_out_with_its_buttons_off(pool):
     assert sent["wait"] is True
     assert view.message is found.followup.send.return_value
     await view.on_timeout()
-    view.message.edit.assert_awaited_once_with(
-        content="<:no:1036810470860013639> This has expired. Run the command again.",
-        view=view,
-    )
+    view.message.edit.assert_awaited_once_with(view=view)
     assert [(one.label, one.disabled) for one in view.children] == [
         ("Execute", True),
         ("Cancel", True),

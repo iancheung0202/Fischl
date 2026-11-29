@@ -26,7 +26,7 @@ def interaction(done=False, user=1):
 
 def test_the_icons_and_stock_sentences_match_fischls():
     assert (replies.YES, replies.NO) == (fischl.YES, fischl.NO)
-    assert replies.NOT_YOURS == fischl.NOT_YOURS and replies.EXPIRED == fischl.EXPIRED
+    assert replies.NOT_YOURS == fischl.NOT_YOURS
     assert replies.WENT_WRONG.startswith(fischl.WENT_WRONG.split(". ")[0])
     assert "discord.gg" not in replies.WENT_WRONG
 
@@ -116,9 +116,7 @@ async def test_confirm_times_out_on_its_own_message():
     task, view = await asked(it)
     view.stop()
     assert await task is None
-    it.edit_original_response.assert_awaited_once_with(
-        content="⚠️ Delete it?\n\nCancelled, nothing was changed.", view=view
-    )
+    it.edit_original_response.assert_awaited_once_with(view=view)
     assert [(one.label, one.disabled) for one in view.children] == [
         ("Delete", True),
         ("Cancel", True),
@@ -128,9 +126,7 @@ async def test_confirm_times_out_on_its_own_message():
     task, view = await asked(it)
     view.stop()
     assert await task is None
-    question.edit.assert_awaited_once_with(
-        content="⚠️ Delete it?\n\nCancelled, nothing was changed.", view=view
-    )
+    question.edit.assert_awaited_once_with(view=view)
     assert all(one.disabled for one in view.children)
     it.edit_original_response.assert_not_called()
 

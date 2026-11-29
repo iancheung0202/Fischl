@@ -1470,10 +1470,10 @@ async def test_every_settings_page_fits_one_message_with_the_longest_real_data(
         assert all(one.disabled for one in parts if hasattr(one, "disabled"))
         panel.expired = False
     assert sizes == {
-        "Settings": (24, 523),
-        "Role Access": (17, 1161),
-        "Blacklist": (17, 633),
-        "Snippets": (18, 1178),
+        "Settings": (22, 457),
+        "Role Access": (15, 1095),
+        "Blacklist": (15, 567),
+        "Snippets": (16, 1112),
     }
 
 

@@ -111,10 +111,6 @@ def misplaced(panel) -> list:
     wrong = []
     frame = panel.children[0]
     parts = list(frame.children)
-    if getattr(parts[-1], "content", None) == panels.EXPIRED:
-        parts.pop()
-        if isinstance(parts[-1], discord.ui.Separator):
-            parts.pop()
     for at, part in enumerate(parts):
         buttons = [
             getattr(part, "accessory", None),
@@ -130,8 +126,8 @@ def misplaced(panel) -> list:
             )
             if not (part is parts[-1] and labels == ["Back"] and under):
                 wrong.append(f"Back in part {at + 1} of {len(parts)}: {labels}")
-        if panels.PREVIOUS in labels or panels.NEXT in labels:
-            marks = [str(one.emoji) for one in buttons]
+        marks = [str(one.emoji) for one in buttons]
+        if panels.PREVIOUS_EMOJI in marks and panels.FIRST_EMOJI in marks:
             gray = all(one.style is discord.ButtonStyle.secondary for one in buttons)
             emotes = [
                 panels.FIRST_EMOJI,
@@ -140,11 +136,7 @@ def misplaced(panel) -> list:
                 panels.NEXT_EMOJI,
                 panels.LAST_EMOJI,
             ]
-            if (
-                marks != emotes
-                or labels[:2] + labels[3:] != [None, panels.PREVIOUS, panels.NEXT, None]
-                or not gray
-            ):
+            if marks != emotes or labels[:2] + labels[3:] != [None] * 4 or not gray:
                 wrong.append(f"page buttons {labels} {marks}")
     return wrong
 

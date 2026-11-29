@@ -606,14 +606,7 @@ async def test_timeout_turns_off_all_but_the_links():
         False,
         True,
     ]
-    last = panel.children[-1].options[-1]
-    assert (last.label, last.value, str(last.emoji), last.default) == (
-        "This has expired. Run the command again.",
-        "X",
-        NO,
-        True,
-    )
-    assert len(panel.children[-1].options) == 11
+    assert len(panel.children[-1].options) == 10
     assert panel.is_finished()
 
 

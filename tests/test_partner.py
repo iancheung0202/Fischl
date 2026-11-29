@@ -302,7 +302,7 @@ def buttons(panel, label):
     return [
         item
         for item in panel.walk_children()
-        if isinstance(item, Button) and item.label == label
+        if isinstance(item, Button) and label in (item.label, str(item.emoji))
     ]
 
 
@@ -1862,13 +1862,13 @@ async def test_every_panel_fits_one_message_with_the_longest_real_data(server):
     }
     assert all(parts <= 40 and text <= 4000 for parts, text in largest.values())
     assert largest == {
-        "main": (27, 567),
+        "main": (25, 501),
         "groups": (36, 906),
-        "group": (14, 520),
+        "group": (12, 454),
         "partners": (36, 1786),
         "partners of a group": (39, 1253),
         "partners found": (39, 1281),
-        "posted": (16, 550),
+        "posted": (14, 484),
         "blacklist": (36, 596),
     }
 
@@ -2777,9 +2777,9 @@ async def test_find_partner_shows_the_partners_with_a_name_or_an_invite(server):
     add(server, "Other", "NEEDLEcode")
     panel = await opened(server, settings.PartnersPanel)
     assert len(buttons(panel, "Remove Partner")) < 22
-    await push(server, panel, "Next")
+    await push(server, panel, panels.NEXT_EMOJI)
     assert panel.page == 1 and not buttons(panel, "Find Partner")
-    await push(server, panel, "Previous")
+    await push(server, panel, panels.PREVIOUS_EMOJI)
     it = await push(server, panel, "Find Partner")
     form = it.response.send_modal.await_args.args[0]
     assert (form.title, [box.default for box in form.boxes]) == (

@@ -18,7 +18,7 @@ from discord.ui import (
 )
 
 from shared.Utility import panels, replies
-from shared.Utility.replies import EXPIRED, NO, NOT_YOURS, YES
+from shared.Utility.replies import NO, NOT_YOURS, YES
 from tests import wire
 from tests.pressing import AMY, BEN, GUILD, control, lost, press, typed, use
 from utils import replies as fischl
@@ -458,11 +458,12 @@ async def test_a_turn_off_that_fails_says_so_on_the_question(asked, caplog):
 async def test_the_panel_expires_by_disabling_its_controls_and_saying_so(monkeypatch):
     monkeypatch.setattr(panels, "LIFETIME", 0)
     panel, it = await opened()
+    before = texts(panel)
     edit = it.followup.send.return_value.edit
     await asyncio.sleep(0.01)
     edit.assert_awaited_once_with(view=panel)
     assert panel.expired and panel.is_finished()
-    assert texts(panel)[-1] == EXPIRED
+    assert texts(panel) == before
     assert len(controls(panel)) == 8 and all(i.disabled for i in controls(panel))
 
 
@@ -492,7 +493,7 @@ async def test_a_panel_opened_inside_another_expires_both_and_leaves_no_timer(
     assert child.expired and child.is_finished()
     assert panel.expired and panel.is_finished()
     assert inside.edit_original_response.await_args.kwargs == {"view": child}
-    assert texts(child)[-1] == EXPIRED and all(i.disabled for i in controls(child))
+    assert all(i.disabled for i in controls(child))
 
 
 async def test_back_ends_the_inner_panel_and_gives_the_first_one_its_time_again():
@@ -649,10 +650,10 @@ async def test_a_long_value_is_cut_so_the_panel_always_fits_one_message(monkeypa
     monkeypatch.setattr(Wide, "value", "d" * 2000)
     panel = await Wide.open(press())
     assert lines(panel)[5] == f"**Role:** {'d' * 299}…"
-    assert room(panel)[1] <= 4000 - len(EXPIRED)
+    assert room(panel)[1] <= 4000
     panel.retire()
     panel.draw()
-    assert room(panel) == (38, room(panel)[1]) and room(panel)[1] <= 4000
+    assert room(panel) == (36, room(panel)[1]) and room(panel)[1] <= 4000
 
 
 @pytest.mark.parametrize("count, pages, shown", [(10, 1, 10), (11, 2, 8), (17, 3, 8)])
@@ -664,13 +665,33 @@ async def test_more_settings_than_fit_are_paged(monkeypatch, count, pages, shown
     assert room(panel)[0] <= 38
     if pages == 1:
         with pytest.raises(AssertionError):
-            control(panel, "Next")
+            control(panel, panels.NEXT_EMOJI)
         return
-    assert control(panel, "Previous").disabled and not control(panel, "Next").disabled
-    assert control(panel, f"Page 1 of {pages}").disabled
+    assert (
+        control(panel, panels.PREVIOUS_EMOJI).disabled
+        and not control(panel, panels.NEXT_EMOJI).disabled
+    )
+    assert not control(panel, f"1 / {pages}").disabled
+    await use(panel, control(panel, f"1 / {pages}"), asked := press())
+    form = asked.response.send_modal.await_args.args[0]
+    assert form.title == "Jump to Page" and form.boxes[0].default == "1"
+    assert form.boxes[0].label == f"Page Number (1 to {pages})"
+    for answer, page in (
+        ("99", pages - 1),
+        ("x", pages - 1),
+        ("0", 0),
+        ("2", 1),
+        ("", 1),
+        ("1", 0),
+    ):
+        await typed(form, answer).on_submit(press())
+        assert panel.page == page
+        await use(panel, control(panel, f"{page + 1} / {pages}"), asked := press())
+        form = asked.response.send_modal.await_args.args[0]
+        assert form.boxes[0].default == f"{page + 1}"
     for _ in range(pages - 1):
-        await use(panel, control(panel, "Next"), press())
-    assert panel.page == pages - 1 and control(panel, "Next").disabled
+        await use(panel, control(panel, panels.NEXT_EMOJI), press())
+    assert panel.page == pages - 1 and control(panel, panels.NEXT_EMOJI).disabled
     assert len(named(panel)) == count - 8 * (pages - 1)
     monkeypatch.setattr(Wide, "count", 9)
     await use(panel, control(panel, "Flip"), press())
@@ -682,7 +703,7 @@ async def test_more_settings_than_fit_are_paged(monkeypatch, count, pages, shown
     monkeypatch.setattr(Wide, "count", 12)
     await panel.refresh()
     assert (panel.page, panel.pages) == (1, 2)
-    await use(panel, control(panel, "Previous"), press())
+    await use(panel, control(panel, panels.PREVIOUS_EMOJI), press())
     assert panel.page == 0
 
 
@@ -695,7 +716,7 @@ async def test_a_panel_discord_would_refuse_fails_when_it_is_drawn_not_when_it_e
     with pytest.raises(ValueError) as raised:
         await Wide.open(it)
     assert str(raised.value) == (
-        "Wide has 36 components and 5203 characters; Discord takes 40 and 4000."
+        "Wide has 36 components and 5136 characters; Discord takes 40 and 4000."
         " Show fewer or shorter settings, or move some to a second panel"
         " (docs/panels.md)."
     )
@@ -1097,13 +1118,11 @@ async def test_the_layout_expires_under_everything_with_every_control_disabled()
     panel = await laid()
     panel.retire()
     panel.draw()
-    assert lines(panel)[-6:] == [
+    assert lines(panel)[-4:] == [
         "=====",
         "[General]",
         f"[{YES} Roles]",
         "[Logs]",
-        "-----",
-        EXPIRED,
     ]
     assert all(one.disabled for one in controls(panel))
 
@@ -1158,7 +1177,7 @@ async def test_the_fullest_layout_fits_one_message_also_once_expired(
     assert panel.pages == pages
     sizes = [weighed(panel)]
     while panel.page < pages - 1:
-        await use(panel, control(panel, "Next"), press())
+        await use(panel, control(panel, panels.NEXT_EMOJI), press())
         sizes.append(weighed(panel))
     shown = lines(panel)
     assert (
@@ -1169,9 +1188,8 @@ async def test_the_fullest_layout_fits_one_message_also_once_expired(
     panel.retire()
     panel.draw()
     sizes.append(weighed(panel))
-    assert lines(panel)[-1] == EXPIRED
     assert all(parts <= 40 and text <= 4000 for parts, text in sizes)
-    assert max(sizes) == {10: (40, 3798), 11: (39, 3001), 24: (40, 3067)}[count]
+    assert max(sizes) == {10: (38, 3732), 11: (39, 3001), 24: (39, 3001)}[count]
 
 
 async def test_headings_and_notes_stay_with_their_settings_across_pages(monkeypatch):
@@ -1183,7 +1201,7 @@ async def test_headings_and_notes_stay_with_their_settings_across_pages(monkeypa
     assert (
         first.count("### " + "G" * 30) == 4 and first.count("*" + "n" * 30 + "*") == 4
     )
-    await use(panel, control(panel, "Next"), press())
+    await use(panel, control(panel, panels.NEXT_EMOJI), press())
     second = lines(panel)
     assert sum(one.startswith("**N") for one in second) == 3
     assert (
@@ -1191,9 +1209,9 @@ async def test_headings_and_notes_stay_with_their_settings_across_pages(monkeypa
     )
     assert second[-11:-6] == [
         f"[{panels.FIRST_EMOJI} None]",
-        f"[{panels.PREVIOUS_EMOJI} Previous]",
-        "[Page 2 of 2]",
-        f"[{panels.NEXT_EMOJI} Next]",
+        f"[{panels.PREVIOUS_EMOJI} None]",
+        "[2 / 2]",
+        f"[{panels.NEXT_EMOJI} None]",
         f"[{panels.LAST_EMOJI} None]",
     ]
     marks = [
@@ -1203,7 +1221,7 @@ async def test_headings_and_notes_stay_with_their_settings_across_pages(monkeypa
     ]
     assert not marks[0].disabled and marks[0].style is discord.ButtonStyle.secondary
     await use(panel, marks[0], press())
-    assert panel.page == 0 and control(panel, "Previous").disabled
+    assert panel.page == 0 and control(panel, panels.PREVIOUS_EMOJI).disabled
 
 
 def test_buttons_fill_rows_of_five_and_selects_keep_their_place():
@@ -1365,7 +1383,7 @@ async def test_a_handler_ending_while_the_refusal_is_sent_does_not_answer_twice(
 
 def pager(panel) -> list:
     """Gives the five page buttons of a panel."""
-    return control(panel, "Previous").parent.children
+    return control(panel, panels.PREVIOUS_EMOJI).parent.children
 
 
 async def test_the_page_buttons_carry_fischls_emotes_on_every_bot(monkeypatch):
@@ -1381,10 +1399,16 @@ async def test_the_page_buttons_carry_fischls_emotes_on_every_bot(monkeypatch):
         panels.NEXT_EMOJI,
         panels.LAST_EMOJI,
     ]
-    assert [one.label for one in row] == [None, "Previous", "Page 1 of 2", "Next", None]
+    assert [one.label for one in row] == [
+        None,
+        None,
+        "1 / 2",
+        None,
+        None,
+    ]
     assert all(one.style is discord.ButtonStyle.secondary for one in row)
-    await use(panel, control(panel, "Next"), press())
-    assert panel.page == 1 and control(panel, "Next").disabled
+    await use(panel, control(panel, panels.NEXT_EMOJI), press())
+    assert panel.page == 1 and control(panel, panels.NEXT_EMOJI).disabled
     panels.switch_off(panel)
     assert all(one.disabled for one in controls(panel))
 

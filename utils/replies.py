@@ -7,7 +7,6 @@ import discord
 from shared.Utility import replies as shared
 from shared.Utility.replies import (  # noqa: F401
     CANCELLED,
-    EXPIRED,
     NO,
     NOT_YOURS,
     YES,

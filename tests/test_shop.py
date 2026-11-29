@@ -361,23 +361,26 @@ async def test_the_list_holds_eight_items_a_page(store):
     pager = [one for one in controls(view) if isinstance(one, Button)][8:]
     assert [(one.label, str(one.emoji), one.disabled) for one in pager] == [
         (None, panels.FIRST_EMOJI, True),
-        ("Previous", panels.PREVIOUS_EMOJI, True),
-        ("Page 1 of 3", "None", True),
-        ("Next", panels.NEXT_EMOJI, False),
+        (None, panels.PREVIOUS_EMOJI, True),
+        ("1 / 3", "None", False),
+        (None, panels.NEXT_EMOJI, False),
         (None, panels.LAST_EMOJI, False),
     ]
     await use(view, pager[4], member())
-    assert control(view, "Page 3 of 3").disabled
+    assert not control(view, "3 / 3").disabled
     pager = [one for one in controls(view) if isinstance(one, Button)][3:]
     await use(view, pager[0], member())
-    assert control(view, "Page 1 of 3").disabled
-    await use(view, control(view, "Next"), member())
-    await use(view, control(view, "Next"), member())
-    assert control(view, "Page 3 of 3").disabled and control(view, "Next").disabled
+    assert not control(view, "1 / 3").disabled
+    await use(view, control(view, panels.NEXT_EMOJI), member())
+    await use(view, control(view, panels.NEXT_EMOJI), member())
+    assert control(view, "3 / 3") and control(view, panels.NEXT_EMOJI).disabled
     assert [label for label, *_ in buttons(view)] == ["3", "2", "1"]
-    await use(view, control(view, "Previous"), member())
-    assert control(view, "Page 2 of 3").disabled
-    assert not control(view, "Previous").disabled and not control(view, "Next").disabled
+    await use(view, control(view, panels.PREVIOUS_EMOJI), member())
+    assert not control(view, "2 / 3").disabled
+    assert (
+        not control(view, panels.PREVIOUS_EMOJI).disabled
+        and not control(view, panels.NEXT_EMOJI).disabled
+    )
 
 
 @pytest.mark.parametrize(
@@ -541,7 +544,7 @@ async def test_an_expired_shop_keeps_every_control_turned_off(store):
     assert labels(view) == live[0] and len(live[0]) == 16
     assert all(one.disabled for one in controls(view))
     assert live[1][-1] == "*Sorted by Cost in Descending order*"
-    assert texts(view) == [*live[1][:-1], f"{live[1][-1]}\n{replies.EXPIRED}"]
+    assert texts(view) == live[1]
     assert measured(view)[0] == live[2][0] == 40
     json.dumps(view.to_components())
 
@@ -550,10 +553,9 @@ async def test_an_expired_empty_shop_says_so_under_its_text(store):
     view, it = await opened(store, admin=True)
     view.retire()
     view.draw()
-    assert texts(view)[-2:] == [
-        "### This Shop Is Empty\nAdd the first item with **Edit Shop**.",
-        replies.EXPIRED,
-    ]
+    assert texts(view)[-1] == (
+        "### This Shop Is Empty\nAdd the first item with **Edit Shop**."
+    )
     assert [(one.label, one.disabled) for one in controls(view)] == [
         ("Edit Shop", True)
     ]
@@ -685,7 +687,7 @@ async def test_many_items_are_paged(store):
         store.add(f"Item {number:02}")
     panel, it = await editing(store)
     assert panel.pages == 4
-    assert control(panel, "Page 1 of 4").disabled
+    assert not control(panel, "1 / 4").disabled
 
 
 async def test_adding_an_item_stores_it_whole_and_opens_it(store):
@@ -1082,9 +1084,9 @@ async def test_the_pages_sit_over_the_heavy_line_and_the_rest_under_it(store):
     ]
     assert [one.label for one in frame.children[at - 1].children] == [
         None,
-        "Previous",
-        "Page 1 of 3",
-        "Next",
+        None,
+        "1 / 3",
+        None,
         None,
     ]
 

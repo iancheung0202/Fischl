@@ -6,9 +6,9 @@ from discord.ui import View
 
 from shared.Utility.panels import FIRST_EMOJI as SUPER_PREV_EMOJI
 from shared.Utility.panels import LAST_EMOJI as SUPER_NEXT_EMOJI
-from shared.Utility.panels import NEXT, NEXT_EMOJI, PREVIOUS
+from shared.Utility.panels import NEXT_EMOJI
 from shared.Utility.panels import PREVIOUS_EMOJI as PREV_EMOJI
-from shared.Utility.panels import page_of, switch_off
+from shared.Utility.panels import Jump, page_of, switch_off
 from utils.replies import NOT_YOURS
 
 
@@ -71,19 +71,28 @@ class BasePaginationView(View):
     ) -> None:
         await self.show(interaction, 0)
 
-    @discord.ui.button(label=PREVIOUS, emoji=PREV_EMOJI, custom_id="prev")
+    @discord.ui.button(emoji=PREV_EMOJI, custom_id="prev")
     async def prev_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
         await self.show(interaction, self.page - 1)
 
-    @discord.ui.button(custom_id="here", disabled=True)
+    @discord.ui.button(custom_id="here")
     async def here_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
-        """Only shows the page; it cannot be pressed."""
+        """Asks for a page to jump to."""
+        await interaction.response.send_modal(
+            Jump(self.page, len(self.pages), self.jump)
+        )
 
-    @discord.ui.button(label=NEXT, emoji=NEXT_EMOJI, custom_id="next")
+    async def jump(self, page: int, interaction: discord.Interaction) -> None:
+        """Turns to the page typed in the form, unless the buttons have timed out since."""
+        if self.is_finished():
+            return await interaction.response.defer()
+        await self.show(interaction, page)
+
+    @discord.ui.button(emoji=NEXT_EMOJI, custom_id="next")
     async def next_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:

@@ -151,6 +151,12 @@ def check_modal(data) -> None:
         assert len(one.get("placeholder") or "") <= 100, "a placeholder is over 100"
 
 
+def mark(one: dict) -> str:
+    """Gives a control's custom emote the way the code writes it, or nothing without one."""
+    emoji = one.get("emoji") or {}
+    return f"<:{emoji['name']}:{emoji['id']}>" if emoji.get("id") else ""
+
+
 class Wire:
     """A client whose requests are recorded instead of sent; `press` and `submit` act as Discord."""
 
@@ -333,7 +339,7 @@ class Wire:
                     yield one["accessory"]
 
         for one in walk(self.messages[message]["components"]):
-            if label in (one.get("label"), one.get("placeholder")):
+            if label in (one.get("label"), one.get("placeholder"), mark(one)):
                 return one
         raise AssertionError(f"no control {label!r} on message {message}")
 

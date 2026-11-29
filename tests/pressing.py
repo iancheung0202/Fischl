@@ -50,7 +50,8 @@ async def use(view, item, it):
 def control(view, label):
     """Gives the button with this label, or the select with this placeholder."""
     for item in view.walk_children():
-        if label in (getattr(item, "label", None), getattr(item, "placeholder", None)):
+        names = [getattr(item, name, None) for name in ("label", "placeholder")]
+        if label in names or label == str(getattr(item, "emoji", None)):
             return item
     raise AssertionError(f"no control {label!r}")
 

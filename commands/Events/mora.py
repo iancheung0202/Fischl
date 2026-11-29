@@ -109,7 +109,7 @@ from commands.Events.shop import is_role
 from commands.Events.trackData import get_current_track, is_elite_active
 from shared.Utility import panels
 from utils.commands import HOME, SlashCommand
-from utils.replies import CANCELLED, EXPIRED, NOT_YOURS, WENT_WRONG, Confirm, log, say
+from utils.replies import CANCELLED, NOT_YOURS, WENT_WRONG, Confirm, log, say
 
 FIXSTREAK_OWNER_ID = 692254240290242601
 STREAK_RESTORE_COST_PER_DAY = 10000
@@ -133,7 +133,7 @@ TABS = {
 # The pages inside a page, by the page: the state and the name of each choice of its menu.
 SUBS = {
     "home": {
-        "home": "Profile",
+        "home": "Overview",
         "items": "Items",
         "milestones": "Milestones",
         "sigils": SIGIL_CURRENCY_NAME,
@@ -962,8 +962,6 @@ class MoraView(LayoutView):
         self.state = state
         self.clear_items()
         rows = [self.tabs(), self.extras()]
-        if self.pages > 1:
-            rows.append(self.pager())
         control = await self.control(interaction.client.pool)
         if control:
             rows.append(ActionRow(control))
@@ -992,32 +990,53 @@ class MoraView(LayoutView):
         return row
 
     def extras(self) -> ActionRow:
-        """Gives the second row: the two links."""
+        """Gives the second row: the two links, then the buttons that turn the pages of a long list."""
         row = ActionRow(profile_link_button())
         elite = ThanksEliteTrack() if self.look["elite"] else PurchaseEliteTrack()
         self.elite_id = elite.custom_id
         row.add_item(elite)
+        if self.pages > 1:
+            for button in self.pager():
+                row.add_item(button)
         return row
 
-    def pager(self) -> ActionRow:
-        """Gives the row that turns the pages of a long list, the five buttons every list has."""
+    def pager(self) -> list:
+        """Gives the buttons that turn the pages of a long list: back, where the member is, ahead; the middle one asks for a page to jump to."""
         last = self.pages - 1
         steps = (
-            (panels.FIRST_EMOJI, None, "first", 0),
-            (panels.PREVIOUS_EMOJI, panels.PREVIOUS, "prev", self.page - 1),
-            (None, panels.page_of(self.page, self.pages), "page", self.page),
-            (panels.NEXT_EMOJI, panels.NEXT, "next", self.page + 1),
-            (panels.LAST_EMOJI, None, "last", last),
+            (panels.PREVIOUS_EMOJI, "prev", self.page - 1),
+            (None, "page", None),
+            (panels.NEXT_EMOJI, "next", self.page + 1),
         )
-        row = ActionRow()
-        for emoji, label, name, page in steps:
-            off = page == self.page or not 0 <= page <= last
-            button = Button(
-                emoji=emoji, label=label, custom_id=f"mora:{name}", disabled=off
-            )
-            button.callback = functools.partial(self.leaf, page)
-            row.add_item(button)
-        return row
+        buttons = []
+        for emoji, name, page in steps:
+            if emoji:
+                button = Button(
+                    emoji=emoji,
+                    custom_id=f"mora:{name}",
+                    disabled=not 0 <= page <= last,
+                )
+                button.callback = functools.partial(self.leaf, page)
+            else:
+                button = Button(
+                    label=panels.page_of(self.page, self.pages),
+                    custom_id=f"mora:{name}",
+                )
+                button.callback = self.jump
+            buttons.append(button)
+        return buttons
+
+    async def jump(self, interaction: discord.Interaction):
+        """Asks for a page of the long list to jump to."""
+        await interaction.response.send_modal(
+            panels.Jump(self.page, self.pages, self.land)
+        )
+
+    async def land(self, page: int, interaction: discord.Interaction):
+        """Shows the page typed in the form, unless the pages have timed out since."""
+        if self.closed:
+            return await interaction.response.defer()
+        await self.leaf(page, interaction)
 
     async def control(self, pool):
         """Gives the open page's menu: the pages inside Profile and Track, the days to restore on Stats, upgrades on Kingdom, switches on Settings, greyed out for someone looking at another member; or None."""
@@ -1176,12 +1195,11 @@ class MoraView(LayoutView):
         self._timer = asyncio.create_task(self.close_later())
 
     async def close_later(self) -> None:
-        """Waits out the lifetime, then switches every control off and names the command that opens the pages again."""
+        """Waits out the lifetime, then switches every control off."""
         await asyncio.sleep(LIFETIME)
         self.closed = True
         self.stop()
         panels.switch_off(self)
-        self.children[0].add_item(TextDisplay(EXPIRED))
         with contextlib.suppress(discord.HTTPException):
             await self._edit(view=self)
 

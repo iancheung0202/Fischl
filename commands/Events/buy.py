@@ -57,7 +57,6 @@ NOT_CHARGED = (
     f"you were not charged. Please try again; if it keeps happening, tell us in the [support server]({SUPPORT})."
 )
 UNPOSTED = f"{YES} Your purchase went through. I couldn't post the receipt in this channel, so here it is."
-UNANSWERED = f"{NO} This timed out, so nothing was bought. Press the price again or run {SlashCommand('buy')} to try again."
 log = logging.getLogger("fischl")
 
 
@@ -501,7 +500,7 @@ async def ask(interaction, offer: Offer):
             )
         else:
             view.yes.disabled = view.no.disabled = True
-            await asked.edit(content=UNANSWERED, view=view)
+            await asked.edit(view=view)
     return None
 
 

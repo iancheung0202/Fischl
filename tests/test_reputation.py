@@ -7,6 +7,7 @@ import pytest
 from commands.CoOp import coOpSettings, coOpStore, coOpSystem
 from commands.CoOp import reputationStore as store
 from commands.CoOp import reputationSystem
+from shared.Utility import panels
 from tests.pressing import AMY, BEN, control, press, typed, use
 from tests.test_coop import (  # noqa: F401
     admin,
@@ -512,12 +513,12 @@ async def test_many_rewards_are_shown_in_pages(pool):
     shown = body(panel)
     assert shown[3:7] == [*limit("7 rep points"), *ADD][:4]
     assert "**6:**" in shown[-7] and shown[-4:-1] == [
-        "[Previous]",
-        "[Page 1 of 4]",
-        "[Next]",
+        "[None]",
+        "[1 / 4]",
+        "[None]",
     ]
     for _ in range(3):
-        await use(panel, control(panel, "Next"), admin(pool, it.guild))
+        await use(panel, control(panel, panels.NEXT_EMOJI), admin(pool, it.guild))
     assert "**30:**" in body(panel)[-7]
     pressed = answering(admin(pool, it.guild))
     await use(panel, control(panel, "Remove Reward"), pressed)

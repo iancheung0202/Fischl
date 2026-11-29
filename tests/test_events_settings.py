@@ -848,7 +848,7 @@ async def test_an_expired_panel_says_so_and_a_late_form_opens_it_where_it_was(
     form = typed(it.response.send_modal.await_args.args[0], "", "70")
     panel.retire()
     panel.draw()
-    assert look(panel)[-1] == replies.EXPIRED
+    assert "expired" not in " ".join(look(panel))
     assert all(
         item.disabled for item in panel.walk_children() if hasattr(item, "disabled")
     )
@@ -951,10 +951,10 @@ async def test_every_page_fits_one_message_with_the_longest_real_data(server):
 
     assert all(count <= 40 and text <= 4000 for count, text in sizes.values())
     assert sizes == {
-        "minigames": (22, 300),
-        "chests": (25, 1609),
-        "sigils": (21, 735),
-        "boost": (12, 232),
+        "minigames": (20, 234),
+        "chests": (23, 1543),
+        "sigils": (19, 669),
+        "boost": (10, 166),
     }
 
 

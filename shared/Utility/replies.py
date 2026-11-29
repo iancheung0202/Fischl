@@ -12,7 +12,6 @@ YES = "<:yes:1036811164891480194>"
 NO = "<:no:1036810470860013639>"
 
 NOT_YOURS = f"{NO} This isn't yours to use. Run the command yourself to get your own."
-EXPIRED = f"{NO} This has expired. Run the command again."
 WENT_WRONG = f"{NO} Something went wrong on our side. Please try again in a moment."
 CANCELLED = "Cancelled, nothing was changed."
 
@@ -151,7 +150,7 @@ async def confirm(
             await view.interaction.response.edit_message(content=CANCELLED, view=None)
         else:
             switch_off(view)
-            await edit(content=f"{text}\n\n{CANCELLED}", view=view)
+            await edit(view=view)
     except discord.HTTPException:
         pass
     return None

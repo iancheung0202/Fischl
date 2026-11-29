@@ -54,9 +54,9 @@ def row(page, first, last):
     """Gives the five buttons on a page of three, with the ends turned off as told."""
     return [
         (None, first),
-        ("Previous", first),
-        (f"Page {page} of 3", True),
-        ("Next", last),
+        (None, first),
+        (f"{page} / 3", False),
+        (None, last),
         (None, last),
     ]
 
@@ -85,8 +85,31 @@ async def test_the_pager_is_the_shared_five_and_stops_at_either_end():
     assert shown(view) == row(3, False, True)
     await view.prev_button.callback(press)
     assert press.response.edit_message.call_args.kwargs["embed"] is embeds[1]
+    press.response.send_modal = AsyncMock()
     await view.here_button.callback(press)
-    assert view.page == 1
+    form = press.response.send_modal.await_args.args[0]
+    assert (form.title, form.box.default, view.page) == ("Jump to Page", "2", 1)
+    for typed, page in (
+        ("3", 2),
+        (" 1 ", 0),
+        ("99", 2),
+        ("0", 0),
+        ("two", 0),
+        ("", 0),
+        ("3", 2),
+    ):
+        form.box._value = typed
+        await form.on_submit(press)
+        assert view.page == page
+        form = panels.Jump(view.page, 3, view.jump)
+    view.stop()
+    press.response.defer = AsyncMock()
+    form.box._value = "1"
+    await form.on_submit(press)
+    assert view.page == 2 and press.response.defer.await_count == 1
+    view = BasePaginationView(embeds)
+    view.page = 1
+    view._update_button_states()
     await view.super_prev_button.callback(press)
     assert shown(view) == row(1, True, False)
     for _ in range(3):

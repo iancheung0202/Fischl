@@ -827,15 +827,22 @@ async def test_more_channels_than_fit_are_paged(panel_env):
     assert [line.split(":**")[0] for line in texts(panel)[3:]] == [
         f"**<#{1000 + n}>" for n in range(7)
     ]
-    assert labels(panel) == ["Turn Off", None, "Previous", "Page 1 of 2", "Next", None]
-    await use(panel, control(panel, "Next"), member(env))
+    assert labels(panel) == [
+        "Turn Off",
+        None,
+        None,
+        "1 / 2",
+        None,
+        None,
+    ]
+    await use(panel, control(panel, panels.NEXT_EMOJI), member(env))
     assert [line.split(":**")[0] for line in texts(panel)[2:]] == [
         f"**<#{1000 + n}>" for n in range(7, 12)
     ]
     await choose(env, panel, "edit", index=4, it=(it := member(env)))
     screen, _ = designing(env, it)
     assert screen.editor.message_content.startswith("text 11 ")
-    assert labels(panel)[3] == "Page 2 of 2"
+    assert labels(panel)[3] == "2 / 2"
 
 
 async def test_ten_settings_with_the_longest_lines_fit_one_message(panel_env):
@@ -846,7 +853,7 @@ async def test_ten_settings_with_the_longest_lines_fit_one_message(panel_env):
         await store.add(env.pool, place.id, n + 1, "w" * 2000)
         await store.add(env.pool, place.id, n + 100, "w" * 2000)
     panel = await opened(env)
-    assert len(menus(panel)) == 9 and "Previous" not in labels(panel)
+    assert len(menus(panel)) == 9 and None not in labels(panel)
     assert len(panel.to_components()) == 1
 
 

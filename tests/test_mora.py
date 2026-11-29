@@ -946,7 +946,7 @@ async def test_mora_of_a_new_member_opens_on_the_profile_card(game):
     ]
     menu = find(view, "mora:sub")
     assert [(o.label, o.value, o.default) for o in menu.options] == [
-        ("Profile", "home", True),
+        ("Overview", "home", True),
         ("Items", "items", False),
         ("Milestones", "milestones", False),
         (config.SIGIL_CURRENCY_NAME, "sigils", False),
@@ -1302,33 +1302,34 @@ async def test_track_page_has_the_tier_card_the_quests_card_and_every_tier(game)
     # It opens on the page of the member's tier, between a first and a last page.
     assert view.page == (reached - 1) // (mora.LIST_ROWS - 1) and view.pages == 3
     assert labels(view)[1:] == [
-        LINKS,
-        ["mora:first", "Previous", f"Page {view.page + 1} of 3", "Next", "mora:last"],
+        [*LINKS, "mora:prev", f"{view.page + 1} / 3", "mora:next"],
     ]
     pager = view.children[0].children[-2]
     assert isinstance(view.children[0].children[-1].children[0], discord.ui.Select)
-    assert [(str(one.emoji), one.style) for one in pager.children] == [
+    assert [(str(one.emoji), one.style) for one in pager.children[2:]] == [
         (mark, discord.ButtonStyle.secondary)
-        for mark in (
-            panels.FIRST_EMOJI,
-            panels.PREVIOUS_EMOJI,
-            "None",
-            panels.NEXT_EMOJI,
-            panels.LAST_EMOJI,
-        )
+        for mark in (panels.PREVIOUS_EMOJI, "None", panels.NEXT_EMOJI)
     ]
-    assert find(view, "mora:page").disabled
-    await press(game, view, "mora:last")
-    assert view.page == 2
-    assert find(view, "mora:next").disabled and find(view, "mora:last").disabled
-    await press(game, view, "mora:first")
-    assert view.page == 0
-    assert find(view, "mora:prev").disabled and find(view, "mora:first").disabled
+    assert not find(view, "mora:page").disabled
+    for answer, page in (("3", 2), ("9", 2), ("x", 2), ("1", 0)):
+        asked = await press(game, view, "mora:page")
+        assert asked.modals[0].title == "Jump to Page"
+        assert asked.modals[0].box.default == f"{view.page + 1}"
+        asked.modals[0].box._value = answer
+        await asked.modals[0].on_submit(Sent(game, game.me, "mora:page"))
+        assert view.page == page
+        assert find(view, "mora:next").disabled is (page == 2)
+        assert find(view, "mora:prev").disabled is (page == 0)
+    form, view.closed = panels.Jump(0, 3, view.land), True
+    form.box._value = "3"
+    await form.on_submit(late := Sent(game, game.me, "mora:page"))
+    assert view.page == 0 and late.edits == []
+    view.closed = False
     await press(game, view, "mora:next")
     while not find(view, "mora:prev").disabled:
         sent = await press(game, view, "mora:prev")
         assert sent.deferred == {} and sent.edits[0]["view"] is view
-    assert view.page == 0 and labels(view)[2][2] == "Page 1 of 3"
+    assert view.page == 0 and labels(view)[1][3] == "1 / 3"
     assert rows(game)[0] == ("Free", None)
     assert drawn(game, "draw_list")["rows"][0]["middle"] == "Elite"
     seen = []
@@ -1476,7 +1477,7 @@ async def test_pages_left_alone_keep_their_controls_switched_off_and_name_the_co
     assert list(sent.edits[-1]) == ["view"]  # the picture attached stays
     left = sent.edits[-1]["view"]
     assert pictures(left) == ["attachment://domain1.png"]
-    assert notice(left) == [replies.EXPIRED]
+    assert notice(left) == []
     assert labels(left) == before
     controls = [
         item

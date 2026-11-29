@@ -1148,7 +1148,7 @@ async def test_a_timeout_stores_nothing_turns_the_controls_off_and_names_the_com
     before = dict(world.cosmetics)
     live = (texts(wire, key), labels(wire, key), wire.messages[key]["attachments"])
     await asyncio.sleep(0.2)
-    assert texts(wire, key) == live[0] + [replies.EXPIRED]
+    assert texts(wire, key) == live[0]
     assert labels(wire, key) == live[1] and live[1]
     controls = wires.flat(wire.messages[key]["components"])
     assert all(one["disabled"] for one in controls if "custom_id" in one)
@@ -1296,14 +1296,12 @@ async def test_the_fullest_panel_fits_discord(wire, cog, world):
         menu = wire.find(key, placeholder)["options"]
         assert len(menu) == 25 and menu[-1]["label"] == "More Choices"
         assert all(len(one["label"]) <= 100 for one in menu)
-    assert (
-        wire.find(key, "Choose a frame")["options"][-1]["description"] == "Page 1 of 3"
-    )
+    assert wire.find(key, "Choose a frame")["options"][-1]["description"] == "1 / 3"
     await choose(wire, key, "Choose a frame", "more")
     await choose(wire, key, "Choose a frame", "more")
     assert len(world.cards) == 1
     last = wire.find(key, "Choose a frame")["options"]
-    assert len(last) == 13 and last[-1]["description"] == "Page 3 of 3"
+    assert len(last) == 13 and last[-1]["description"] == "3 / 3"
     assert last[-2]["default"] is True
     await choose(wire, key, "Choose a frame", last[0]["value"])
     assert world.cards[-1][1]["profile_frame"] == f"48{'F' * 120}.png"

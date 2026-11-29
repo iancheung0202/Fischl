@@ -27,7 +27,7 @@ from shared.Utility.designer import (
     FieldsScreen,
     LinksScreen,
 )
-from shared.Utility.replies import CANCELLED, EXPIRED, NO, NOT_YOURS, YES
+from shared.Utility.replies import CANCELLED, NO, NOT_YOURS, YES
 from tests.pressing import AMY, BEN, GUILD, control, lost, press, typed, use
 from tests.test_coop import legacy_panel
 
@@ -1055,7 +1055,7 @@ async def test_the_designer_expires_through_the_newest_answer_that_redrew_it(
     await asyncio.sleep(0.1)
     sent = turn.edit_original_response.await_args.kwargs
     turn.edit_original_response.assert_awaited_once()
-    assert sent["view"] is fields and sent["content"] == EXPIRED
+    assert sent["view"] is fields and not sent["content"]
     assert len(sent["embeds"]) == 2 and len(fields.children) > 1
     assert all(item.disabled for item in fields.children)
     it.edit_original_response.assert_not_awaited()
@@ -1075,7 +1075,7 @@ async def test_presses_that_do_not_redraw_do_not_put_the_expiry_off(monkeypatch)
     await asyncio.sleep(0.06)
     it.edit_original_response.assert_awaited_once()
     sent = it.edit_original_response.await_args.kwargs
-    assert sent["view"] is screen and sent["content"] == EXPIRED
+    assert sent["view"] is screen and not sent["content"]
     assert all(item.disabled for item in screen.children)
     opening.edit_original_response.assert_not_awaited()
     refused.edit_original_response.assert_not_awaited()

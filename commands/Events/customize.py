@@ -42,7 +42,7 @@ from commands.Events.quests import update_quest
 from commands.Events.trackData import is_elite_active
 from shared.Utility import panels
 from utils.commands import SlashCommand
-from utils.replies import CANCELLED, EXPIRED, NO, WENT_WRONG, YES, say
+from utils.replies import CANCELLED, NO, WENT_WRONG, YES, say
 
 CARD_SIZE = (720, 256)
 # The numbers a preview card shows in place of the member's own.
@@ -439,7 +439,7 @@ class CustomizePanel(panels.Panel):
             for place, (value, label, note) in enumerate(shown)
         ]
         if pages > 1:
-            note = f"Page {page + 1} of {pages}"
+            note = panels.page_of(page, pages)
             options.append(
                 discord.SelectOption(label="More Choices", value=MORE, description=note)
             )
@@ -589,10 +589,8 @@ class CustomizePanel(panels.Panel):
         frame.add_item(ActionRow(save, self.button("Cancel", self.cancel)))
         self.add_item(frame)
         self.measure()
-        if not self.timed_out:
-            return
-        frame.add_item(TextDisplay(EXPIRED))
-        panels.switch_off(self)
+        if self.timed_out:
+            panels.switch_off(self)
 
     async def show(self, interaction: discord.Interaction) -> None:
         """Sends the panel as a message only the member sees."""

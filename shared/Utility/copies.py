@@ -6,15 +6,13 @@ import logging
 import re
 
 import discord
-from discord.ui import Button, LayoutView, TextDisplay
+from discord.ui import Button
 
 from .replies import NO, WENT_WRONG, say
 
 # Seconds a copy stays usable; Discord lets its message be edited for 900.
 LIFETIME = 840
-CONTENT_LIMIT = 2000
 COPY_ID = re.compile(r"copy:(?P<name>[\w-]+)")
-EXPIRED_COPY = f"{NO} This has expired. Press the button again for a new one."
 GONE = f"{NO} This button no longer works. Run the command again."
 
 log = logging.getLogger("shared")
@@ -42,26 +40,18 @@ async def send(interaction: discord.Interaction, **message) -> None:
     sent = await interaction.followup.send(**message, ephemeral=True, wait=True)
     view = message.get("view")
     if view:
-        view.copy_timer = asyncio.create_task(expire(view, sent, interaction.followup))
+        view.copy_timer = asyncio.create_task(expire(view, sent))
 
 
-async def expire(view, sent, followup) -> None:
-    """Waits out a copy's lifetime, then disables its controls and says it expired under what the copy shows by then."""
+async def expire(view, sent) -> None:
+    """Waits out a copy's lifetime, then disables its controls where they are."""
     await asyncio.sleep(LIFETIME)
     view.stop()
     for item in view.walk_children():
         if hasattr(item, "disabled"):
             item.disabled = True
     with contextlib.suppress(discord.HTTPException):
-        if isinstance(view, LayoutView):
-            with contextlib.suppress(ValueError):
-                view.add_item(TextDisplay(EXPIRED_COPY))
-            return await sent.edit(view=view)
-        shown = await followup.fetch_message(sent.id)
-        content = f"{shown.content}\n\n{EXPIRED_COPY}".strip()
-        if len(content) > CONTENT_LIMIT:
-            return await sent.edit(view=view)
-        await sent.edit(content=content, view=view)
+        await sent.edit(view=view)
 
 
 class CopyButton(Button):

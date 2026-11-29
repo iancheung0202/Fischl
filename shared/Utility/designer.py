@@ -15,7 +15,7 @@ from discord.ui import Button, Modal, Select, TextInput
 
 from . import embed as editing
 from . import pickers
-from .replies import CANCELLED, EXPIRED, NO, NOT_YOURS, WENT_WRONG, YES, say, switch_off
+from .replies import CANCELLED, NO, NOT_YOURS, WENT_WRONG, YES, say, switch_off
 
 # Seconds a screen waits for a press; Discord lets its message be edited for 900.
 LIFETIME = 840
@@ -339,7 +339,7 @@ class Draft(editing.EmbedEditor):
             self.timer.cancel()
 
     async def expire_later(self) -> None:
-        """Waits while the newest way to edit the message still works, then disables the screen's controls and says the designer expired under the preview."""
+        """Waits while the newest way to edit the message still works, then disables the screen's controls under the preview."""
         await asyncio.sleep(LIFETIME)
         screen = self.screen
         if screen is None:
@@ -347,8 +347,6 @@ class Draft(editing.EmbedEditor):
         shown = screen.shown()
         self.end()
         switch_off(screen)
-        kept = (shown["content"] or "")[: CONTENT_LIMIT - len(EXPIRED) - 2]
-        shown["content"] = f"{kept}\n\n{EXPIRED}".strip()
         with contextlib.suppress(discord.HTTPException):
             await self.anchor.edit_original_response(**shown)
 

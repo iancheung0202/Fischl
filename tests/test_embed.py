@@ -851,7 +851,7 @@ async def test_a_timed_out_screen_keeps_its_controls_turned_off():
     await view.on_timeout()
     start.edit_original_response.assert_not_awaited()
     shown = it.edit_original_response.call_args.kwargs
-    assert shown["view"] is view and shown["content"].endswith(module.EXPIRED)
+    assert shown == {"view": view}
     assert len(view.children) == count
     assert all(child.disabled for child in view.children if not child.url)
 
@@ -859,7 +859,7 @@ async def test_a_timed_out_screen_keeps_its_controls_turned_off():
     first.anchor = press()
     await first.on_timeout()
     shown = first.anchor.edit_original_response.call_args.kwargs
-    assert shown == {"content": module.EXPIRED, "view": first}
+    assert shown == {"view": first}
     assert [child.disabled for child in first.children] == [True, True]
 
 
@@ -940,5 +940,5 @@ async def test_a_sent_modal_redraws_through_itself_as_the_newest_interaction(
     assert shown["view"] is view and shown["embed"].title == "Hello"
     assert edits(start, it) == 0 and view.original_interaction is sent
     await lapse(view)
-    assert sent.edit_original_response.call_args.kwargs["content"] == module.EXPIRED
+    assert sent.edit_original_response.call_args.kwargs == {"view": view}
     assert edits(start, it) == 0

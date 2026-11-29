@@ -14,7 +14,7 @@ Every reply a member or admin reads follows these rules, so the bot sounds like 
 - **Success:** `{YES} Sentence.` or an embed titled in Title Case ("Ticket Closed", "Birthday Wishes Enabled").
 - **Refusal or bad input:** `{NO} What is wrong, and how to fix it.` Always private.
 - **Not yet set up:** `{NO} <System> isn't set up in this server yet. An admin can turn it on with </command>.`
-- **Someone else's buttons:** `NOT_YOURS`. **Old buttons:** `EXPIRED`. **Our fault:** `WENT_WRONG`.
+- **Someone else's buttons:** `NOT_YOURS`. **Timed-out buttons:** disabled in place, no text added. **Our fault:** `WENT_WRONG`.
 - **Waiting times:** Discord's live time through `soon(seconds)`, never "12.53 seconds".
 - **Anything that deletes data** (disable a system, remove a group): ask first with `confirm()`, naming exactly what is deleted.
 - **Icons:** only `YES` and `NO` for outcome. No `✅ ❌ :x: :white_check_mark:` for outcome. `⚠️` only on a confirm question. Decorative emoji in titles are fine.

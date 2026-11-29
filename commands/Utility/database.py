@@ -7,7 +7,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from utils.commands import HOME
-from utils.replies import EXPIRED, NO, NOT_YOURS, YES, switch_off
+from utils.replies import NO, NOT_YOURS, YES, switch_off
 
 OWNER = 692254240290242601
 SYNTAX_HELP = (
@@ -179,10 +179,10 @@ class ConfirmView(discord.ui.View):
         self.message = None
 
     async def on_timeout(self) -> None:
-        """Leaves the two buttons where they are, turned off, and says the question expired."""
+        """Leaves the two buttons where they are, turned off."""
         switch_off(self)
         with contextlib.suppress(discord.HTTPException):
-            await self.message.edit(content=EXPIRED, view=self)
+            await self.message.edit(view=self)
 
     async def refused(self, interaction):
         """Turns away anyone but the member who ran the command."""

@@ -685,9 +685,7 @@ async def test_a_question_left_alone_keeps_its_buttons_turned_off(shop, monkeypa
     view = it.followup.send.await_args.kwargs["view"]
     view.stop()
     assert await task is False
-    it.followup.send.return_value.edit.assert_awaited_once_with(
-        content=buy.UNANSWERED, view=view
-    )
+    it.followup.send.return_value.edit.assert_awaited_once_with(view=view)
     assert [(one.label, one.disabled) for one in view.children] == [
         ("Buy Item", True),
         ("Cancel", True),

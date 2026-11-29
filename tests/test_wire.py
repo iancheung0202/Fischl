@@ -235,7 +235,7 @@ async def test_an_expired_panel_is_redrawn_disabled(wire, monkeypatch):
     await wire.settle()
     assert wire.sent(mark) == [ACKNOWLEDGE, REDRAW, REDRAW]
     frame = wire.messages[wire.panel]["components"][0]["components"]
-    assert frame[-1]["content"] == f"{NO} This has expired. Run the command again."
+    assert "expired" not in str(frame)
     assert wire.find(wire.panel, "Turn Off")["disabled"] is True
     assert wire.find(wire.panel, "Select a role")["disabled"] is True
     assert await step(wire, wire.panel, "Turn Off") == []
@@ -381,9 +381,9 @@ async def test_expiring_a_copy_keeps_the_text_the_copy_shows_by_then(wire, monke
     key = wire.originals[it.token]
     wire.messages[key]["content"] = "page 2"
     await wire.settle()
-    assert wire.messages[key]["content"] == f"page 2\n\n{copies.EXPIRED_COPY}"
+    assert wire.messages[key]["content"] == "page 2"
     assert wire.find(key, "Next")["disabled"] is True
-    assert [method for method, _, _ in wire.requests[-2:]] == ["GET", "PATCH"]
+    assert wire.requests[-1][0] == "PATCH"
 
 
 async def test_a_closed_panel_is_released(wire):
@@ -417,24 +417,20 @@ async def test_a_panel_fits_discord_open_and_expired_whatever_its_settings(
     """Review A, should-fix 2 and 3: 11 settings opened and then broke at expiry; long values broke at open."""
     monkeypatch.setattr(panels, "LIFETIME", 0.05)
     panel, key = await many(wire, count, "d" * 2000)
-    assert size(wire, key)[0] <= 38 and size(wire, key)[1] <= 4000 - len(
-        replies_expired()
-    )
-    while wire.find(key, "Next" if count > 10 else "Turn Off")["disabled"] is False:
+    assert size(wire, key)[0] <= 40 and size(wire, key)[1] <= 4000
+    while (
+        wire.find(key, panels.NEXT_EMOJI if count > 10 else "Turn Off")["disabled"]
+        is False
+    ):
         if count <= 10:
             break
-        await wire.press(key, "Next")
+        await wire.press(key, panels.NEXT_EMOJI)
         assert size(wire, key)[0] <= 38
     await asyncio.sleep(0.1)
     await wire.settle()
     parts, text = size(wire, key)
     assert panel.expired and parts <= 40 and text <= 4000
     assert wire.find(key, "Turn Off")["disabled"] is True
-
-
-def replies_expired() -> str:
-    """Gives the note an expired panel ends with."""
-    return panels.EXPIRED
 
 
 async def test_more_than_ten_settings_are_shown_in_pages(wire):
@@ -445,22 +441,24 @@ async def test_more_than_ten_settings_are_shown_in_pages(wire):
         if one["type"] == 10
     ]
     assert shown[2:] == [f"**S{n}:** x" for n in range(8)]
-    assert wire.find(key, "Previous")["disabled"] is True
-    assert wire.find(key, "Page 1 of 3")["disabled"] is True
-    assert await step(wire, key, "Next") == [ACKNOWLEDGE, REDRAW]
-    await wire.press(key, "Next")
+    assert wire.find(key, panels.PREVIOUS_EMOJI)["disabled"] is True
+    assert wire.find(key, "1 / 3")["disabled"] is False
+    assert await step(wire, key, panels.NEXT_EMOJI) == [ACKNOWLEDGE, REDRAW]
+    await wire.press(key, panels.NEXT_EMOJI)
     shown = [
         one["content"]
         for one in flat(wire.messages[key]["components"])
         if one["type"] == 10
     ]
     assert shown[2:] == ["**S16:** x", "**S17:** x", "**S18:** x"]
-    assert wire.find(key, "Next")["disabled"] is True and wire.find(key, "Page 3 of 3")
+    assert wire.find(key, panels.NEXT_EMOJI)["disabled"] is True and wire.find(
+        key, "3 / 3"
+    )
     STATE["count"] = 9
     await wire.press(key, "Flip")
     assert STATE["flips"] == 1 and len(wire.find(key, "Flip")) and panel.pages == 1
     with pytest.raises(AssertionError):
-        wire.find(key, "Previous")
+        wire.find(key, panels.PREVIOUS_EMOJI)
 
 
 async def test_a_second_press_before_the_first_is_done_saves_once(wire):
@@ -613,7 +611,7 @@ async def test_the_designer_expires_while_the_answer_it_edits_with_still_works(
     assert await step(wire, key, "Edit Text") == [("POST", "callback", 9)]
     await asyncio.sleep(0.12)
     await wire.settle()
-    assert wire.messages[key]["content"] == panels.EXPIRED
+    assert not wire.messages[key]["content"]
     kept = flat(wire.messages[key]["components"])
     buttons = [one for one in kept if one["type"] == 2]
     assert len(buttons) > 3 and all(one["disabled"] for one in buttons)
