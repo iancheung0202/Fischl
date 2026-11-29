@@ -238,7 +238,7 @@ class OnStatusUpdate(commands.Cog):
             )
         embed = discord.Embed(
             title="Vanity Roles Turned Off",
-            description=f"The vanity role was deleted, so I turned vanity roles off. You can set them up again with {SlashCommand('vanity enable')}.",
+            description=f"The vanity role was deleted, so I turned vanity roles off. You can set them up again with {SlashCommand('vanity settings')}.",
             colour=0xFF0000,
         )
         embed.timestamp = datetime.datetime.now(datetime.timezone.utc)

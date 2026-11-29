@@ -13,7 +13,6 @@ from discord.ui import Button, Select
 from commands.Partnership import partnershipSystem
 from commands.Tag import tagEvent
 from commands.Tag import tagStore as tag_store
-from commands.Vanity import vanityCommands
 from commands.Vanity import vanityStore as vanity_store
 from shared.Boosters import booster
 from shared.Utility import designer, embed, pickers, replies
@@ -395,7 +394,7 @@ async def test_tag_and_vanity_rows_go_through_the_real_stores_unchanged(pool):
     typed_in = ("Thanks {mention}", "Title", "", "#FF0000", "")
     for store, modal, format in (
         (tag_store, TagForm, TAG_THANKS),
-        (vanity_store, vanityCommands.embed_modal, VANITY_THANKS),
+        (vanity_store, None, VANITY_THANKS),
     ):
         await store.create(pool)
         await store.set_thanks(pool, GUILD, 30, False)
@@ -403,11 +402,14 @@ async def test_tag_and_vanity_rows_go_through_the_real_stores_unchanged(pool):
         assert format.dump(format.load(untouched), untouched) == {
             key: None for key in MESSAGE_KEYS
         }
-        form = modal()
-        typed(form, *typed_in)
-        it = press()
-        it.client.pool, it.guild.id = pool, GUILD
-        await form.on_submit(it)
+        if modal is None:
+            await store.set_message(pool, GUILD, *typed_in)
+        else:
+            form = modal()
+            typed(form, *typed_in)
+            it = press()
+            it.client.pool, it.guild.id = pool, GUILD
+            await form.on_submit(it)
         row = await store.thanks(pool, GUILD)
         message = format.load(row)
         assert message["message_content"] == "Thanks {mention}"

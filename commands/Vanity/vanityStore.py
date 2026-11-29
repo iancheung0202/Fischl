@@ -49,6 +49,21 @@ async def enabled(pool):
     return [row["guild_id"] for row in rows]
 
 
+async def is_enabled(pool, guild_id):
+    """Says whether a server is switched on, with or without role settings."""
+    return await pool.fetchval(
+        "SELECT EXISTS (SELECT 1 FROM vanity_enabled WHERE guild_id = $1)", guild_id
+    )
+
+
+async def roles(pool, guild_id):
+    """Gives a server's link, role and log channel, enabled or not, or None."""
+    return await pool.fetchrow(
+        "SELECT link, role_id, log_channel_id FROM vanity_roles WHERE guild_id = $1",
+        guild_id,
+    )
+
+
 async def set_roles(pool, guild_id, link, role_id, log_channel_id):
     """Saves which link earns which role, and where it is logged."""
     await pool.execute(
@@ -60,22 +75,6 @@ async def set_roles(pool, guild_id, link, role_id, log_channel_id):
         link,
         role_id,
         log_channel_id,
-    )
-
-
-async def has_roles(pool, guild_id):
-    """Says whether a server has role settings, enabled or not."""
-    return await pool.fetchval(
-        "SELECT EXISTS (SELECT 1 FROM vanity_roles WHERE guild_id = $1)", guild_id
-    )
-
-
-async def has_settings(pool, guild_id):
-    """Says whether a server has role or thank-you settings to forget."""
-    return await pool.fetchval(
-        """SELECT EXISTS (SELECT 1 FROM vanity_roles WHERE guild_id = $1)
-            OR EXISTS (SELECT 1 FROM vanity_thanks WHERE guild_id = $1)""",
-        guild_id,
     )
 
 
@@ -153,6 +152,15 @@ async def thanks(pool, guild_id):
     return await pool.fetchrow(
         """SELECT guild_id, channel_id, dm, content, title, description, color, image
         FROM vanity_thanks WHERE guild_id = $1 AND dm IS NOT NULL""",
+        guild_id,
+    )
+
+
+async def message(pool, guild_id):
+    """Gives a server's thank-you row whether thanks are on or off, or None."""
+    return await pool.fetchrow(
+        """SELECT channel_id, dm, content, title, description, color, image
+        FROM vanity_thanks WHERE guild_id = $1""",
         guild_id,
     )
 
