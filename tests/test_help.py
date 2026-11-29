@@ -226,7 +226,7 @@ async def test_category_intros():
         "Welcomer": "Greets new members in a channel you choose, with your own text and image. Start with </welcome settings:1>.",
         "Birthday Wishes": "Wishes members a happy birthday with a message from a character. Start with </birthday enable:1>.",
         "Chat Minigames": "Minigames that appear in chat as members talk, with Mora to earn and spend. Start with </events settings:1>.",
-        "Booster Roles": "Thanks members who boost the server and lets them make their own role. Start with </boosterrole setup:1>.",
+        "Booster Roles": "Thanks members who boost the server and lets them make their own role. Start with </boosterrole settings:1>.",
         "Vanity/Tag Roles": "Gives a role to members who put your server's invite in their status or wear your server tag. Start with </vanity enable:1> or </tag enable:1>.",
         "Utility Commands": "Small commands that work without any setup.",
     }

@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import functools
 import io
 import logging
 import re
@@ -14,12 +15,12 @@ from discord.ext import commands, tasks
 from discord.ui import Button, Modal, TextInput, View
 from firebase_admin import db
 
-from ..Utility.replies import CANCELLED, confirm, failed, trouble
+from ..Utility import designer, panels
+from ..Utility.replies import confirm, failed, say, trouble
 
 YES = "<:yes:1036811164891480194>"
 NO = "<:no:1036810470860013639>"
 ROOT = "Booster Role"
-LOADING = "<a:loading:1026905298088243240>"
 # Fischl's channel for files that need a lasting link; other bots cannot see it.
 MEDIA_CHANNEL = 1026968305208131645
 # This server lets every member use the booster commands, with its own base role.
@@ -29,7 +30,6 @@ OPEN_SERVER_BASE_ROLE = 1377445878876471447
 GONE_CODES = (10007, 10013)
 CACHE_SECONDS = 300
 PANEL_TIMEOUT = 180
-CONFIRM_TIMEOUT = 60
 SWEEP_MINUTES = 60
 SWEEP_DELAY = 300
 MEDIA_HEIGHT = 150
@@ -38,25 +38,47 @@ BROWSER = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko)"
     " Chrome/114.0.0.0 Safari/537.36"
 )
-VARIABLES = "You can use {mention}, {server}, {user} and {boost}"
+PLACEHOLDERS = {
+    "{mention}": "mentions the booster",
+    "{server}": "is the server's name",
+    "{user}": "is the booster's username",
+    "{boost}": "is the number of boosts the server has",
+}
+# The settings that hold a channel, and what I need in each to use it.
+CHANNEL_KINDS = (discord.ChannelType.text, discord.ChannelType.news)
+READS = ("view_channel",)
+POSTS = ("view_channel", "send_messages", "embed_links")
 NOT_ENABLED = (
     f"{NO} Booster roles aren't set up in this server yet. An admin can turn them on"
-    " with `/boosterrole setup`."
+    " with `/boosterrole settings`."
 )
 NOT_BOOSTING = f"{NO} You need to be boosting this server to use this."
 NO_LOG = (
-    f"{NO} The booster log channel isn't set. Ask an admin to run `/boosterrole"
-    " setup` again."
+    f"{NO} The staff channel for booster requests isn't set. Ask an admin to pick"
+    " one with `/boosterrole settings`."
 )
 LOG_GONE = (
-    f"{NO} The booster log channel no longer exists. Ask an admin to run"
-    " `/boosterrole setup` again."
+    f"{NO} The staff channel for booster requests no longer exists. Ask an admin to"
+    " pick another one with `/boosterrole settings`."
 )
 EXPIRED_LINK = (
     f"{NO} I couldn't open a link in your response. Discord file links expire after"
     " 24 hours, so upload the file somewhere else and use that link."
 )
-ABOVE_BOOSTER_ROLE = "Make sure my role is above the server's booster role."
+NO_BOOSTER_ROLE = (
+    f"{NO} This server doesn't have a booster role yet. Discord creates it the first"
+    " time the server is boosted, so turn this on after that."
+)
+NEEDS_MANAGE_ROLES = f"{NO} I need the **Manage Roles** permission to do this."
+ROLE_TOO_HIGH = (
+    f"{NO} I can't create roles above {{}} because it is not below my highest role."
+    " Move my role above it in the server's role list."
+)
+TURNED_OFF_MEANWHILE = (
+    f"{NO} Booster roles were turned off in the meantime, so the message was not"
+    " saved."
+)
+ABOVE_BASE_ROLE = "Make sure my role is above {}."
 
 log = logging.getLogger(__name__)
 # Every server's settings and when they were read; messages that mention someone ask for them.
@@ -254,78 +276,6 @@ def is_booster(member) -> bool:
     return bool(member.premium_since) or member.guild.id == OPEN_SERVER
 
 
-class ConfirmDisableView(View):
-    """Asks before the booster system of a server is removed."""
-
-    def __init__(self):
-        super().__init__(timeout=CONFIRM_TIMEOUT)
-        self.confirmed = False
-
-    @discord.ui.button(label="Turn Off Booster Roles", style=discord.ButtonStyle.danger)
-    async def confirm(self, interaction: discord.Interaction, button: Button):
-        self.confirmed = True
-        await interaction.response.defer()
-        self.stop()
-
-    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.grey)
-    async def cancel(self, interaction: discord.Interaction, button: Button):
-        await interaction.response.edit_message(
-            content=CANCELLED, embed=None, view=None
-        )
-        self.stop()
-
-
-class BoosterEmbedModal(Modal, title="Booster Thank-You Message"):
-    """Asks for the thank-you message of a server; `saved` is the answer once it is kept."""
-
-    msg = TextInput(
-        label="Message Content",
-        style=discord.TextStyle.paragraph,
-        placeholder=VARIABLES,
-        required=False,
-    )
-    embed_title = TextInput(
-        label="Embed Title", max_length=256, required=False, placeholder=VARIABLES
-    )
-    embed_desc = TextInput(
-        label="Embed Description",
-        style=discord.TextStyle.paragraph,
-        placeholder=VARIABLES,
-        required=False,
-    )
-    color = TextInput(
-        label="Embed Color",
-        placeholder="A hex color code like #FF0000",
-        max_length=7,
-        required=False,
-    )
-    image = TextInput(label="Image URL", required=False)
-
-    def __init__(self, current=None, saved=f"{YES} Thank-you message saved."):
-        super().__init__()
-        self.saved = saved
-        current = current or {}
-        self.msg.default = current.get("message", "")
-        self.embed_title.default = current.get("title", "")
-        self.embed_desc.default = current.get("description", "")
-        self.color.default = current.get("color", "")
-        self.image.default = current.get("image", "")
-
-    async def on_submit(self, interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=True)
-        await write(
-            f"{interaction.guild.id}/embed",
-            {
-                "message": self.msg.value,
-                "title": self.embed_title.value,
-                "description": self.embed_desc.value,
-                "color": self.color.value,
-                "image": self.image.value,
-            },
-        )
-        await interaction.followup.send(self.saved, ephemeral=True)
-
-
 class AutoResponseSetupModal(Modal, title="Auto Response Setup"):
     """Asks a booster for their auto response."""
 
@@ -362,8 +312,10 @@ class AutoResponseApprovalView(View):
             return
         try:
             embed, guild_id, user_id = request_of(interaction)
-            if not await read(f"{guild_id}/log"):
-                return await interaction.followup.send(NOT_ENABLED, ephemeral=True)
+            config = await read(str(guild_id)) or {}
+            if not config.get("log"):
+                missing = NO_LOG if "base_role" in config else NOT_ENABLED
+                return await interaction.followup.send(missing, ephemeral=True)
             await remove(f"{guild_id}/pending_autoresponses/{user_id}")
             await write(
                 f"{guild_id}/autoresponses/{user_id}",
@@ -588,8 +540,8 @@ class RoleApprovalView(View):
         base_role = guild.get_role(config["base_role"])
         if not base_role:
             return await answer(
-                f"{NO} The server's booster role no longer exists. Run `/boosterrole"
-                " setup` again."
+                f"{NO} The role that custom roles go above no longer exists. Pick"
+                " another one with `/boosterrole settings`."
             )
         try:
             role = await guild.create_role(name=name, color=parse_color(color))
@@ -614,7 +566,7 @@ class RoleApprovalView(View):
         except discord.Forbidden:
             await answer(
                 f"{NO} I don't have permission to create that role."
-                f" {ABOVE_BOOSTER_ROLE}"
+                f" {ABOVE_BASE_ROLE.format(base_role.mention)}"
             )
         except Exception as error:
             await answer(trouble(error, "create that role"))
@@ -647,59 +599,295 @@ class RoleApprovalView(View):
             handling.discard(interaction.message.id)
 
 
-class SettingsPanelView(View):
-    """The buttons under `/boosterrole settings`."""
+def count(number: int, noun: str) -> str:
+    """Gives "1 role" or "3 roles"."""
+    return f"{number} {noun}" if number == 1 else f"{number} {noun}s"
 
-    def __init__(self, guild_id: int):
-        super().__init__(timeout=PANEL_TIMEOUT)
-        self.guild_id = guild_id
 
-    @discord.ui.button(
-        label="Edit Thank-You Message", style=discord.ButtonStyle.blurple
+def listing(lines: list, limit: int = 4000) -> str:
+    """Gives lines as one text short enough for an embed, saying how many were left out."""
+    shown, used = [], 0
+    for line in lines:
+        used += len(line) + 1
+        if used > limit:
+            break
+        shown.append(line)
+    if len(shown) < len(lines):
+        shown.append(f"And {len(lines) - len(shown)} more.")
+    return "\n".join(shown)
+
+
+class BoosterPanel(panels.Panel):
+    """The /boosterrole settings panel."""
+
+    title = "Booster Roles"
+    intro = (
+        "I thank members who boost the server. Boosters can ask for a role of their"
+        " own and for an auto response, and staff approve every request."
     )
-    async def edit_greeting(self, interaction: discord.Interaction, button: Button):
-        current = await read(f"{self.guild_id}/embed")
-        await interaction.response.send_modal(BoosterEmbedModal(current))
 
-    @discord.ui.button(label="View Custom Roles", style=discord.ButtonStyle.grey)
-    async def view_custom_roles(self, interaction: discord.Interaction, button: Button):
-        await interaction.response.defer(ephemeral=True)
-        config = await read(str(self.guild_id))
-        if not config:
-            return await interaction.followup.send(NOT_ENABLED, ephemeral=True)
-        roles = config.get("roles")
-        if not roles:
-            return await interaction.followup.send(
-                f"{NO} No one has a custom booster role yet.", ephemeral=True
+    async def load(self):
+        """Reads the server's booster record; it is on once it names the role custom roles go above."""
+        self.config = await read(str(self.guild.id)) or {}
+        self.on = "base_role" in self.config
+
+    def settings(self):
+        """Lists the role, the three channels, the message, the custom roles and the auto responses."""
+        config = self.config
+        if not self.on:
+            kept = self.kept()
+            return [panels.Setting("Kept From Before", kept)] if kept else []
+        return [
+            panels.Setting(
+                "Custom Roles Go Above",
+                self.anchor(),
+                self.role_select(
+                    self.set_base,
+                    config["base_role"],
+                    assignable=False,
+                    clearable=False,
+                ),
+            ),
+            self.channel_line(
+                "Discord's Boost Messages",
+                "system_channel",
+                "Pick the channel where Discord posts its own boost messages.",
+                READS,
+            ),
+            self.channel_line(
+                "Thank-You Channel",
+                "channel",
+                "Pick where I post the thank-you message.",
+                POSTS,
+            ),
+            panels.Setting(
+                "Thank-You Message",
+                "Opens with a preview." if config.get("embed") else "Not set",
+                self.button("Edit Message", self.edit_message),
+            ),
+            self.channel_line(
+                "Staff Channel",
+                "log",
+                "Pick where staff approve requests and read the booster log.",
+                POSTS,
+            ),
+            panels.Setting(
+                "Custom Roles",
+                self.tally("roles", "role", "pending_roles"),
+                self.button("View Roles", self.view_roles),
+            ),
+            panels.Setting(
+                "Auto Responses",
+                self.tally("autoresponses", "response", "pending_autoresponses"),
+                self.button("View Responses", self.view_responses),
+            ),
+        ]
+
+    def anchor(self) -> str:
+        """Gives the role custom roles are created above, and says when that cannot work."""
+        role = self.guild.get_role(self.config["base_role"])
+        if not role:
+            return "The role was deleted. Pick another one."
+        if role >= self.guild.me.top_role:
+            return (
+                f"{role.mention}\nMy highest role is not above this one, so I can't"
+                " create custom roles. Move my role above it."
             )
-        listed = "\n".join(f"<@{user}> - <@&{role}>" for user, role in roles.items())
-        await interaction.followup.send(
-            embed=discord.Embed(title="Booster Roles", description=listed),
-            ephemeral=True,
+        return role.mention
+
+    def channel_line(self, name: str, key: str, hint: str, needs) -> panels.Setting:
+        """Gives the line of one channel setting with its select."""
+        channel_id = self.config.get(key)
+        if not channel_id:
+            value = f"Not set. {hint}"
+        elif self.guild.get_channel(channel_id):
+            value = f"<#{channel_id}>"
+        else:
+            value = "The channel was deleted. Pick another one."
+        select = self.channel_select(
+            functools.partial(self.set_channel, key),
+            channel_id,
+            needs=needs,
+            types=CHANNEL_KINDS,
+        )
+        return panels.Setting(name, value, select)
+
+    def tally(self, key: str, noun: str, pending: str) -> str:
+        """Gives how many entries a list holds and how many requests wait for staff."""
+        have, waiting = self.config.get(key) or {}, self.config.get(pending) or {}
+        if not have and not waiting:
+            return "None yet"
+        return f"{count(len(have), noun)}, {count(len(waiting), 'request')} waiting"
+
+    def kept(self) -> str:
+        """Names what a record without its role still holds, which Turn On brings back."""
+        config = self.config
+        channels = sum(
+            1 for key in ("system_channel", "channel", "log") if key in config
+        )
+        counted = (
+            (channels, "channel"),
+            (len(config.get("roles") or {}), "custom role"),
+            (len(config.get("autoresponses") or {}), "auto response"),
+            (
+                len(config.get("pending_roles") or {})
+                + len(config.get("pending_autoresponses") or {}),
+                "pending request",
+            ),
+        )
+        found = ["The thank-you message"] if config.get("embed") else []
+        found += [count(number, noun) for number, noun in counted if number]
+        return f"{', '.join(found)}. Turn on to use them again." if found else ""
+
+    def off_warning(self):
+        """Names what turning off deletes."""
+        roles = count(len(self.config.get("roles") or {}), "custom booster role")
+        return (
+            f"Turn off booster roles? This deletes {roles} from the server, every"
+            " auto response and pending request, and this server's booster"
+            " settings with the thank-you message. This cannot be undone."
         )
 
-    @discord.ui.button(label="View Auto Responses", style=discord.ButtonStyle.grey)
-    async def view_autoresponses(
-        self, interaction: discord.Interaction, button: Button
-    ):
-        await interaction.response.defer(ephemeral=True)
-        responses = await read(f"{self.guild_id}/autoresponses")
-        if not responses:
-            return await interaction.followup.send(
-                f"{NO} No auto responses are active yet.", ephemeral=True
+    async def turn_on(self, interaction):
+        """Starts the server with custom roles going above its booster role."""
+        guild = self.guild
+        if not guild.me.guild_permissions.manage_roles:
+            return await say(interaction, NEEDS_MANAGE_ROLES)
+        role = guild.premium_subscriber_role
+        if guild.id == OPEN_SERVER:
+            role = guild.get_role(OPEN_SERVER_BASE_ROLE)
+        if not role:
+            return await say(interaction, NO_BOOSTER_ROLE)
+        await merge(str(guild.id), {"base_role": role.id})
+
+    async def ask_off(self, interaction):
+        """Asks before turning off, when I can delete the custom roles at all."""
+        if not self.guild.me.guild_permissions.manage_roles:
+            return await say(interaction, NEEDS_MANAGE_ROLES)
+        await super().ask_off(interaction)
+
+    async def turn_off(self, interaction):
+        """Deletes every custom role and the server's booster record, and logs each step."""
+        guild = self.guild
+        config = await read(str(guild.id)) or {}
+        deleted, kept = 0, []
+        for role_id in (config.get("roles") or {}).values():
+            role = guild.get_role(role_id)
+            if not role:
+                continue
+            try:
+                await role.delete()
+                deleted += 1
+                entry = (
+                    f"🗑️ Deleted role `{role.name}` (ID: `{role.id}`) while turning"
+                    " off booster roles.",
+                    "Role Deleted",
+                )
+            except Exception:
+                kept.append(f"<@&{role.id}>")
+                log.exception(
+                    "Could not delete booster role %s in %s", role_id, guild.id
+                )
+                entry = (
+                    f"⚠️ Could not delete role `{role.name}` (ID: `{role.id}`)."
+                    " Delete it by hand.",
+                    "Role Not Deleted",
+                )
+            await log_action(guild, config, *entry)
+        await log_action(
+            guild,
+            config,
+            f"### 🚫 Booster roles turned off by {interaction.user.mention}\n"
+            f"- Deleted roles: `{deleted}`\n"
+            f"- Roles I couldn't delete: `{len(kept)}`\n"
+            f"- Removed `{len(config.get('autoresponses') or {})}` auto responses\n"
+            f"- Removed `{len(config.get('pending_autoresponses') or {})}` pending"
+            " auto responses\n"
+            f"- Removed `{len(config.get('pending_roles') or {})}` pending role"
+            " requests\n"
+            "- Settings deleted",
+            "Booster Roles Turned Off",
+        )
+        await remove(str(guild.id))
+        if kept:
+            await say(
+                interaction,
+                f"{NO} I couldn't delete {count(len(kept), 'custom role')}, so delete"
+                f" them by hand.\n{listing(kept, 1500)}",
             )
-        embed = discord.Embed(title="Active Auto Responses", color=discord.Color.blue())
-        for user_id, config in responses.items():
-            member = None
-            with contextlib.suppress(discord.HTTPException):
-                member = await member_of(interaction.guild, int(user_id))
-            name = member.display_name if member else "Unknown member"
-            embed.add_field(
-                name=f"{name} (`{user_id}`)",
-                value=f"**Trigger:** Mention Only\n**Response:** {config['response']}",
-                inline=False,
-            )
-        await interaction.followup.send(embed=embed, ephemeral=True)
+
+    async def store(self, values: dict) -> None:
+        """Saves settings, unless booster roles were turned off in the meantime."""
+        if await read(f"{self.guild.id}/base_role") is not None:
+            await merge(str(self.guild.id), values)
+
+    async def set_base(self, interaction, role):
+        """Saves the role custom roles are created above, when I can create roles there."""
+        if role is None:
+            return
+        if role >= self.guild.me.top_role:
+            return await say(interaction, ROLE_TOO_HIGH.format(role.mention))
+        await self.store({"base_role": role.id})
+
+    async def set_channel(self, key: str, interaction, channel):
+        """Saves a picked channel, or none when the select was cleared."""
+        await self.store({key: channel and channel.id})
+
+    async def edit_message(self, interaction):
+        """Opens the designer on the thank-you message."""
+        record, guild = self.config.get("embed"), self.guild
+
+        async def save(press, message):
+            if await read(f"{guild.id}/base_role") is None:
+                return TURNED_OFF_MEANWHILE
+            dumped = designer.BOOSTER_THANKS.dump(message, record)
+            await write(f"{guild.id}/embed", dumped)
+
+        await designer.open(
+            interaction,
+            designer.BOOSTER_THANKS.load(record),
+            save=save,
+            done=self.refresh,
+            parts=designer.BOOSTER_THANKS.parts,
+            title="Thank-You Message",
+            placeholders=PLACEHOLDERS,
+            fill=lambda text: script(text, interaction.user, guild),
+        )
+
+    async def view_roles(self, interaction):
+        """Lists who has a custom role and who waits for one."""
+        roles = self.config.get("roles") or {}
+        waiting = self.config.get("pending_roles") or {}
+        if not roles and not waiting:
+            return await say(interaction, f"{NO} No one has a custom booster role yet.")
+        lines = [f"<@{user}> has <@&{role}>" for user, role in roles.items()]
+        for user, asked in waiting.items():
+            name = discord.utils.escape_markdown(f"{(asked or {}).get('name', '')}")
+            lines.append(f"<@{user}> asked for **{name}** and waits for staff")
+        embed = discord.Embed(
+            title="Custom Booster Roles",
+            description=listing(lines),
+            color=discord.Color.blue(),
+        )
+        await say(interaction, embed=embed)
+
+    async def view_responses(self, interaction):
+        """Lists the active auto responses and the ones waiting for staff."""
+        active = self.config.get("autoresponses") or {}
+        waiting = self.config.get("pending_autoresponses") or {}
+        if not active and not waiting:
+            return await say(interaction, f"{NO} No auto responses are active yet.")
+        lines = [
+            f"<@{user}>{note}\n{(saved or {}).get('response', '')}\n"
+            for found, note in ((active, ""), (waiting, " (waiting for staff)"))
+            for user, saved in found.items()
+        ]
+        embed = discord.Embed(
+            title="Auto Responses",
+            description=listing(lines),
+            color=discord.Color.blue(),
+        )
+        await say(interaction, embed=embed)
 
 
 class BoosterRole(commands.GroupCog, name="boosterrole"):
@@ -1064,167 +1252,12 @@ class BoosterRole(commands.GroupCog, name="boosterrole"):
         await interaction.followup.send(f"{YES} Cleanup finished.", ephemeral=True)
 
     @app_commands.command(
-        name="setup", description="Set up booster roles and the thank-you message"
+        name="settings", description="Set up and manage booster roles in this server"
     )
-    @app_commands.checks.has_permissions(manage_guild=True)
-    @app_commands.describe(
-        system_channel="The channel where Discord sends boost messages",
-        public_channel="The channel for my thank-you messages",
-        log_channel="The channel for booster requests and logs",
-    )
-    @app_commands.checks.bot_has_permissions(manage_roles=True)
-    async def setup(
-        self,
-        interaction: discord.Interaction,
-        system_channel: discord.TextChannel,
-        public_channel: discord.TextChannel,
-        log_channel: discord.TextChannel,
-    ):
-        guild = interaction.guild
-        booster_role = guild.premium_subscriber_role
-        if guild.id == OPEN_SERVER:
-            booster_role = guild.get_role(OPEN_SERVER_BASE_ROLE)
-        if not booster_role:
-            return await interaction.response.send_message(
-                f"{NO} This server doesn't have a booster role yet. Discord creates it"
-                " the first time the server is boosted, so run this again after"
-                " that.",
-                ephemeral=True,
-            )
-        current = await read(f"{guild.id}/embed")
-        saved = f"{YES} Booster roles are set up. {ABOVE_BOOSTER_ROLE}"
-        await interaction.response.send_modal(BoosterEmbedModal(current, saved))
-        await merge(
-            str(guild.id),
-            {
-                "base_role": booster_role.id,
-                "system_channel": system_channel.id,
-                "channel": public_channel.id,
-                "log": log_channel.id,
-            },
-        )
-
-    @app_commands.command(name="settings", description="Manage booster role settings")
     @app_commands.checks.has_permissions(manage_guild=True)
     async def settings(self, interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=True)
-        guild = interaction.guild
-        config = await read(str(guild.id))
-        if not config:
-            return await interaction.followup.send(NOT_ENABLED, ephemeral=True)
-        embed = discord.Embed(
-            title="⚙️ Booster Settings",
-            description=(
-                "Use the buttons below to edit the thank-you message or to see the"
-                " custom roles and auto responses.\n\n"
-                "To change the channels, run `/boosterrole setup` again."
-            ),
-            color=discord.Color.blue(),
-        )
-
-        def shown(found):
-            return found.mention if found else "Not found"
-
-        embed.add_field(
-            name="Current Settings",
-            value=(
-                f"**Base Role:** {shown(guild.get_role(config.get('base_role')))}\n"
-                "**System Channel:**"
-                f" {shown(guild.get_channel(config.get('system_channel')))}\n"
-                f"**Public Channel:** {shown(guild.get_channel(config.get('channel')))}\n"
-                f"**Log Channel:** {shown(guild.get_channel(config.get('log')))}"
-            ),
-            inline=False,
-        )
-        await interaction.followup.send(
-            embed=embed, view=SettingsPanelView(guild.id), ephemeral=True
-        )
-
-    @app_commands.command(
-        name="disable",
-        description="Turn off booster roles and delete all custom roles",
-    )
-    @app_commands.checks.has_permissions(manage_guild=True)
-    @app_commands.checks.bot_has_permissions(manage_roles=True)
-    async def disable(self, interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=True)
-        guild = interaction.guild
-        if not await read(str(guild.id)):
-            return await interaction.followup.send(NOT_ENABLED, ephemeral=True)
-        view = ConfirmDisableView()
-        await interaction.followup.send(
-            embed=discord.Embed(
-                title="⚠️ Turn Off Booster Roles?",
-                description=(
-                    "This deletes every custom booster role, every auto response and"
-                    " pending request, and this server's booster settings. You can"
-                    " see the custom roles with `/boosterrole settings` first.\n\n"
-                    "**This cannot be undone.**"
-                ),
-                color=0xFF0000,
-            ),
-            view=view,
-            ephemeral=True,
-        )
-        await view.wait()
-        if not view.confirmed:
-            return
-        await interaction.followup.send(
-            f"{LOADING} Turning off booster roles. This can take a moment.",
-            ephemeral=True,
-        )
-        config = await read(str(guild.id)) or {}
-        deleted = kept = 0
-        for role_id in config.get("roles", {}).values():
-            role = guild.get_role(role_id)
-            if not role:
-                continue
-            try:
-                await role.delete()
-                deleted += 1
-                entry = (
-                    f"🗑️ Deleted role `{role.name}` (ID: `{role.id}`) while turning"
-                    " off booster roles.",
-                    "Role Deleted",
-                )
-            except Exception:
-                kept += 1
-                log.exception(
-                    "Could not delete booster role %s in %s", role_id, guild.id
-                )
-                entry = (
-                    f"⚠️ Could not delete role `{role.name}` (ID: `{role.id}`)."
-                    " Delete it by hand.",
-                    "Role Not Deleted",
-                )
-            await log_action(guild, config, *entry)
-        await log_action(
-            guild,
-            config,
-            f"### 🚫 Booster roles turned off by {interaction.user.mention}\n"
-            f"- Deleted roles: `{deleted}`\n"
-            f"- Roles I couldn't delete: `{kept}`\n"
-            f"- Removed `{len(config.get('autoresponses', {}))}` auto responses\n"
-            f"- Removed `{len(config.get('pending_autoresponses', {}))}` pending"
-            " auto responses\n"
-            f"- Removed `{len(config.get('pending_roles', {}))}` pending role"
-            " requests\n"
-            "- Settings deleted",
-            "Booster Roles Turned Off",
-        )
-        await remove(str(guild.id))
-        embed = discord.Embed(
-            title="Booster Roles Turned Off",
-            description=(
-                "Booster roles are off and this server's booster settings were"
-                " deleted."
-            ),
-            color=discord.Color.red(),
-        )
-        embed.add_field(name="Roles Deleted", value=str(deleted))
-        embed.add_field(name="Roles Not Deleted", value=str(kept))
-        embed.set_footer(text="Set it up again any time with /boosterrole setup.")
-        await interaction.followup.send(embed=embed, ephemeral=True)
+        """Opens the settings panel."""
+        await BoosterPanel.open(interaction)
 
 
 async def setup(bot: commands.Bot):

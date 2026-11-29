@@ -182,7 +182,7 @@ def categories():
         (
             "Booster Roles",
             "💎",
-            f"Thanks members who boost the server and lets them make their own role. Start with {SlashCommand('boosterrole setup')}.",
+            f"Thanks members who boost the server and lets them make their own role. Start with {SlashCommand('boosterrole settings')}.",
             named("boosterrole"),
             full,
         ),

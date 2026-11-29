@@ -2,6 +2,8 @@
 
 import asyncio
 import io
+import re
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
@@ -14,14 +16,16 @@ from shared.Boosters.booster import (
     NOT_ENABLED,
     AutoResponseApprovalView,
     AutoResponsePanelView,
-    BoosterEmbedModal,
+    BoosterPanel,
     BoosterRole,
     RoleApprovalView,
-    SettingsPanelView,
     parse_color,
     resized,
     script,
 )
+from shared.Utility import panels
+from tests import pressing
+from tests.pressing import control, use
 
 GUILD, AMY, BEN = 5, 7, 8
 SYSTEM, PUBLIC, LOG, BASE = 50, 51, 52, 60
@@ -246,64 +250,6 @@ async def test_messages_read_firebase_once(firebase, monkeypatch):
     await cog().on_message(message)
     assert reads == ["", ""]
     message.channel.send.assert_awaited_once_with("x")
-
-
-async def test_setup_keeps_roles_and_responses(firebase):
-    firebase(f"Booster Role/{GUILD}").set(
-        {
-            **CONFIG,
-            "roles": {"7": 70},
-            "autoresponses": {"7": {"response": "a"}},
-            "embed": {"message": "m", "title": "t"},
-        }
-    )
-    it = press()
-    it.guild.premium_subscriber_role = MagicMock(id=61)
-    channels = [MagicMock(id=n) for n in (1, 2, 3)]
-    await BoosterRole.setup.callback(cog(), it, *channels)
-    modal = it.response.send_modal.call_args.args[0]
-    assert modal.msg.default == "m" and modal.embed_title.default == "t"
-    saved = firebase(f"Booster Role/{GUILD}").get()
-    assert saved["roles"] == {"7": 70} and saved["autoresponses"]
-    assert (saved["base_role"], saved["system_channel"]) == (61, 1)
-    assert (saved["channel"], saved["log"]) == (2, 3)
-    assert modal.saved == (
-        f"{module.YES} Booster roles are set up. Make sure my role is above the"
-        " server's booster role."
-    )
-
-
-async def test_setup_needs_a_booster_role(firebase):
-    it = press()
-    it.guild.premium_subscriber_role = None
-    await BoosterRole.setup.callback(cog(), it, *[MagicMock(id=n) for n in (1, 2, 3)])
-    assert said(it.response.send_message) == (
-        f"{module.NO} This server doesn't have a booster role yet. Discord creates it"
-        " the first time the server is boosted, so run this again after that."
-    )
-    assert firebase("Booster Role").get() is None
-
-
-async def test_embed_modal_saves(firebase):
-    modal = BoosterEmbedModal({"message": "old"})
-    for item, value in (
-        (modal.msg, "m"),
-        (modal.embed_title, "t"),
-        (modal.embed_desc, "d"),
-        (modal.color, "#fff"),
-        (modal.image, ""),
-    ):
-        item._value = value
-    it = press()
-    await modal.on_submit(it)
-    assert firebase(f"Booster Role/{GUILD}/embed").get() == {
-        "message": "m",
-        "title": "t",
-        "description": "d",
-        "color": "#fff",
-        "image": "",
-    }
-    assert said(it.followup.send) == f"{module.YES} Thank-you message saved."
 
 
 async def test_create_asks_the_staff(firebase):
@@ -615,94 +561,6 @@ async def test_remove_command(firebase):
     assert logged(it.guild)[0][0] == "Booster Role Removed"
 
 
-async def test_settings_and_its_buttons(firebase):
-    it = press()
-    await BoosterRole.settings.callback(cog(), it)
-    assert said(it.followup.send) == NOT_ENABLED
-    firebase(f"Booster Role/{GUILD}").set(CONFIG)
-    it = press(server(roles=[role(BASE)]))
-    await BoosterRole.settings.callback(cog(), it)
-    sent = it.followup.send.call_args.kwargs
-    assert "**Public Channel:** <#51>" in sent["embed"].fields[0].value
-    view = sent["view"]
-    assert isinstance(view, SettingsPanelView)
-    it = press()
-    await view.view_autoresponses.callback(it)
-    assert said(it.followup.send) == f"{module.NO} No auto responses are active yet."
-    it.response.send_message.assert_not_called()
-    await view.view_custom_roles.callback(it)
-    assert said(it.followup.send) == (
-        f"{module.NO} No one has a custom booster role yet."
-    )
-    firebase(f"Booster Role/{GUILD}/roles").set({"7": 70})
-    firebase(f"Booster Role/{GUILD}/autoresponses").set({"9": {"response": "x"}})
-    await view.view_custom_roles.callback(it)
-    assert it.followup.send.call_args.kwargs["embed"].description == "<@7> - <@&70>"
-    await view.view_autoresponses.callback(it)
-    shown = it.followup.send.call_args.kwargs["embed"].fields[0]
-    assert shown.name == "Unknown member (`9`)"
-    assert [item.label for item in view.children] == [
-        "Edit Thank-You Message",
-        "View Custom Roles",
-        "View Auto Responses",
-    ]
-
-
-async def test_disable(firebase, monkeypatch):
-    firebase(f"Booster Role/{GUILD}").set(
-        {**CONFIG, "roles": {"7": 70, "8": 80}, "autoresponses": {"7": {}}}
-    )
-    firebase("Booster Role/6").set(CONFIG)
-    gone, stuck = role(70), role(80)
-    stuck.delete.side_effect = RuntimeError("no")
-    it = press(server(roles=[gone, stuck]))
-
-    async def confirmed(self):
-        self.confirmed = True
-
-    monkeypatch.setattr(module.ConfirmDisableView, "wait", confirmed)
-    await BoosterRole.disable.callback(cog(), it)
-    gone.delete.assert_awaited_once()
-    assert firebase("Booster Role").get() == {"6": CONFIG}
-    asked = it.followup.send.call_args_list[0].kwargs
-    assert asked["embed"].title == "⚠️ Turn Off Booster Roles?"
-    assert asked["embed"].description == (
-        "This deletes every custom booster role, every auto response and pending"
-        " request, and this server's booster settings. You can see the custom roles"
-        " with `/boosterrole settings` first.\n\n**This cannot be undone.**"
-    )
-    assert [item.label for item in asked["view"].children] == [
-        "Turn Off Booster Roles",
-        "Cancel",
-    ]
-    final = it.followup.send.call_args.kwargs["embed"]
-    assert final.title == "Booster Roles Turned Off"
-    assert [(f.name, f.value) for f in final.fields] == [
-        ("Roles Deleted", "1"),
-        ("Roles Not Deleted", "1"),
-    ]
-    assert logged(it.guild)[-1][0] == "Booster Roles Turned Off"
-    assert logged(it.guild)[1] == (
-        "Role Not Deleted",
-        "⚠️ Could not delete role `Shiny` (ID: `80`). Delete it by hand.",
-    )
-
-
-async def test_disable_cancelled(firebase, monkeypatch):
-    firebase(f"Booster Role/{GUILD}").set(CONFIG)
-    monkeypatch.setattr(module.ConfirmDisableView, "wait", AsyncMock())
-    it = press()
-    await BoosterRole.disable.callback(cog(), it)
-    assert firebase(f"Booster Role/{GUILD}").get() == CONFIG
-    view = it.followup.send.call_args.kwargs["view"]
-    await view.cancel.callback(it)
-    assert it.response.edit_message.call_args.kwargs == {
-        "content": "Cancelled, nothing was changed.",
-        "embed": None,
-        "view": None,
-    }
-
-
 async def test_autoresponse_command(firebase):
     it = press(user=person(boosting=False))
     await BoosterRole.autoresponse.callback(cog(), it)
@@ -891,16 +749,18 @@ async def test_approving_a_role_explains_what_is_missing(firebase, caplog):
     firebase(f"Booster Role/{GUILD}").set(CONFIG)
     await RoleApprovalView().approve.callback(it)
     assert said(it.followup.send) == (
-        f"{module.NO} The server's booster role no longer exists. Run `/boosterrole"
-        " setup` again."
+        f"{module.NO} The role that custom roles go above no longer exists. Pick"
+        " another one with `/boosterrole settings`."
     )
-    guild = server([person()], [role(BASE)])
+    base = role(BASE)
+    base.mention = "<@&60>"
+    guild = server([person()], [base])
     guild.create_role.side_effect = discord.Forbidden(MagicMock(status=403), "no")
     it = press(guild, message=request(role_request()))
     await RoleApprovalView().approve.callback(it)
     assert said(it.followup.send) == (
         f"{module.NO} I don't have permission to create that role. Make sure my role"
-        " is above the server's booster role."
+        " is above <@&60>."
     )
     guild.create_role.side_effect = RuntimeError("secret detail")
     await RoleApprovalView().approve.callback(it)
@@ -950,3 +810,651 @@ async def test_the_auto_response_panel_says_what_it_does(firebase):
         "Staff are reviewing your response. You can change it once they answer."
     )
     assert embed.footer.text == "This panel closes after 3 minutes."
+
+
+# The /boosterrole settings panel.
+
+ME_TOP = 10
+FULL = {
+    **CONFIG,
+    "embed": {"message": "Thanks {mention}", "title": "T", "color": "#abc"},
+    "roles": {"7": 70, "8": 80},
+    "pending_roles": {"9": {"name": "Sp*rk", "color": "#fff"}},
+    "autoresponses": {"7": {"response": "hi!"}},
+    "pending_autoresponses": {"8": {"response": "yo"}},
+}
+
+
+class Rank:
+    """A role with a place in the server's role list."""
+
+    def __init__(self, role_id, position=1, name="Shiny"):
+        self.id, self.position, self.name = role_id, position, name
+        self.mention = f"<@&{role_id}>"
+        self.delete = AsyncMock()
+
+    def __ge__(self, other):
+        return self.position >= other.position
+
+
+def place(channel_id, **allowed):
+    """A text channel in which the bot has these permissions, all of them by default."""
+    made = MagicMock(spec=discord.TextChannel, id=channel_id)
+    made.mention = f"<#{channel_id}>"
+    made.send = AsyncMock()
+    made.permissions_for.return_value = (
+        discord.Permissions(**allowed) if allowed else discord.Permissions.all()
+    )
+    return made
+
+
+def town(roles=(), channels=(SYSTEM, PUBLIC, LOG), booster_role=BASE):
+    """A server for the panel: the bot's highest role is at place 10 and it may manage roles."""
+    made = MagicMock(id=GUILD)
+    made.name, made.premium_subscription_count = "Mondstadt", 3
+    ranks = {one.id: one for one in (Rank(BASE, 3, "Booster"), *roles)}
+    made.get_role = ranks.get
+    made.channels = {channel_id: place(channel_id) for channel_id in channels}
+    made.get_channel = made.get_channel_or_thread = made.channels.get
+    made.premium_subscriber_role = ranks.get(booster_role)
+    made.me.top_role = Rank(1, ME_TOP, "Bot")
+    made.me.guild_permissions = discord.Permissions(manage_roles=True)
+    return made
+
+
+def tap(guild, user=AMY):
+    """A press in the server by a member who can be mentioned."""
+    it = pressing.press(user, guild=guild, guild_id=guild.id)
+    it.user = SimpleNamespace(id=user, mention=f"<@{user}>", name=f"user{user}")
+    return it
+
+
+@pytest.fixture
+async def panel_of():
+    """Opens the panel for Amy in a server, and ends every panel a test opened."""
+    made = []
+
+    async def open_panel(guild):
+        it = tap(guild)
+        panel = await BoosterPanel.open(it)
+        made.append(panel)
+        return panel
+
+    yield open_panel
+    for panel in made:
+        panel.retire()
+
+
+def texts(panel):
+    """Gives everything a panel says, one text per block."""
+    return [
+        item.content
+        for item in panel.walk_children()
+        if isinstance(item, discord.ui.TextDisplay)
+    ]
+
+
+def labels(panel):
+    """Gives the buttons and selects of a panel by their label or placeholder."""
+    return [
+        getattr(item, "label", None) or item.placeholder
+        for item in panel.walk_children()
+        if isinstance(item, (discord.ui.Button, discord.ui.Select))
+        or hasattr(item, "placeholder")
+    ]
+
+
+def selects(panel):
+    """Gives the panel's four selects: the role, then the three channels in the order shown."""
+    return [item for item in panel.walk_children() if hasattr(item, "placeholder")]
+
+
+async def pick(panel, select, guild, chosen):
+    """Picks a role or channel ID in a select, or clears it with None; gives the press."""
+    it = tap(guild)
+    select._values = [] if chosen is None else [SimpleNamespace(id=chosen)]
+    await use(panel, select, it)
+    return it
+
+
+def refused(it):
+    """Gives the private sentence a press was answered with."""
+    return it.followup.send.await_args.args[0]
+
+
+INTRO = (
+    "## Booster Roles\nI thank members who boost the server. Boosters can ask for a"
+    " role of their own and for an auto response, and staff approve every request."
+)
+
+
+async def test_panel_when_off(firebase, panel_of):
+    panel = await panel_of(town())
+    assert texts(panel) == [INTRO, "**Status**\nTurned off"]
+    assert labels(panel) == ["Turn On"]
+    assert panel.on is False
+
+
+async def test_panel_shows_every_value_of_a_server_set_up_with_the_old_commands(
+    firebase, panel_of
+):
+    firebase(f"Booster Role/{GUILD}").set(FULL)
+    panel = await panel_of(town())
+    assert texts(panel) == [
+        INTRO,
+        "**Status**\nTurned on",
+        "**Custom Roles Go Above**\n<@&60>",
+        "**Discord's Boost Messages**\n<#50>",
+        "**Thank-You Channel**\n<#51>",
+        "**Thank-You Message**\nOpens with a preview.",
+        "**Staff Channel**\n<#52>",
+        "**Custom Roles**\n2 roles, 1 request waiting",
+        "**Auto Responses**\n1 response, 1 request waiting",
+    ]
+    assert labels(panel) == [
+        "Turn Off",
+        "Select a role",
+        "Select a channel",
+        "Select a channel",
+        "Edit Message",
+        "Select a channel",
+        "View Roles",
+        "View Responses",
+    ]
+    sent = [select.to_component_dict() for select in selects(panel)]
+    assert [one["default_values"][0]["id"] for one in sent] == [
+        BASE,
+        SYSTEM,
+        PUBLIC,
+        LOG,
+    ]
+    assert sent[0]["min_values"] == 1 and sent[1]["min_values"] == 0
+    assert sent[1]["channel_types"] == [0, 5]
+    assert firebase(f"Booster Role/{GUILD}").get() == FULL
+
+
+async def test_panel_just_turned_on_and_with_deleted_role_and_channels(
+    firebase, panel_of
+):
+    firebase(f"Booster Role/{GUILD}").set({"base_role": BASE})
+    panel = await panel_of(town())
+    assert texts(panel)[2:] == [
+        "**Custom Roles Go Above**\n<@&60>",
+        "**Discord's Boost Messages**\nNot set. Pick the channel where Discord posts"
+        " its own boost messages.",
+        "**Thank-You Channel**\nNot set. Pick where I post the thank-you message.",
+        "**Thank-You Message**\nNot set",
+        "**Staff Channel**\nNot set. Pick where staff approve requests and read the"
+        " booster log.",
+        "**Custom Roles**\nNone yet",
+        "**Auto Responses**\nNone yet",
+    ]
+    firebase(f"Booster Role/{GUILD}").set({**CONFIG, "base_role": 61, "log": 59})
+    panel = await panel_of(town())
+    assert texts(panel)[2] == (
+        "**Custom Roles Go Above**\nThe role was deleted. Pick another one."
+    )
+    assert texts(panel)[6] == (
+        "**Staff Channel**\nThe channel was deleted. Pick another one."
+    )
+    sent = [select.to_component_dict() for select in selects(panel)]
+    assert "default_values" not in sent[0] or sent[0]["default_values"] == []
+
+
+async def test_panel_says_when_the_bot_is_below_the_role(firebase, panel_of):
+    firebase(f"Booster Role/{GUILD}").set(CONFIG)
+    guild = town()
+    guild.me.top_role = Rank(1, 2, "Bot")
+    panel = await panel_of(guild)
+    assert texts(panel)[2] == (
+        "**Custom Roles Go Above**\n<@&60>\nMy highest role is not above this one, so"
+        " I can't create custom roles. Move my role above it."
+    )
+
+
+async def test_turn_on_uses_the_booster_role_and_keeps_what_was_there(
+    firebase, panel_of
+):
+    guild = town()
+    panel = await panel_of(guild)
+    it = tap(guild)
+    await use(panel, control(panel, "Turn On"), it)
+    assert firebase(f"Booster Role/{GUILD}").get() == {"base_role": BASE}
+    assert panel.on and "**Status**\nTurned on" in texts(panel)
+    it.followup.send.assert_not_awaited()
+
+
+async def test_turn_on_refusals(firebase, panel_of):
+    guild = town(booster_role=None)
+    panel = await panel_of(guild)
+    it = tap(guild)
+    await use(panel, control(panel, "Turn On"), it)
+    assert refused(it) == (
+        f"{module.NO} This server doesn't have a booster role yet. Discord creates it"
+        " the first time the server is boosted, so turn this on after that."
+    )
+    guild = town()
+    guild.me.guild_permissions = discord.Permissions.none()
+    panel = await panel_of(guild)
+    it = tap(guild)
+    await use(panel, control(panel, "Turn On"), it)
+    assert refused(it) == (
+        f"{module.NO} I need the **Manage Roles** permission to do this."
+    )
+    assert firebase("Booster Role").get() is None
+
+
+async def test_turn_on_in_the_open_server_uses_its_own_role(
+    firebase, panel_of, monkeypatch
+):
+    monkeypatch.setattr(module, "OPEN_SERVER", GUILD)
+    monkeypatch.setattr(module, "OPEN_SERVER_BASE_ROLE", 77)
+    guild = town([Rank(77, 2)])
+    panel = await panel_of(guild)
+    await use(panel, control(panel, "Turn On"), tap(guild))
+    assert firebase(f"Booster Role/{GUILD}").get() == {"base_role": 77}
+
+
+async def test_a_record_without_its_role_is_shown_and_turn_on_brings_it_back(
+    firebase, panel_of
+):
+    """A thank-you form sent after `/boosterrole disable` left a record with only the message."""
+    left = {"embed": {"message": "m"}, "autoresponses": {"7": {"response": "a"}}}
+    firebase(f"Booster Role/{GUILD}").set(left)
+    guild = town()
+    panel = await panel_of(guild)
+    assert texts(panel)[1:] == [
+        "**Status**\nTurned off",
+        "**Kept From Before**\nThe thank-you message, 1 auto response. Turn on to use"
+        " them again.",
+    ]
+    await use(panel, control(panel, "Turn On"), tap(guild))
+    assert firebase(f"Booster Role/{GUILD}").get() == {**left, "base_role": BASE}
+    assert "**Thank-You Message**\nOpens with a preview." in texts(panel)
+
+
+async def test_each_channel_is_picked_and_cleared(firebase, panel_of):
+    firebase(f"Booster Role/{GUILD}").set(FULL)
+    guild = town(channels=(SYSTEM, PUBLIC, LOG, 53, 54, 55))
+    panel = await panel_of(guild)
+    for index, (key, new) in enumerate(
+        (("system_channel", 53), ("channel", 54), ("log", 55)), start=1
+    ):
+        it = await pick(panel, selects(panel)[index], guild, new)
+        it.followup.send.assert_not_awaited()
+        assert firebase(f"Booster Role/{GUILD}").get() == {**FULL, key: new}
+        assert f"<#{new}>" in texts(panel)[index + 2 + (index == 3)]
+        await pick(panel, selects(panel)[index], guild, None)
+        saved = firebase(f"Booster Role/{GUILD}").get()
+        assert key not in saved and saved == {k: v for k, v in FULL.items() if k != key}
+        await pick(panel, selects(panel)[index], guild, FULL[key])
+        assert firebase(f"Booster Role/{GUILD}").get() == FULL
+    assert isinstance(firebase(f"Booster Role/{GUILD}/log").get(), int)
+
+
+async def test_a_channel_the_bot_cannot_use_is_refused(firebase, panel_of):
+    firebase(f"Booster Role/{GUILD}").set(CONFIG)
+    guild = town()
+    guild.channels[53] = place(53, view_channel=True, send_messages=True)
+    guild.channels[54] = place(54, send_messages=True)
+    panel = await panel_of(guild)
+    for index in (2, 3):
+        it = await pick(panel, selects(panel)[index], guild, 53)
+        assert refused(it) == (
+            f"{module.NO} I can't use <#53>. I need the **Embed Links** permission"
+            " there."
+        )
+    it = await pick(panel, selects(panel)[1], guild, 54)
+    assert refused(it) == (
+        f"{module.NO} I can't use <#54>. I need the **View Channel** permission there."
+    )
+    assert firebase(f"Booster Role/{GUILD}").get() == CONFIG
+    it = await pick(panel, selects(panel)[1], guild, 53)
+    it.followup.send.assert_not_awaited()
+    assert firebase(f"Booster Role/{GUILD}/system_channel").get() == 53
+
+
+async def test_the_role_custom_roles_go_above_is_picked(firebase, panel_of):
+    firebase(f"Booster Role/{GUILD}").set(CONFIG)
+    guild = town([Rank(71, 5), Rank(72, ME_TOP), Rank(73, 12)])
+    panel = await panel_of(guild)
+    for high in (72, 73):
+        it = await pick(panel, selects(panel)[0], guild, high)
+        assert refused(it) == (
+            f"{module.NO} I can't create roles above <@&{high}> because it is not"
+            " below my highest role. Move my role above it in the server's role list."
+        )
+    assert firebase(f"Booster Role/{GUILD}").get() == CONFIG
+    it = await pick(panel, selects(panel)[0], guild, 71)
+    it.followup.send.assert_not_awaited()
+    assert firebase(f"Booster Role/{GUILD}").get() == {**CONFIG, "base_role": 71}
+    assert texts(panel)[2] == "**Custom Roles Go Above**\n<@&71>"
+    await pick(panel, selects(panel)[0], guild, None)
+    assert firebase(f"Booster Role/{GUILD}/base_role").get() == 71
+
+
+async def test_a_role_approved_after_the_change_goes_above_the_picked_role(
+    firebase, panel_of
+):
+    """What the panel saved is read by the unchanged approval button."""
+    firebase(f"Booster Role/{GUILD}").set(CONFIG)
+    guild = town([Rank(71, 5)])
+    panel = await panel_of(guild)
+    await pick(panel, selects(panel)[0], guild, 71)
+    amy, made = person(), role(70)
+    approving = server([amy], [MagicMock(id=71, position=5)])
+    approving.create_role.return_value = made
+    it = press(approving, message=request(role_request()))
+    await RoleApprovalView().approve.callback(it)
+    approving.edit_role_positions.assert_awaited_once_with(positions={made: 6})
+
+
+async def test_another_members_press_is_turned_away(firebase, panel_of):
+    firebase(f"Booster Role/{GUILD}").set(CONFIG)
+    guild = town()
+    panel = await panel_of(guild)
+    it = tap(guild, BEN)
+    select = selects(panel)[1]
+    select._values = []
+    for item in (select, control(panel, "Turn Off"), control(panel, "Edit Message")):
+        await use(panel, item, it)
+        assert it.response.send_message.await_args.args[0] == (
+            f"{module.NO} This isn't yours to use. Run the command yourself to get"
+            " your own."
+        )
+    assert firebase(f"Booster Role/{GUILD}").get() == CONFIG
+
+
+async def test_a_change_after_turning_off_elsewhere_saves_nothing(firebase, panel_of):
+    firebase(f"Booster Role/{GUILD}").set(CONFIG)
+    guild = town()
+    panel = await panel_of(guild)
+    firebase(f"Booster Role/{GUILD}").delete()
+    await pick(panel, selects(panel)[1], guild, PUBLIC)
+    assert firebase("Booster Role").get() is None
+    assert texts(panel)[1] == "**Status**\nTurned off"
+
+
+async def design(panel, guild):
+    """Presses Edit Message; gives the designer's first screen and the press it was opened on."""
+    it = tap(guild)
+    await use(panel, control(panel, "Edit Message"), it)
+    shown = it.followup.send.await_args.kwargs
+    return shown["view"], it
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        FULL["embed"],
+        {
+            "message": "m",
+            "title": "t",
+            "description": "d",
+            "color": "#fff",
+            "image": "",
+        },
+        {"message": "", "title": "T", "description": "", "color": "red", "image": ""},
+        {"description": "only"},
+    ],
+)
+async def test_opening_and_saving_the_message_writes_back_what_was_stored(
+    firebase, panel_of, record
+):
+    firebase(f"Booster Role/{GUILD}").set({**CONFIG, "embed": record})
+    guild = town()
+    panel = await panel_of(guild)
+    screen, _ = await design(panel, guild)
+    await use(screen, control(screen, "Save"), tap(guild))
+    assert firebase(f"Booster Role/{GUILD}").get() == {**CONFIG, "embed": record}
+    screen.editor.end()
+
+
+async def test_the_message_is_designed_previewed_and_sent_as_saved(firebase, panel_of):
+    firebase(f"Booster Role/{GUILD}").set(CONFIG)
+    guild = town()
+    panel = await panel_of(guild)
+    screen, opening = await design(panel, guild)
+    shown = opening.followup.send.await_args.kwargs
+    note = shown["embeds"][-1].description if shown.get("embeds") else ""
+    told = f"{shown.get('content') or ''}{note}"
+    for name in ("{mention}", "{server}", "{user}", "{boost}"):
+        assert name in told
+    assert "Thank-You Message" in f"{shown['embeds'][-1].title}{told}"
+    assert [item.label for item in screen.children if hasattr(item, "label")] == [
+        "Edit Text",
+        "Edit Images",
+        "Save",
+        "Cancel",
+    ]
+    draft = screen.editor
+    draft.message_content = "Thanks {mention}"
+    draft.embed_data.update(title="{user} boosted {server}", description="{boost}")
+    draft.embed_data["color"] = 0x1ABC9C
+    assert draft.fill("{mention} {server} {user} {boost}") == "<@7> Mondstadt user7 3"
+    await use(screen, control(screen, "Save"), tap(guild))
+    saved = {
+        "message": "Thanks {mention}",
+        "title": "{user} boosted {server}",
+        "description": "{boost}",
+        "color": "#1abc9c",
+        "image": "",
+    }
+    assert firebase(f"Booster Role/{GUILD}").get() == {**CONFIG, "embed": saved}
+    assert "**Thank-You Message**\nOpens with a preview." in texts(panel)
+    amy = person()
+    message = MagicMock(type=discord.MessageType.premium_guild_subscription)
+    message.guild, message.author = server([amy]), amy
+    message.author.__class__ = discord.Member
+    message.author.bot = False
+    message.channel.id = SYSTEM
+    await cog().on_message(message)
+    sent = message.guild.channels[PUBLIC].send.call_args
+    assert sent.args[0] == "Thanks <@7>"
+    posted = sent.kwargs["embed"]
+    assert (posted.title, posted.description) == ("user7 boosted Mondstadt", "3")
+    assert posted.color.value == 0x1ABC9C
+
+
+async def test_cancel_in_the_designer_saves_nothing(firebase, panel_of):
+    firebase(f"Booster Role/{GUILD}").set(FULL)
+    guild = town()
+    panel = await panel_of(guild)
+    screen, _ = await design(panel, guild)
+    screen.editor.message_content = "changed"
+    await use(screen, control(screen, "Cancel"), tap(guild))
+    assert firebase(f"Booster Role/{GUILD}").get() == FULL
+
+
+async def test_a_message_saved_after_turning_off_is_refused(firebase, panel_of):
+    firebase(f"Booster Role/{GUILD}").set(FULL)
+    guild = town()
+    panel = await panel_of(guild)
+    screen, _ = await design(panel, guild)
+    firebase(f"Booster Role/{GUILD}").delete()
+    it = tap(guild)
+    await use(screen, control(screen, "Save"), it)
+    assert refused(it) == (
+        f"{module.NO} Booster roles were turned off in the meantime, so the message"
+        " was not saved."
+    )
+    assert firebase("Booster Role").get() is None
+    screen.editor.end()
+
+
+async def test_view_roles_and_responses(firebase, panel_of):
+    firebase(f"Booster Role/{GUILD}").set(CONFIG)
+    guild = town()
+    panel = await panel_of(guild)
+    it = tap(guild)
+    await use(panel, control(panel, "View Roles"), it)
+    assert refused(it) == f"{module.NO} No one has a custom booster role yet."
+    it = tap(guild)
+    await use(panel, control(panel, "View Responses"), it)
+    assert refused(it) == f"{module.NO} No auto responses are active yet."
+    firebase(f"Booster Role/{GUILD}").set(FULL)
+    await panel.refresh()
+    it = tap(guild)
+    await use(panel, control(panel, "View Roles"), it)
+    shown = it.followup.send.await_args.kwargs
+    assert shown["ephemeral"] is True
+    assert (shown["embed"].title, shown["embed"].description) == (
+        "Custom Booster Roles",
+        "<@7> has <@&70>\n<@8> has <@&80>\n"
+        "<@9> asked for **Sp\\*rk** and waits for staff",
+    )
+    it = tap(guild)
+    await use(panel, control(panel, "View Responses"), it)
+    shown = it.followup.send.await_args.kwargs["embed"]
+    assert (shown.title, shown.description) == (
+        "Auto Responses",
+        "<@7>\nhi!\n\n<@8> (waiting for staff)\nyo\n",
+    )
+    assert firebase(f"Booster Role/{GUILD}").get() == FULL
+
+
+async def test_long_lists_still_fit_one_embed(firebase, panel_of):
+    """Bug fixed: over 25 auto responses, or about 100 custom roles, made an embed Discord refused."""
+    many = {str(10**17 + n): {"response": "x" * 300} for n in range(40)}
+    roles = {str(10**17 + n): 10**18 + n for n in range(300)}
+    firebase(f"Booster Role/{GUILD}").set(
+        {**CONFIG, "autoresponses": many, "roles": roles}
+    )
+    guild = town()
+    panel = await panel_of(guild)
+    for label in ("View Roles", "View Responses"):
+        it = tap(guild)
+        await use(panel, control(panel, label), it)
+        embed = it.followup.send.await_args.kwargs["embed"]
+        assert len(embed.description) <= 4096 and not embed.fields
+        assert re.search(r"\nAnd \d+ more\.$", embed.description)
+    assert module.listing(["ab", "cd"], 5) == "ab\nAnd 1 more."
+    assert module.listing(["ab", "cd"], 6) == "ab\ncd"
+
+
+def answered(monkeypatch, yes=True):
+    """Answers the Turn Off question; gives the mock that was asked and the press it was answered on."""
+    answer = tap(town()) if yes else None
+    asked = AsyncMock(return_value=answer)
+    monkeypatch.setattr(panels, "confirm", asked)
+    return asked, answer
+
+
+async def test_turn_off_deletes_what_the_old_disable_deleted(
+    firebase, panel_of, monkeypatch
+):
+    firebase(f"Booster Role/{GUILD}").set(FULL)
+    firebase("Booster Role/6").set(CONFIG)
+    gone, stuck = Rank(70), Rank(80)
+    stuck.delete.side_effect = RuntimeError("no")
+    guild = town([gone, stuck])
+    panel = await panel_of(guild)
+    asked, answer = answered(monkeypatch)
+    it = tap(guild)
+    await use(panel, control(panel, "Turn Off"), it)
+    assert asked.await_args.args[1:] == (
+        "Turn off booster roles? This deletes 2 custom booster roles from the server,"
+        " every auto response and pending request, and this server's booster settings"
+        " with the thank-you message. This cannot be undone.",
+        "Turn Off",
+    )
+    gone.delete.assert_awaited_once()
+    assert firebase("Booster Role").get() == {"6": CONFIG}
+    assert logged(guild) == [
+        (
+            "Role Deleted",
+            "🗑️ Deleted role `Shiny` (ID: `70`) while turning off booster roles.",
+        ),
+        (
+            "Role Not Deleted",
+            "⚠️ Could not delete role `Shiny` (ID: `80`). Delete it by hand.",
+        ),
+        (
+            "Booster Roles Turned Off",
+            "### 🚫 Booster roles turned off by <@7>\n- Deleted roles: `1`\n"
+            "- Roles I couldn't delete: `1`\n- Removed `1` auto responses\n"
+            "- Removed `1` pending auto responses\n- Removed `1` pending role"
+            " requests\n- Settings deleted",
+        ),
+    ]
+    assert refused(answer) == (
+        f"{module.NO} I couldn't delete 1 custom role, so delete them by hand.\n<@&80>"
+    )
+    answer.edit_original_response.assert_awaited_once_with(
+        content=f"{module.YES} Booster Roles turned off.", view=None
+    )
+    assert texts(panel) == [INTRO, "**Status**\nTurned off"]
+
+
+async def test_turn_off_cancelled_or_without_manage_roles_changes_nothing(
+    firebase, panel_of, monkeypatch
+):
+    firebase(f"Booster Role/{GUILD}").set(FULL)
+    kept = Rank(70)
+    guild = town([kept])
+    panel = await panel_of(guild)
+    asked, _ = answered(monkeypatch, yes=False)
+    await use(panel, control(panel, "Turn Off"), tap(guild))
+    asked.assert_awaited_once()
+    guild.me.guild_permissions = discord.Permissions.none()
+    it = tap(guild)
+    await use(panel, control(panel, "Turn Off"), it)
+    assert refused(it) == (
+        f"{module.NO} I need the **Manage Roles** permission to do this."
+    )
+    asked.assert_awaited_once()
+    kept.delete.assert_not_awaited()
+    assert firebase(f"Booster Role/{GUILD}").get() == FULL
+    assert panel.on
+
+
+async def test_settings_command_opens_the_panel_and_the_old_commands_are_gone(firebase):
+    it = tap(town())
+    await BoosterRole.settings.callback(cog(), it)
+    it.response.defer.assert_awaited_once_with(ephemeral=True)
+    sent = it.followup.send.await_args.kwargs
+    assert isinstance(sent["view"], BoosterPanel) and sent["ephemeral"] is True
+    sent["view"].retire()
+    names = {command.name for command in BoosterRole.__cog_app_commands__}
+    assert names == {"autoresponse", "create", "remove", "cleanup", "settings"}
+    assert BoosterRole.settings.checks and not BoosterRole.settings.parameters
+
+
+async def test_panel_reads_and_writes_off_the_event_loop(
+    firebase, panel_of, monkeypatch
+):
+    threads = []
+    real = asyncio.to_thread
+
+    async def to_thread(call, *args):
+        threads.append(getattr(call, "__name__", ""))
+        return await real(call, *args)
+
+    monkeypatch.setattr(asyncio, "to_thread", to_thread)
+    firebase(f"Booster Role/{GUILD}").set(CONFIG)
+    guild = town()
+    panel = await panel_of(guild)
+    await pick(panel, selects(panel)[1], guild, PUBLIC)
+    assert threads == ["get", "get", "update", "get"]
+    assert module.cache["writes"] == 1
+
+
+async def test_every_state_of_the_panel_fits_discord(firebase, panel_of):
+    long = {str(10**18 + n): 10**18 + n for n in range(2000)}
+    firebase(f"Booster Role/{GUILD}").set(
+        {**FULL, "base_role": 61, "roles": long, "system_channel": 1, "log": 2}
+    )
+    guild = town()
+    guild.me.top_role = Rank(1, 0)
+    panel = await panel_of(guild)
+    assert len(list(panel.walk_children())) + 2 <= 40
+
+
+async def test_approving_a_response_after_the_staff_channel_was_cleared(firebase):
+    """The staff channel can now be cleared while on; the button says which setting is missing."""
+    saved = {k: v for k, v in CONFIG.items() if k != "log"}
+    firebase(f"Booster Role/{GUILD}").set(saved)
+    it = press(server([person()]), message=request(response_request()))
+    await AutoResponseApprovalView().approve.callback(it)
+    assert said(it.followup.send) == module.NO_LOG
+    assert firebase(f"Booster Role/{GUILD}").get() == saved
