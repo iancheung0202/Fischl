@@ -47,6 +47,17 @@ Each system keeps its tables and queries in one store file. `scripts/firebase_to
 | Reputation | `commands/CoOp/reputationStore.py` | `reputation_servers`, `reputation_roles`, `reputation_points` | `Global Reps System` (a reward keyed by a name, not a role id, could never be given and is not copied), `Global Reps` |
 | Weekly leaderboard (Meropide Bulletin) | `commands/Custom/winnerStore.py` | `weekly_winners` | `Weekly Leaderboard` |
 
+## What `/events settings` writes
+
+The panel writes the same two tables the old panel wrote, with the same columns, types and meanings. The games, the chests and the chat read them as before.
+
+| Table | Key | Columns the panel writes |
+|---|---|---|
+| `minigame_settings` | `channel_id` | `minigames_enabled`, `chests_enabled`, `chat_enabled` (Turn On and Turn Off of each section; turning off keeps everything else), `minigames_list` (the letters of the games that are on), `minigames_frequency` (a game starts about every so many messages), `mora_multiplier`, `chat_range` and `chat_msg_range` (one number, or a lowest and a highest), `chat_boosted_roles` (texts of `role ID:boost`, where `+20` adds to the daily cap and `80` raises it to 80) |
+| `minigame_guild_settings` | `gid` | `chests_spawn_req` (one number, or a lowest and a highest), `chests_base_upgrade_chances`, `chests_streak_bonus`, `chests_max_streak_bonus`, `chests_tier_names`, `chests_tier_rewards`, `chests_upgrade_chances`, `chests_emotes`, `chests_icons`, `chat_max_cap` |
+
+The column `minigames_enabled` defaults to true. The panel adds a channel's first row with it false, so turning on only chests or Sigils no longer lists the channel as a minigame channel. Rows that exist are not changed by this.
+
 ## Rules for moving data
 
 - A path another bot or the website reads stays where it is.

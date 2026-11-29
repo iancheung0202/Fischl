@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import datetime
+import logging
 import math
 import time
 from typing import Optional
@@ -539,10 +540,11 @@ SIGILS_BY_SERVER = "SELECT gid, SUM(earnings) AS balance FROM minigame_sigils WH
 
 
 @contextlib.asynccontextmanager
-async def wallet(pool: asyncpg.Pool, uid: int):
-    """Gives a connection on which one member's spend is checked and paid; two spends at once wait their turn."""
+async def wallet(pool: asyncpg.Pool, uid: int, *others: int):
+    """Gives a connection on which one member's spend is checked and paid; two spends at once wait their turn. `others` are members the same transaction pays, locked in id order so two of them paying each other never wait on one another."""
     async with pool.acquire() as conn, conn.transaction():
-        await conn.execute("SELECT pg_advisory_xact_lock($1)", uid)
+        for member in sorted({uid, *others}):
+            await conn.execute("SELECT pg_advisory_xact_lock($1)", member)
         yield conn
 
 
@@ -645,6 +647,72 @@ async def subtract_global_mora(
     return left is not False
 
 
+async def take_mora_with(
+    pool: asyncpg.Pool, uid: int, amount: int, cid: int, gid: int, write, others=()
+):
+    """Takes Mora a member pays in this server and runs `write(conn)` in the same transaction, so nothing is taken when the write fails; gives what is left here, or False."""
+
+    async def pay(conn, server, part):
+        await conn.execute(MORA_ENTRY, uid, server, cid, int(time.time()), -part)
+
+    async with wallet(pool, uid, *others) as conn:
+        left = await take(conn, MORA_BY_SERVER, uid, gid, amount, False, pay)
+        if left is not False:
+            await write(conn)
+        return left
+
+
+async def spend_mora_with(
+    pool: asyncpg.Pool,
+    uid: int,
+    amount: int,
+    cid: int,
+    gid: int,
+    client,
+    write,
+    others=(),
+) -> bool:
+    """Does what `spend_mora` does with `write(conn)` in the same transaction; False if they have too little. `others` are the members `write` pays."""
+    if await take_mora_with(pool, uid, amount, cid, gid, write, others) is False:
+        return False
+    asyncio.create_task(delayed_check_milestones(pool, uid, gid, cid, client))
+    return True
+
+
+async def gift_mora(
+    pool: asyncpg.Pool,
+    donor: int,
+    recipient: int,
+    bank: int,
+    amount: int,
+    tax: int,
+    cid: int,
+    gid: int,
+    client=None,
+) -> bool:
+    """Moves a gift in one transaction: the donor pays the amount and the tax, the recipient gets the amount and the bank the tax, neither boosted; False, with nothing moved, if the donor has too little."""
+    paid = ((recipient, amount), (bank, tax))
+
+    async def pay_out(conn):
+        for uid, part in paid:
+            await conn.execute(MORA_ENTRY, uid, gid, cid, int(time.time()), part)
+
+    if not await spend_mora_with(
+        pool, donor, amount + tax, cid, gid, client, pay_out, (recipient,)
+    ):
+        return False
+    for uid, part in paid:
+        asyncio.create_task(delayed_check_milestones(pool, uid, gid, cid, client))
+        if part > 10000 and client:
+            from commands.Events.quests import update_quest
+
+            try:
+                await update_quest(uid, gid, cid, {"earn_big_mora": 1}, client)
+            except Exception:
+                logging.exception("Could not count the big earning of a gift")
+    return True
+
+
 # Inventory
 
 ITEM = "title, description, cost, gid, timestamp, pinned, link"
@@ -665,6 +733,7 @@ async def get_user_inventory(
 
 
 SAME_SECOND_ITEMS = 10
+NEW_ITEM = "INSERT INTO minigame_inventory (uid, gid, title, description, cost, timestamp, pinned, link) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"
 
 
 async def add_inventory_item(
@@ -679,11 +748,10 @@ async def add_inventory_item(
     link: str = None,
 ) -> int:
     """Saves an item a member got and gives its timestamp, later by a second for each item they already got then."""
-    statement = "INSERT INTO minigame_inventory (uid, gid, title, description, cost, timestamp, pinned, link) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"
     for taken in range(SAME_SECOND_ITEMS):
         try:
             await pool.execute(
-                statement,
+                NEW_ITEM,
                 uid,
                 gid,
                 str(title),
@@ -1044,6 +1112,95 @@ async def process_pending_stock_edits(pool, gid: int) -> int:
     return processed
 
 
+# A shop item or milestone the old editor started and never named; it is not sold or awarded.
+DRAFT = "_new_"
+SOLD_ITEM = "WHERE gid = $1 AND item_type = 'shop_item' AND name = $2"
+STOCK = f"SELECT stock FROM minigame_rewards {SOLD_ITEM} ORDER BY id FOR UPDATE"
+LOWER_STOCK = f"UPDATE minigame_rewards SET stock = stock - 1 {SOLD_ITEM} AND stock > 0"
+
+
+class NotSold(Exception):
+    """A sale that was undone after its writes; its text is the reason."""
+
+
+async def sell_shop_item(
+    pool,
+    uid: int,
+    gid: int,
+    cid: int,
+    name: str,
+    description: str,
+    cost: int,
+    currency_type: str,
+    timestamp: int,
+    grant=None,
+):
+    """Sells one shop item in a single transaction: it checks the stock and the balance, calls `grant()` (giving the role), then writes the payment, one off a limited stock and the inventory row; gives (the row's timestamp, None), or (None, "gone", "sold", "short" or "role") with nothing written. A failure or a cancellation midway writes nothing either. Nothing is written before `grant()` returns, so nobody's earnings wait on it."""
+    if currency_type not in CURRENCIES:
+        return None, "short"
+    table, _, scoped = CURRENCIES[currency_type]
+    mora = table == "minigame_mora"
+    balances = MORA_BY_SERVER if mora else SIGILS_BY_SERVER
+
+    async def pay(conn, server, part):
+        if mora:
+            await conn.execute(MORA_ENTRY, uid, server, cid, int(time.time()), -part)
+        else:
+            await conn.execute(SIGILS_ENTRY, uid, server, today(), -part)
+
+    try:
+        async with wallet(pool, uid) as conn:
+            row = await conn.fetchrow(STOCK, gid, name)
+            if row is None:
+                return None, "gone"
+            if row["stock"] == 0:
+                return None, "sold"
+            if not await affords(conn, balances, uid, gid, cost, not scoped):
+                return None, "short"
+            if grant is not None and not await grant():
+                return None, "role"
+            paid = await take(conn, balances, uid, gid, cost, not scoped, pay)
+            if paid is False:
+                raise NotSold("short")
+            await conn.execute(LOWER_STOCK, gid, name)
+            saved = await save_bought_item(
+                conn, uid, gid, name, description, cost, timestamp
+            )
+            return saved, None
+    except NotSold as undone:
+        return None, str(undone)
+
+
+async def affords(conn, balances: str, uid, gid, amount, everywhere: bool) -> bool:
+    """Says whether the member has an amount, here or in all their servers when `everywhere`; it takes nothing."""
+    held = {
+        row["gid"]: int(row["balance"] or 0) for row in await conn.fetch(balances, uid)
+    }
+    return amount <= (sum(held.values()) if everywhere else held.get(gid, 0))
+
+
+async def save_bought_item(conn, uid, gid, title, description, cost, timestamp) -> int:
+    """Saves a bought item inside a transaction and gives its timestamp, later by a second for each item the member already got then."""
+    for taken in range(SAME_SECOND_ITEMS):
+        try:
+            async with conn.transaction():
+                await conn.execute(
+                    NEW_ITEM,
+                    uid,
+                    gid,
+                    str(title),
+                    description,
+                    cost,
+                    timestamp + taken,
+                    False,
+                    None,
+                )
+            return timestamp + taken
+        except asyncpg.UniqueViolationError:
+            if taken == SAME_SECOND_ITEMS - 1:
+                raise
+
+
 async def get_milestones_list(pool, gid: int) -> list:
     """Gives a server's milestones, each as [description, reward, threshold, currency]."""
     return await rewards(pool, gid, "milestone", MILESTONE)
@@ -1210,7 +1367,7 @@ async def check_milestones(pool: asyncpg.Pool, user_id, guild_id, channel_id, cl
     held = {item[0] for item in await get_user_inventory(pool, user_id, guild_id)}
     balances = {}
     for description, reward, threshold, currency_type in milestones:
-        if reward in held:
+        if reward in held or str(reward).startswith(DRAFT):
             continue
         if currency_type not in balances:
             balances[currency_type] = await balance(

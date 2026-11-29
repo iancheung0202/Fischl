@@ -1,7 +1,9 @@
-"""/mora and its tabs (stats, track, quests, kingdom, sigils, settings), /gift, and chest streaks."""
+"""/mora and its Profile, Progress and Kingdom tabs, /mora-settings, /gift, and chest streaks."""
 
 import asyncio
+import contextlib
 import datetime
+import functools
 import io
 import os
 import time
@@ -9,7 +11,18 @@ import time
 import discord
 from discord import app_commands
 from discord.ext import commands
-from discord.ui import Select
+from discord.ui import (
+    ActionRow,
+    Button,
+    Container,
+    LayoutView,
+    MediaGallery,
+    Modal,
+    Select,
+    Separator,
+    TextDisplay,
+    TextInput,
+)
 
 from commands.Events.config import (
     ANIMATED_INVENTORY_BG_PATH,
@@ -31,18 +44,15 @@ from commands.Events.config import (
     MORA_CHEST_TIERS,
     MORA_EMOTE,
     NO_EMOTE,
-    NO_EMOTE_2,
     PRESTIGE_EMOTE,
     REPLY_EMOTE,
     RESOLVED_EMOTE,
     SEASONS,
     SIGIL_CURRENCY_NAME,
-    SIGIL_EMOTE,
     TRACK_EMOTE,
     UNRESOLVED_EMOTE,
     VIEW_FULL_TRACK,
     YES_EMOTE,
-    YES_EMOTE_2,
     PurchaseEliteTrack,
     ThanksEliteTrack,
     profile_link_button,
@@ -75,8 +85,9 @@ from commands.Events.helperFunctions import (
     get_user_minigame_settings,
     get_user_mora_history,
     get_user_stats,
+    gift_mora,
     parse_boosted_roles,
-    spend_mora,
+    spend_mora_with,
     upsert_chest_streaks,
     upsert_user_minigame_setting,
 )
@@ -90,38 +101,72 @@ from commands.Events.quests import (
 from commands.Events.seasons import get_current_season
 from commands.Events.shop import is_role
 from commands.Events.trackData import get_current_track, is_elite_active
+from shared.Utility import panels
 from utils.commands import HOME, SlashCommand
-from utils.replies import NOT_YOURS
+from utils.replies import CANCELLED, NOT_YOURS, WENT_WRONG, Confirm, listed, log, say
 
+SETTINGS_COMMAND = f"{BALANCE_COMMAND}-settings"
 FIXSTREAK_OWNER_ID = 692254240290242601
 STREAK_RESTORE_COST_PER_DAY = 10000
-# Images are sent here so an embed can show them by link.
+# Images are sent here so a message can show them by link.
 IMAGE_CHANNEL = 1026968305208131645
 LAST_TIER = 31
 BONUS_TIER_XP = 2500
+# The most text one list on a page takes, and the room kept in it for the "(n more...)" line.
 FIELD_LIMIT = 1024
-# Room kept in the inventory field for the "(n more...)" line.
 MORE_LINE_ROOM = 15
-TABS = ("home", "graph", "track", "quests", "domain", "sigils", "settings")
-# What each settings choice turns on or off: its column, its name in the menu and in the answer.
-SETTINGS = {
-    "toggle_chest_spawn": (
-        "chest_disabled",
-        "Daily Chest Spawning",
-        "Daily chest spawning",
-    ),
-    "toggle_minigame_spawn": (
-        "minigame_disabled",
-        "Minigame Spawning",
-        "Minigame spawning",
-    ),
-    "toggle_sigils_spawn": (
-        "sigils_disabled",
-        f"{SIGIL_CURRENCY_NAME} Chat Earning",
-        f"{SIGIL_CURRENCY_NAME} chat earning",
-    ),
+SHORT_LIST, TITLE_LIMIT, COUNTS_LIMIT = 500, 150, 600
+# Seconds a panel stays open after its last press; Discord lets a message be edited for 900.
+LIFETIME = 840
+CLOSED = (
+    f"-# This panel has closed. Run {SlashCommand(BALANCE_COMMAND)} to open a new one."
+)
+# What Discord takes as the text of one components-v2 message, less the closing note.
+TEXT_ROOM = 4000 - len(CLOSED)
+# The pages of the panel by the tab that holds them; a tab opens on its first page.
+TABS = {
+    "profile": ("profile",),
+    "progress": ("quests", "track", "stats"),
+    "kingdom": ("kingdom",),
 }
-STREAK_TIP = "Tip: Claim your chest at the same time each day to keep your streak!"
+LABELS = {
+    "profile": "Profile",
+    "progress": "Progress",
+    "kingdom": KINGDOM_NAME,
+    "quests": "Quests",
+    "track": "Track",
+    "stats": "Stats",
+}
+# What a member can turn off for themselves: its column, the channel setting it also needs, its name, and what it does when on and when off.
+SWITCHES = (
+    (
+        "chest_disabled",
+        "chests_enabled",
+        MORA_CHEST_NAME,
+        "Your messages count towards your daily chest.",
+        "Your messages don't count, so you get no daily chest and your streak breaks.",
+    ),
+    (
+        "minigame_disabled",
+        "minigames_enabled",
+        "Minigames",
+        "Your messages can make a random minigame appear in chat.",
+        "Your messages never make a minigame appear. You can still play the ones that do.",
+    ),
+    (
+        "sigils_disabled",
+        "chat_enabled",
+        f"{SIGIL_CURRENCY_NAME} From Chat",
+        f"Chatting earns you {SIGIL_CURRENCY_NAME}.",
+        f"Chatting earns you no {SIGIL_CURRENCY_NAME}.",
+    ),
+)
+STREAK_TIP = "-# Claim your chest every day to keep your streak."
+NO_STATS = (
+    f"{NO_EMOTE} There are no stats to show yet. Win a minigame or claim a chest first."
+)
+UNPAID = f"{NO_EMOTE} Something went wrong on our side, so nothing was sent and no {CURRENCY_NAME} was taken. Please try again in a moment."
+GIFT_STAR = "<a:2_star:1366158196213022800>"
 BOLD_DIGITS = dict(zip("0123456789", "𝟎𝟏𝟐𝟑𝟒𝟓𝟔𝟕𝟖𝟗"))
 RANK = """
     SELECT total, place FROM (
@@ -132,10 +177,29 @@ RANK = """
 """
 # pyplot draws one figure at a time.
 GRAPH_LOCK = asyncio.Lock()
+# The members, by server, whose streak restore or upgrade is being paid; a second one at once is turned away.
+PAYING = set()
+
+
+class Picture(str):
+    """An image link a page shows as a picture; a plain string is shown as text."""
+
+
+def fitted(lines: list, room: int = FIELD_LIMIT) -> str:
+    """Joins as many lines as fit in `room` characters and says how many were left out."""
+    text, shown = "", 0
+    for line in lines:
+        if len(text) + len(line) + MORE_LINE_ROOM > room:
+            break
+        text += line + "\n"
+        shown += 1
+    if shown < len(lines):
+        text += f"*({len(lines) - shown} more...)*"
+    return text.strip()
 
 
 def days(count: int) -> str:
-    """Gives a number of days as shown in embeds, such as `3` days."""
+    """Gives a number of days as members read it, such as `3` days."""
     return f"`{count}` day{'s' if count != 1 else ''}"
 
 
@@ -164,7 +228,10 @@ async def chest_counts_text(pool, guild_id: int, user_id: int) -> tuple[str, int
     text = ""
     for index, name in enumerate(names):
         count = counts[index] if index < len(counts) else 0
-        text += f"{emotes.get(name, EMOTE_BLANK)} `{count}` {EMOTE_BLANK}"
+        shown = f"{emotes.get(name, EMOTE_BLANK)} `{count}` {EMOTE_BLANK}"
+        if len(text) + len(shown) > COUNTS_LIMIT:
+            break
+        text += shown
     return text, sum(counts)
 
 
@@ -231,23 +298,16 @@ def draw_earnings(history: list, display_name: str) -> io.BytesIO:
 
 
 async def generate_mora_graph(pool, user_id: int, guild_id: int, display_name: str):
-    """Gives a member's earnings graph and the fields of their statistics, or None with no earnings."""
+    """Gives a member's earnings graph and the lines of their statistics, or None with no earnings."""
     history = await get_user_mora_history(pool, user_id, guild_id)
     if not history:
         return None
 
     numbers = await get_mora_stats(pool, user_id, guild_id)
-    chests, total_chests = await chest_counts_text(pool, guild_id, user_id)
-    current, longest, _ = streak_state(await get_chest_streaks(pool, guild_id, user_id))
-    chests += (
-        f"\n**Total:** `{total_chests}` {EMOTE_BLANK}"
-        f"{EMOTE_STREAK} {days(current)} {EMOTE_BLANK}"
-        f"{EMOTE_MAX_STREAK} {days(longest)}"
-    )
+    total_chests = sum(await get_chest_counts(pool, guild_id, user_id))
     stats = {
-        f"`📦` {MORA_CHEST_NAME}s": chests,
         "`📅` First Played": f"<t:{numbers['first_played']}:D>",
-        "`💰` Largest Day Earning": f"<t:{numbers['largest_daily_date']}:D>\n({MORA_EMOTE} `{numbers['largest_daily']:,}`)",
+        "`💰` Largest Day Earning": f"<t:{numbers['largest_daily_date']}:D> ({MORA_EMOTE} `{numbers['largest_daily']:,}`)",
         f"`📈` Average Daily {CURRENCY_NAME}": f"{MORA_EMOTE} `{numbers['average_daily']:,}`",
         "`✌️` Minigame Wins": f"`{numbers['entry_count'] - total_chests}` total wins",
         "`😎` Active Days": f"`{numbers['days_active']}` different day(s)",
@@ -283,12 +343,13 @@ def reward_text(text: str) -> str:
     return text
 
 
-def track_table(track: list, current_tier: int) -> str:
-    """Gives the code block listing the tiers up to two past the member's own."""
-    table = "```ansi\n\u001b[2;34mTier    Free Track\u001b[0m              \u001b[2;33mElite Track (Patrons)\u001b[0m\n"
-    table += "------------------------------------------------------\n"
+def track_table(track: list, current_tier: int, room: int = TEXT_ROOM) -> str:
+    """Gives the code block listing the tiers up to two past the member's own; the earliest are left out when `room` is short."""
+    head = "```ansi\n\u001b[2;34mTier    Free Track\u001b[0m              \u001b[2;33mElite Track (Patrons)\u001b[0m\n"
+    head += "------------------------------------------------------\n"
     last_shown = min(len(track), current_tier + 2)
     visible = track[: last_shown + 1]
+    rows = []
     for tier in visible:
         if tier["tier"] <= current_tier:
             status = "✅"
@@ -298,14 +359,21 @@ def track_table(track: list, current_tier: int) -> str:
             status = "🔐"
         free = reward_text(tier["free"].split("|")[0].strip()[:22].ljust(24))
         elite = reward_text(tier["elite"].split("|")[0].strip()[:22])
-        table += (
+        rows.append(
             f"\u001b[1;37m{tier['tier']:2d}\u001b[0m  {status.ljust(2)} {free}{elite}\n"
         )
+    tail = ""
     if last_shown < len(track) - 1:
-        table += f"... ({len(track) - (last_shown + 1)} more)\n"
+        tail += f"... ({len(track) - (last_shown + 1)} more)\n"
     if any(tier["tier"] == LAST_TIER for tier in visible):
-        table += f"Earn Bonus Drop Packs for every {BONUS_TIER_XP} XP gained!"
-    return table + "```"
+        tail += f"Earn Bonus Drop Packs for every {BONUS_TIER_XP} XP gained!"
+    tail += "```"
+    hidden = 0
+    while rows and len(head) + sum(map(len, rows)) + len(tail) > room - MORE_LINE_ROOM:
+        hidden += 1
+        del rows[0]
+    earlier = f"... ({hidden} earlier)\n" if hidden else ""
+    return f"{head}{earlier}{''.join(rows)}{tail}"
 
 
 def progress_bar(fraction: float) -> str:
@@ -319,8 +387,8 @@ def bold_number(number: int) -> str:
     return "".join(BOLD_DIGITS[digit] for digit in str(number))
 
 
-async def track_embed(pool, member: discord.Member, custom_color) -> discord.Embed:
-    """Gives the embed of a member's season track: tier, progress, the tiers ahead and their perks."""
+async def track_text(pool, member: discord.Member, room: int = TEXT_ROOM) -> str:
+    """Gives a member's season track in `room` characters: tier, progress, the tiers ahead and their perks."""
     guild = member.guild
     data = await get_progression_data(pool, guild.id, member.id)
     xp = data["xp"]
@@ -343,20 +411,14 @@ async def track_embed(pool, member: discord.Member, custom_color) -> discord.Emb
     elite = await is_elite_active(pool, member.id, guild.id)
 
     season = get_current_season()
-    embed = discord.Embed(
-        title=f"{member.display_name}'s Progression Track in {guild.name}",
-        description=(
-            f"### [Season {season.id}: **{season.name}**](https://fischl.app/profile) {TRACK_EMOTE}\n-# <a:clock:1382887924273774754> *Season ends <t:{int(season.end_ts)}:R>* {VIEW_FULL_TRACK}\n-# {REPLY_EMOTE} **Earn XP** by purchasing in the shop and completing quests.\n"
-            f"```diff\n"
-            f"+ Current Tier: {tier_display} ({xp} total XP)\n"
-            f"- Status: {'Elite Track Activated' if elite else 'Free Track Only'}\n"
-            f"{next_tier}\n"
-            f"{bar}"
-            f"```\n"
-            f"{track_table(track, current_tier)}\n"
-            "`✅` = Tier reached     `🔄` = In progress     `🔐` = Locked\n"
-        ),
-        color=custom_color or discord.Color.purple(),
+    above = (
+        f"### [Season {season.id}: **{season.name}**](https://fischl.app/profile) {TRACK_EMOTE}\n-# <a:clock:1382887924273774754> *Season ends <t:{int(season.end_ts)}:R>* {VIEW_FULL_TRACK}\n-# {REPLY_EMOTE} **Earn XP** by purchasing in the shop and completing quests.\n"
+        f"```diff\n"
+        f"+ Current Tier: {tier_display} ({xp} total XP)\n"
+        f"- Status: {'Elite Track Activated' if elite else 'Free Track Only'}\n"
+        f"{next_tier}\n"
+        f"{bar}"
+        f"```\n"
     )
 
     stats = await get_user_stats(pool, guild.id, member.id)
@@ -375,18 +437,22 @@ async def track_embed(pool, member: discord.Member, custom_color) -> discord.Emb
         "🏷️ Shop Discount": f"`{stats.get('shop_discount', 0)}%`",
         f"🏰 {KINGDOM_NAME} Discount": f"`{stats.get('domain_discount', 0)}%`",
         "🎨 Custom Accent Color": color,
+        f"{PRESTIGE_EMOTE} Prestige": f"`{data.get('prestige', 0)}`",
     }
-    for name, value in perks.items():
-        embed.add_field(name=name, value=value, inline=True)
-    embed.add_field(
-        name=f"{PRESTIGE_EMOTE} Prestige", value=f"`{data.get('prestige', 0)}`"
+    below = (
+        "\n`✅` = Tier reached     `🔄` = In progress     `🔐` = Locked\n"
+        "### Perks\n"
+        + "\n".join(f"{name} {value}" for name, value in perks.items())
+        + "\n-# XP and perks are counted separately in each server."
     )
-    embed.set_footer(text="Tip: XP Progression is tracked separately per server.")
-    return embed
+    table = track_table(track, current_tier, room - len(above) - len(below))
+    return f"{above}{table}{below}"
 
 
-async def quests_embed(client, member: discord.Member, channel_id: int, custom_color):
-    """Gives the embed of a member's daily, weekly and monthly quests, renewed first when they ran out."""
+async def quests_text(
+    client, member: discord.Member, channel_id: int, room: int = TEXT_ROOM
+) -> str:
+    """Gives a member's daily, weekly and monthly quests in `room` characters, renewed first when they ran out."""
     guild = member.guild
     await update_quest(member.id, guild.id, channel_id, 0, client, refresh_only=True)
     saved = await get_quest_data(client.pool, guild.id, member.id)
@@ -415,26 +481,40 @@ async def quests_embed(client, member: discord.Member, channel_id: int, custom_c
             lines.append(
                 f"-# {REPLY_EMOTE} *Complete all for `+{QUEST_BONUS_XP[duration]}` XP bonus! {UNRESOLVED_EMOTE}*"
             )
-    if not lines:
-        starts = [s.start_ts for s in SEASONS if s.start_ts > time.time()]
-        lines = ["No active quests."]
-        if starts:
-            lines[0] += f" The next season starts <t:{int(min(starts))}:R>."
+    if lines:
+        return fitted(lines, room)
+    starts = [s.start_ts for s in SEASONS if s.start_ts > time.time()]
+    if starts:
+        return f"No active quests. The next season starts <t:{int(min(starts))}:R>."
+    return "No active quests."
 
-    embed = discord.Embed(
-        title=f"{member.display_name}'s Quests in {guild.name}",
-        description="\n".join(lines),
-        color=custom_color or discord.Color.green(),
+
+async def chest_text(pool, member: discord.Member, own: bool) -> tuple[str, int]:
+    """Gives a member's chest streak and the chests they opened, and how many days of a broken streak they may buy back."""
+    guild_id = member.guild.id
+    current, longest, broken = streak_state(
+        await get_chest_streaks(pool, guild_id, member.id)
     )
-    embed.set_footer(text="Tip: Quests reset at the same time chests do.")
-    return embed
+    chests, total_chests = await chest_counts_text(pool, guild_id, member.id)
+    lines = [
+        f"### {MORA_CHEST_NAME}",
+        f"{EMOTE_STREAK} **Streak** {days(current)} {EMOTE_BLANK}"
+        f"{EMOTE_MAX_STREAK} **Best** {days(longest)}",
+        f"{chests}\n**Opened** `{total_chests}`",
+    ]
+    restorable = max(0, longest - current) if broken and own else 0
+    if restorable:
+        lines.append(
+            f"💔 Your streak broke. You can restore up to {days(restorable)} towards"
+            f" your best streak for {MORA_EMOTE} `{STREAK_RESTORE_COST_PER_DAY:,}` a day."
+        )
+    return "\n".join([*lines, STREAK_TIP]), restorable
 
 
-async def sigils_embed(pool, member: discord.Member, channel, custom_color):
-    """Gives the embed of a member's sigils: balance, today's chat earnings and the roles that raise the cap."""
+async def sigils_text(pool, member: discord.Member, channel) -> str:
+    """Gives what a member earned from chat today, the limit, and the roles that raise the limit in this channel."""
     guild = member.guild
     now = datetime.datetime.now(datetime.timezone.utc)
-    balance = await get_sigils_balance(pool, member.id, guild.id)
     today = await get_daily_sigils(pool, member.id, guild.id, now.strftime("%Y-%m-%d"))
     midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
     reset = midnight + datetime.timedelta(days=1)
@@ -450,455 +530,34 @@ async def sigils_embed(pool, member: discord.Member, channel, custom_color):
         if not role:
             continue
         if role not in member.roles:
-            bonuses.append(f"-# {DOT_EMOTE} {role.mention}: `{bonus}`")
+            bonuses.append(f"-# {DOT_EMOTE} {role.mention} `{bonus}`")
             continue
         if str(bonus).startswith("+"):
             cap += int(str(bonus).lstrip("+"))
         else:
             cap = max(cap, int(bonus))
-        bonuses.append(f"{DOT_EMOTE} {role.mention}: `{bonus}` {YES_EMOTE}")
+        bonuses.append(f"{DOT_EMOTE} {role.mention} `{bonus}` {YES_EMOTE}")
 
-    embed = discord.Embed(
-        title=f"{member.display_name}'s {SIGIL_CURRENCY_NAME} in {guild.name}",
-        color=custom_color or discord.Color.purple(),
-    )
-    embed.add_field(name=f"{SIGIL_EMOTE} Balance", value=f"`{balance}`", inline=True)
-    embed.add_field(
-        name="Daily Chat Progress",
-        value=f"`{today.get('earnings', 0)}/{cap}` {SIGIL_CURRENCY_NAME} earned",
-        inline=True,
-    )
-    embed.add_field(
-        name="Reset Time", value=f"<t:{int(reset.timestamp())}:R>", inline=True
-    )
+    lines = [
+        f"### {SIGIL_CURRENCY_NAME} From Chat",
+        f"`{today.get('earnings', 0)}/{cap}` {SIGIL_CURRENCY_NAME} earned today."
+        f" The count resets <t:{int(reset.timestamp())}:R>.",
+    ]
     if bonuses:
-        embed.add_field(
-            name="Role Bonuses to Max Sigils", value="\n".join(bonuses), inline=False
-        )
+        lines += ["**Roles That Raise the Daily Limit**", fitted(bonuses, SHORT_LIST)]
     messages = settings.get("chat_msg_range", list(DEFAULT_CHAT_MSG_RANGE))
-    embed.set_footer(
-        text=f"Tip: Earn a batch of {SIGIL_CURRENCY_NAME} by sending {'-'.join(str(count) for count in messages[:2])} messages in enabled channels."
+    lines.append(
+        f"-# Send {'-'.join(str(count) for count in messages[:2])} messages in a"
+        f" channel that has {SIGIL_CURRENCY_NAME} on to earn a batch."
     )
-    return embed
+    return "\n".join(lines)
 
 
-async def settings_embed(pool, member: discord.Member, channel, custom_color):
-    """Gives the embed of what a member turned off for themselves beside what the channel has on."""
-    guild = member.guild
-    own = await get_user_minigame_settings(pool, guild.id, member.id)
-    here = await get_channel_settings(pool, channel.id) if channel else {}
-    features = (
-        ("Daily Chest Spawning", "chest_disabled", "chests_enabled"),
-        ("Minigame Spawning", "minigame_disabled", "minigames_enabled"),
-        (f"{SIGIL_CURRENCY_NAME} Chat Earning", "sigils_disabled", "chat_enabled"),
-    )
-    embed = discord.Embed(
-        title=f"{member.display_name}'s Settings in {guild.name}",
-        description="A feature works only when both **you** and the **channel** have it enabled.",
-        color=custom_color or discord.Color.blurple(),
-    )
-    embed.add_field(
-        name="Your Server Preferences",
-        value=" \n".join(
-            f"-# {DOT_EMOTE} {name}: {NO_EMOTE_2 if own[off] else YES_EMOTE_2}"
-            for name, off, _ in features
-        ),
-        inline=True,
-    )
-    shown = guild.get_channel(channel.id) if channel else None
-    embed.add_field(
-        name=f"#{shown.name} (Current Channel)" if shown else "Current Channel",
-        value=" \n".join(
-            f"-# {DOT_EMOTE} {name}: {YES_EMOTE if here.get(on, False) else NO_EMOTE}"
-            for name, _, on in features
-        ),
-        inline=True,
-    )
-    embed.set_footer(text="Tip: You can toggle your server preferences at any time.")
-    return embed
-
-
-class RestoreStreakModal(discord.ui.Modal, title="Restore Your Streak"):
-    """Asks how many days of a broken streak to buy back."""
-
-    days = discord.ui.TextInput(
-        label="Days to restore",
-        placeholder="Enter a number of days",
-        required=True,
-        max_length=5,
-    )
-
-    def __init__(self, button_view: discord.ui.View):
-        super().__init__()
-        self.button_view = button_view
-        self.guild_id = button_view.guild_id
-        self.user_id = button_view.user_id
-        self.max_restorable = button_view.max_restorable
-        self.days.placeholder = (
-            f"Enter number of days between 1 and {self.max_restorable}"
-        )
-
-    async def on_submit(self, interaction: discord.Interaction):
-        pool = interaction.client.pool
-        raw = str(self.days.value).strip().replace(",", "")
-        if not raw.isdigit():
-            return await interaction.response.send_message(
-                f"{NO_EMOTE} Enter a whole number of days.", ephemeral=True
-            )
-        restored = int(raw)
-        if restored <= 0:
-            return await interaction.response.send_message(
-                f"{NO_EMOTE} You need to restore at least `1` day.", ephemeral=True
-            )
-        if restored > self.max_restorable:
-            return await interaction.response.send_message(
-                f"{NO_EMOTE} You can restore up to {days(self.max_restorable)}.",
-                ephemeral=True,
-            )
-
-        cost = restored * STREAK_RESTORE_COST_PER_DAY
-        balance = await get_guild_mora(pool, self.user_id, self.guild_id)
-        short = (
-            f"{NO_EMOTE} Restoring {days(restored)} costs {MORA_EMOTE} `{cost:,}`, "
-            f"but you only have {MORA_EMOTE} `{int(balance):,}`."
-        )
-        if balance < cost:
-            return await interaction.response.send_message(short, ephemeral=True)
-
-        current, longest, broken = streak_state(
-            await get_chest_streaks(pool, self.guild_id, self.user_id)
-        )
-        if not broken or longest <= current:
-            return await interaction.response.send_message(
-                f"{NO_EMOTE} Your streak isn't broken anymore, so there's nothing to restore.",
-                ephemeral=True,
-            )
-
-        streak = min(current + restored, longest)
-        paid = await spend_mora(
-            pool,
-            self.user_id,
-            cost,
-            interaction.channel.id,
-            self.guild_id,
-            interaction.client,
-        )
-        if not paid:
-            return await interaction.response.send_message(short, ephemeral=True)
-        today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
-        await upsert_chest_streaks(
-            pool, self.guild_id, self.user_id, streak, longest, today
-        )
-
-        embed = discord.Embed(
-            title=f"{YES_EMOTE} Streak Restored",
-            description=(
-                f"{EMOTE_STREAK} **New Streak:** {days(streak)}\n"
-                f"{EMOTE_MAX_STREAK} **Max Streak:** {days(longest)}\n"
-                f"{MORA_EMOTE} **Cost Paid:** `{cost:,}`"
-            ),
-            color=discord.Color.green(),
-        )
-        self.button_view.stop()
-        await interaction.response.edit_message(embed=embed, view=None)
-
-
-class RestoreStreakView(discord.ui.View):
-    """The button under /streak that opens the restore box."""
-
-    def __init__(self, guild_id: int, user_id: int, max_restorable: int):
-        super().__init__(timeout=180)
-        self.guild_id = guild_id
-        self.user_id = user_id
-        self.max_restorable = max_restorable
-        self.message = None
-
-    async def on_timeout(self) -> None:
-        for child in self.children:
-            child.disabled = True
-        if self.message:
-            try:
-                await self.message.edit(view=self)
-            except discord.HTTPException:
-                pass
-
-    @discord.ui.button(
-        label="Restore Streak", style=discord.ButtonStyle.green, emoji="✨"
-    )
-    async def restore_button(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ):
-        if interaction.user.id != self.user_id:
-            await interaction.response.send_message(NOT_YOURS, ephemeral=True)
-            return
-        await interaction.response.send_modal(RestoreStreakModal(self))
-
-
-class ToggleView(discord.ui.View):
-    """The tabs under /mora; `member` is whose data is shown, and only the one who ran the command may use them."""
-
-    def __init__(
-        self, original_embed, member, command_user_id, custom_color=None, is_elite=False
-    ):
-        super().__init__(timeout=180)
-        self.original_embed = original_embed
-        self.member = member
-        self.command_user_id = command_user_id
-        self.custom_color = custom_color
-        self.message = None
-        self.state = "home"
-        self.select = None
-        self.add_item(profile_link_button())
-        self.purchase_button = ThanksEliteTrack() if is_elite else PurchaseEliteTrack()
-        self.add_item(self.purchase_button)
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if (
-            interaction.user.id == self.command_user_id
-            or interaction.data.get("custom_id") == self.purchase_button.custom_id
-        ):
-            return True
-        await interaction.response.send_message(NOT_YOURS, ephemeral=True)
-        return False
-
-    async def on_timeout(self) -> None:
-        for child in self.children:
-            child.disabled = True
-        if self.message:
-            try:
-                await self.message.edit(view=self)
-            except discord.NotFound:
-                pass
-        self.stop()
-
-    async def show(self, interaction: discord.Interaction, state: str, embed):
-        """Switches to a tab and shows its embed."""
-        self.state = state
-        await self.update_buttons(interaction.client.pool)
-        if interaction.response.is_done():
-            await interaction.edit_original_response(embed=embed, view=self)
-        else:
-            await interaction.response.edit_message(embed=embed, view=self)
-
-    @discord.ui.button(
-        label="Inventory",
-        style=discord.ButtonStyle.blurple,
-        disabled=True,
-        custom_id="home",
-    )
-    async def home_button(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ):
-        await self.show(interaction, "home", self.original_embed)
-
-    @discord.ui.button(label="Stats", style=discord.ButtonStyle.grey, custom_id="graph")
-    async def graph_button(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ):
-        member = self.member
-        await interaction.response.defer()  # drawing can take longer than Discord waits
-        result = await generate_mora_graph(
-            interaction.client.pool, member.id, member.guild.id, member.display_name
-        )
-        if not result:
-            await interaction.followup.send(
-                f"{NO_EMOTE} There are no stats to show yet. Win a minigame or claim a chest first.",
-                ephemeral=True,
-            )
-            return
-
-        graph, stats = result
-        embed = discord.Embed(
-            title=f"{member.display_name}'s Player Statistics in {member.guild.name}",
-            color=self.custom_color or 0x02E6C3,
-        )
-        for index, (name, value) in enumerate(stats.items()):
-            embed.add_field(name=name, value=value, inline=index > 0)
-        embed.set_image(url=await image_link(interaction.client, graph))
-        embed.set_footer(text=STREAK_TIP)
-        await self.show(interaction, "graph", embed)
-
-    @discord.ui.button(label="Track", style=discord.ButtonStyle.grey, custom_id="track")
-    async def track_button(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ):
-        embed = await track_embed(
-            interaction.client.pool, self.member, self.custom_color
-        )
-        await self.show(interaction, "track", embed)
-
-    @discord.ui.button(
-        label="Quests", style=discord.ButtonStyle.grey, custom_id="quests"
-    )
-    async def quests_button(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ):
-        embed = await quests_embed(
-            interaction.client, self.member, interaction.channel.id, self.custom_color
-        )
-        await self.show(interaction, "quests", embed)
-
-    @discord.ui.button(
-        label=KINGDOM_NAME, style=discord.ButtonStyle.grey, custom_id="domain"
-    )
-    async def domain_button(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ):
-        embed = await get_kingdom_embed(
-            self.member,
-            self.member.guild.id,
-            self.custom_color,
-            interaction.client.pool,
-        )
-        await self.show(interaction, "domain", embed)
-
-    @discord.ui.button(
-        label=SIGIL_CURRENCY_NAME, style=discord.ButtonStyle.grey, custom_id="sigils"
-    )
-    async def sigils_button(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ):
-        shown = self.member
-        if interaction.user.id == shown.id:
-            shown = interaction.user
-        embed = await sigils_embed(
-            interaction.client.pool, shown, interaction.channel, self.custom_color
-        )
-        await self.show(interaction, "sigils", embed)
-
-    @discord.ui.button(
-        label="Settings", style=discord.ButtonStyle.grey, custom_id="settings"
-    )
-    async def settings_button(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ):
-        embed = await settings_embed(
-            interaction.client.pool,
-            self.member,
-            interaction.channel,
-            self.custom_color,
-        )
-        await self.show(interaction, "settings", embed)
-
-    async def upgrade_select_callback(self, interaction: discord.Interaction):
-        """Buys the next level of the chosen building."""
-        building = self.select.values[0].replace("upgrade_", "")
-        success, said = await upgrade_building(
-            interaction.user.id, interaction.guild.id, building, interaction
-        )
-        if not success:
-            return await interaction.response.send_message(
-                f"{NO_EMOTE} {said}", ephemeral=True
-            )
-        embed = await get_kingdom_embed(
-            interaction.user,
-            interaction.guild.id,
-            self.custom_color,
-            interaction.client.pool,
-        )
-        await self.show(interaction, "domain", embed)
-        await interaction.followup.send(f"{YES_EMOTE} {said}", ephemeral=True)
-
-    async def settings_select_callback(self, interaction: discord.Interaction):
-        """Turns the chosen feature on or off for the member."""
-        pool, guild_id = interaction.client.pool, interaction.guild.id
-        column, _, label = SETTINGS[self.select.values[0]]
-        own = await get_user_minigame_settings(pool, guild_id, self.member.id)
-        off = not own[column]
-        await upsert_user_minigame_setting(pool, guild_id, self.member.id, column, off)
-        chests = interaction.client.get_cog("TheEventItself")
-        if chests and hasattr(chests, "chest_system"):
-            chests.chest_system.invalidate_flag_cache(guild_id, self.member.id)
-
-        embed = await settings_embed(
-            pool, self.member, interaction.channel, self.custom_color
-        )
-        await self.show(interaction, "settings", embed)
-        await interaction.followup.send(
-            f"{YES_EMOTE} {label} is now **{'disabled' if off else 'enabled'}**.",
-            ephemeral=True,
-        )
-
-    async def upgrade_options(self, pool) -> list:
-        """Gives one choice per building with its next level and price."""
-        guild_id = self.member.guild.id
-        levels = await get_kingdom_buildings(pool, guild_id, self.command_user_id)
-        discount = await get_domain_discount(pool, guild_id, self.command_user_id)
-        options = []
-        for key, info in BUILDINGS.items():
-            level = levels.get(key, 0)
-            cost = calculate_cost(level)
-            lower = apply_discount(cost, discount)
-            price = f"{cost:,}"
-            if discount > 0 and lower < cost:
-                price = f"{lower:,} (discounted)"
-            options.append(
-                discord.SelectOption(
-                    label=f"{info['emoji']} {info['name']}",
-                    description=f"Lv. {level} ➜ Lv. {level+1} | Cost: {price}",
-                    value=f"upgrade_{key}",
-                    emoji=info["emoji"],
-                )
-            )
-        return options
-
-    def locked_select(self, placeholder: str, reason: str, custom_id: str) -> Select:
-        """Gives the greyed-out menu shown to someone looking at another member."""
-        return Select(
-            placeholder=placeholder,
-            options=[discord.SelectOption(label=reason, value="dummy")],
-            disabled=True,
-            custom_id=custom_id,
-            row=2,
-        )
-
-    async def update_buttons(self, pool):
-        """Marks the open tab and puts that tab's menu under the buttons."""
-        for child in self.children:
-            if child.custom_id in TABS:
-                opened = child.custom_id == self.state
-                child.disabled = opened
-                child.style = (
-                    discord.ButtonStyle.blurple if opened else discord.ButtonStyle.grey
-                )
-        if self.select:
-            self.remove_item(self.select)
-            self.select = None
-
-        own = self.member.id == self.command_user_id
-        if self.state == "domain" and not own:
-            self.select = self.locked_select(
-                f"Viewing {KINGDOM_NAME} (Read Only)",
-                "Only the owner can upgrade.",
-                "kingdom_upgrade_select_disabled",
-            )
-        elif self.state == "domain":
-            self.select = Select(
-                placeholder="Choose a building to upgrade...",
-                options=await self.upgrade_options(pool),
-                custom_id="kingdom_upgrade_select",
-                row=2,
-            )
-            self.select.callback = self.upgrade_select_callback
-        elif self.state == "settings" and not own:
-            self.select = self.locked_select(
-                "Viewing Settings (Read Only)",
-                "Only the owner can edit.",
-                "settings_select_disabled",
-            )
-        elif self.state == "settings":
-            self.select = Select(
-                placeholder="Choose a setting to turn on or off...",
-                options=[
-                    discord.SelectOption(label=name, value=key)
-                    for key, (_, name, _) in SETTINGS.items()
-                ],
-                custom_id="settings_select",
-                row=2,
-            )
-            self.select.callback = self.settings_select_callback
-        if self.select:
-            self.add_item(self.select)
+def kingdom_text(embed: discord.Embed) -> str:
+    """Gives the kingdom embed as text: its title, description, one line pair per building, and its footer."""
+    lines = [f"### {embed.title}", embed.description]
+    lines += [f"**{field.name}**\n{field.value}" for field in embed.fields]
+    return "\n".join([*lines, f"-# {embed.footer.text}"])
 
 
 def owned_line(name, count: int, since: int, pinned: bool) -> str:
@@ -911,7 +570,7 @@ def owned_line(name, count: int, since: int, pinned: bool) -> str:
 
 
 def inventory_text(items: list) -> str:
-    """Lists what a member bought, pinned first, cut to fit one embed field."""
+    """Lists what a member bought, pinned first, cut to the room one list has."""
     groups = {True: {}, False: {}}
     for name, _, cost, _, timestamp, pinned, *_ in items:
         if cost == 0:
@@ -926,19 +585,11 @@ def inventory_text(items: list) -> str:
     if not lines:
         return f"Nothing bought yet. Browse the {SlashCommand('shop')} and buy with {SlashCommand('buy')}."
 
-    text, shown = "", 0
-    for line in lines:
-        if len(text) + len(line) + MORE_LINE_ROOM > FIELD_LIMIT:
-            break
-        text += line + "\n"
-        shown += 1
-    if shown < len(lines):
-        text += f"*({len(lines) - shown} more...)*"
-    return text.strip()
+    return fitted(lines)
 
 
 def milestones_text(milestones: list, items: list) -> str:
-    """Lists the milestones a member earned, lowest first."""
+    """Lists the milestones a member earned, lowest first, cut to the room one list has."""
     earned = {name: timestamp for name, _, cost, _, timestamp, *_ in items if cost == 0}
     reached = sorted(
         (milestone for milestone in milestones if milestone[1] in earned),
@@ -946,9 +597,11 @@ def milestones_text(milestones: list, items: list) -> str:
     )
     if not reached:
         return f"No {SlashCommand('milestones')} earned yet. Keep earning {CURRENCY_NAME} to reach one."
-    return "".join(
-        f"- {f'<@&{reward}>' if is_role(reward) else reward} - *Earned at {MORA_EMOTE} `{threshold:,}` <t:{earned[reward]}:R>*\n"
-        for _, reward, threshold, *_ in reached
+    return fitted(
+        [
+            f"- {f'<@&{reward}>' if is_role(reward) else reward} - *Earned at {MORA_EMOTE} `{threshold:,}` <t:{earned[reward]}:R>*"
+            for _, reward, threshold, *_ in reached
+        ]
     )
 
 
@@ -966,128 +619,563 @@ def title_line(cosmetics: dict):
     return None
 
 
+async def profile_look(client, member: discord.Member) -> dict:
+    """Gives what stays as it is while a panel is open: a member's totals, title, colour and drawn card."""
+    pool, guild = client.pool, member.guild
+    global_total, global_rank = await standing(
+        pool, "minigame_mora", "count", member.id
+    )
+    global_sigils, global_sigils_rank = await standing(
+        pool, "minigame_sigils", "earnings", member.id
+    )
+    guild_total, guild_rank = await standing(
+        pool, "minigame_mora", "count", member.id, guild.id
+    )
+    guild_sigils, guild_sigils_rank = await standing(
+        pool, "minigame_sigils", "earnings", member.id, guild.id
+    )
+
+    cosmetics = await get_cosmetics(pool, guild.id, member.id) or {}
+    elite = await is_elite_active(pool, member.id, guild.id)
+    color_hex = cosmetics.get("selected_embed_color_hex") if elite else None
+
+    animated = cosmetics.get("selected_animated_background") if elite else None
+    frame = cosmetics.get("selected_profile_frame")
+    customized = (
+        os.path.isfile(f"{INVENTORY_BG_PATH}/{member.id}.png")
+        or bool(frame)
+        or bool(animated)
+    )
+    look = {}
+    if customized:
+        background = f"{INVENTORY_BG_PATH}/{member.id}.png"
+        if animated:
+            background = f"{ANIMATED_INVENTORY_BG_PATH}/{animated}"
+            if not os.path.exists(background) and not animated.lower().endswith(".gif"):
+                background = f"{background}.gif"
+        look = {"bg": background, "profile_frame": frame or None}
+    card = await createProfileCard(
+        member,
+        f"{int(guild_total):,}",
+        guild_rank,
+        f"{int(guild_sigils):,}",
+        guild_sigils_rank,
+        f"{int(global_total):,}",
+        global_rank,
+        f"{int(global_sigils):,}",
+        global_sigils_rank,
+        accent_color_hex=color_hex,
+        font_name=cosmetics.get("selected_font") if elite else None,
+        **look,
+    )
+    everywhere = None
+    if global_rank != "N/A" or global_sigils_rank != "N/A":
+        everywhere = (
+            f"**All Servers**\n"
+            f"{GLOBAL_MORA_EMOTE} **`{int(global_total):,}`** {CURRENCY_NAME} {EMOTE_BLANK}"
+            f"{GLOBAL_SIGIL_EMOTE} **`{int(global_sigils):,}`** {SIGIL_CURRENCY_NAME}"
+        )
+    return {
+        "color": discord.Color(int(color_hex, 16)) if color_hex else None,
+        "elite": elite,
+        "title": title_line(cosmetics),
+        "customized": customized,
+        "everywhere": everywhere,
+        "card": Picture(await image_link(client, discord.File(card))),
+    }
+
+
+class RestoreStreak(Modal, title="Restore Your Streak"):
+    """Asks how many days of a broken streak to buy back."""
+
+    def __init__(self, panel: "MoraPanel", most: int):
+        super().__init__(timeout=LIFETIME)
+        self.panel, self.most = panel, most
+        self.days = TextInput(label=f"Days to Restore (1 to {most})", max_length=5)
+        self.add_item(self.days)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        """Checks the number typed, restores the streak for Mora, and shows the panel again."""
+        await interaction.response.defer()
+        raw = str(self.days.value).strip().replace(",", "")
+        if not raw.isdigit():
+            return await say(interaction, f"{NO_EMOTE} Enter a whole number of days.")
+        restored = int(raw)
+        if restored <= 0:
+            return await say(
+                interaction, f"{NO_EMOTE} You need to restore at least `1` day."
+            )
+        if restored > self.most:
+            return await say(
+                interaction, f"{NO_EMOTE} You can restore up to {days(self.most)}."
+            )
+        said = await one_payment(interaction, restore_streak(interaction, restored))
+        await self.panel.show(interaction, "quests")
+        await say(interaction, said)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception):
+        """Answers with the apology and logs."""
+        await self.panel.on_error(interaction, error, None)
+
+
+async def one_payment(interaction: discord.Interaction, payment) -> str:
+    """Runs a member's payment unless another of theirs is running in this server; gives what to tell them."""
+    key = (interaction.guild.id, interaction.user.id)
+    if key in PAYING:
+        payment.close()
+        return panels.STILL_WORKING
+    PAYING.add(key)
+    try:
+        return await payment
+    finally:
+        PAYING.discard(key)
+
+
+async def restore_streak(interaction: discord.Interaction, restored: int) -> str:
+    """Buys back days of the member's broken streak; gives what to tell them."""
+    pool, client = interaction.client.pool, interaction.client
+    guild_id, user_id = interaction.guild.id, interaction.user.id
+    cost = restored * STREAK_RESTORE_COST_PER_DAY
+    balance = await get_guild_mora(pool, user_id, guild_id)
+    short = (
+        f"{NO_EMOTE} Restoring {days(restored)} costs {MORA_EMOTE} `{cost:,}`, "
+        f"but you only have {MORA_EMOTE} `{int(balance):,}`."
+    )
+    if balance < cost:
+        return short
+
+    current, longest, broken = streak_state(
+        await get_chest_streaks(pool, guild_id, user_id)
+    )
+    if not broken or longest <= current:
+        return f"{NO_EMOTE} Your streak isn't broken anymore, so there's nothing to restore."
+
+    streak = min(current + restored, longest)
+    today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+
+    async def save(conn):
+        """Saves the streak in the transaction that takes the Mora."""
+        await upsert_chest_streaks(conn, guild_id, user_id, streak, longest, today)
+
+    if not await spend_mora_with(
+        pool, user_id, cost, interaction.channel.id, guild_id, client, save
+    ):
+        return short
+    return (
+        f"{YES_EMOTE} Your streak is back at {days(streak)}."
+        f" You paid {MORA_EMOTE} `{cost:,}`."
+    )
+
+
+class MoraPanel(LayoutView):
+    """The /mora panel: the Profile, Progress and Kingdom of `member`, for the member who opened it."""
+
+    def __init__(self, member: discord.Member, viewer_id: int, look: dict):
+        super().__init__(timeout=None)
+        self.member, self.viewer_id, self.look = member, viewer_id, look
+        self.page, self.closed = "profile", False
+        self.header, self.blocks, self.controls = "", [], []
+        self.elite_id = None
+        self._state = self._edit = self._timer = None
+
+    @property
+    def own(self) -> bool:
+        """Says whether the member using the panel is the one it shows."""
+        return self.viewer_id == self.member.id
+
+    async def open(self, interaction: discord.Interaction, page="profile", **where):
+        """Sends the panel, opened on a page, as the answer to an interaction that was already acknowledged."""
+        self._state = interaction._state
+        if not await self.load(interaction, page):
+            return await say(interaction, NO_STATS)
+        sent = await interaction.followup.send(view=self, wait=True, **where)
+        self.keep(sent.edit)
+
+    async def show(self, interaction: discord.Interaction, page: str):
+        """Shows a page on the panel after a press that was already acknowledged."""
+        if self.closed:
+            return
+        if not await self.load(interaction, page):
+            return await say(interaction, NO_STATS)
+        await interaction.edit_original_response(view=self)
+        self.keep(interaction.edit_original_response)
+
+    async def load(self, interaction: discord.Interaction, page: str) -> bool:
+        """Reads a page and draws it; False, with the panel left as it was, when the page has nothing to show."""
+        pool, member = interaction.client.pool, self.member
+        if interaction.user.id == member.id:
+            member = self.member = interaction.user
+        mora = await get_guild_mora(pool, member.id, member.guild.id)
+        sigils = await get_sigils_balance(pool, member.id, member.guild.id)
+        header = self.heading(int(mora), int(sigils))
+        found = await getattr(self, page)(interaction, TEXT_ROOM - len(header))
+        if found is None:
+            return False
+        self.page, self.header = page, header
+        self.blocks, self.controls = found
+        self.draw()
+        return True
+
+    def heading(self, mora: int, sigils: int) -> str:
+        """Gives the top of every page: the member's name, title, and balance in this server."""
+        title = self.look["title"]
+        lines = [
+            f"## {self.member.display_name}",
+            f"{GUILD_MORA_EMOTE} **`{mora:,}`** {CURRENCY_NAME} {EMOTE_BLANK}"
+            f"{GUILD_SIGIL_EMOTE} **`{sigils:,}`** {SIGIL_CURRENCY_NAME}",
+            f"-# {self.member.guild.name}",
+        ]
+        if title:
+            lines.insert(1, title[:TITLE_LIMIT])
+        return "\n".join(lines)
+
+    async def profile(self, interaction: discord.Interaction, room: int):
+        """Gives the Profile tab: the card, totals everywhere, what was bought and earned, and Sigils from chat."""
+        pool, member, look = interaction.client.pool, self.member, self.look
+        guild = member.guild
+        items = await get_user_inventory(pool, member.id, guild.id)
+        milestones = await get_milestones_list(pool, guild.id)
+        levels = await get_kingdom_buildings(pool, guild.id, member.id)
+        level = sum(levels.values())
+        notes = []
+        if level > 0:
+            notes.append(
+                f"-# {KINGDOM_NAME} Rank {get_rank_title(level)} (Lv. {level})"
+            )
+        if self.own and not look["customized"]:
+            notes.append(
+                f"-# Give your profile a background, frame and title with {SlashCommand('customize')}."
+            )
+        if self.own:
+            notes.append(
+                f"-# Choose what includes you in this server with {SlashCommand(SETTINGS_COMMAND)}."
+            )
+        blocks = [
+            look["card"],
+            look["everywhere"],
+            f"### Inventory\n{inventory_text(items)}",
+            f"### Milestones\n{milestones_text(milestones, items)}",
+            await sigils_text(pool, member, interaction.channel),
+            "\n".join(notes),
+        ]
+        return [block for block in blocks if block], []
+
+    async def quests(self, interaction: discord.Interaction, room: int):
+        """Gives the first Progress page: the quests, then the chest streak with its restore button."""
+        chest, restorable = await chest_text(
+            interaction.client.pool, self.member, self.own
+        )
+        tip = "-# Quests reset at the same time chests do."
+        quests = await quests_text(
+            interaction.client,
+            self.member,
+            interaction.channel.id,
+            room - len(chest) - len(tip) - 1,
+        )
+        controls = []
+        if restorable:
+            restore = Button(
+                label="Restore Streak",
+                style=discord.ButtonStyle.success,
+                emoji="✨",
+                custom_id="mora:restore",
+            )
+            restore.callback = functools.partial(self.ask_days, restorable)
+            controls.append(ActionRow(restore))
+        return [f"{quests}\n{tip}", chest], controls
+
+    async def track(self, interaction: discord.Interaction, room: int):
+        """Gives the Track page of Progress."""
+        return [await track_text(interaction.client.pool, self.member, room)], []
+
+    async def stats(self, interaction: discord.Interaction, room: int):
+        """Gives the Stats page of Progress with its graph, or None when the member earned nothing yet."""
+        member = self.member
+        result = await generate_mora_graph(
+            interaction.client.pool, member.id, member.guild.id, member.display_name
+        )
+        if not result:
+            return None
+        graph, stats = result
+        text = "\n".join(f"{name} {value}" for name, value in stats.items())
+        link = Picture(await image_link(interaction.client, graph))
+        return [f"### Statistics\n{text}", link], []
+
+    async def kingdom(self, interaction: discord.Interaction, room: int):
+        """Gives the Kingdom tab, with the upgrade menu when it is the member's own."""
+        pool, member = interaction.client.pool, self.member
+        embed = await get_kingdom_embed(member, member.guild.id, None, pool)
+        if not self.own:
+            note = f"-# Only {member.display_name} can upgrade this {KINGDOM_NAME}."
+            return [f"{kingdom_text(embed)}\n{note}"], []
+        menu = Select(
+            placeholder="Choose a building to upgrade",
+            options=await self.upgrade_options(pool),
+            custom_id="mora:upgrade",
+        )
+        menu.callback = functools.partial(self.upgrade, menu)
+        return [kingdom_text(embed)], [ActionRow(menu)]
+
+    async def upgrade_options(self, pool) -> list:
+        """Gives one choice per building with its next level and price."""
+        guild_id = self.member.guild.id
+        levels = await get_kingdom_buildings(pool, guild_id, self.viewer_id)
+        discount = await get_domain_discount(pool, guild_id, self.viewer_id)
+        options = []
+        for key, info in BUILDINGS.items():
+            level = levels.get(key, 0)
+            cost = calculate_cost(level)
+            lower = apply_discount(cost, discount)
+            price = f"{cost:,}"
+            if discount > 0 and lower < cost:
+                price = f"{lower:,} (discounted)"
+            options.append(
+                discord.SelectOption(
+                    label=info["name"],
+                    description=f"Lv. {level} ➜ Lv. {level+1} | Cost: {price}",
+                    value=f"upgrade_{key}",
+                    emoji=info["emoji"],
+                )
+            )
+        return options
+
+    async def upgrade(self, menu: Select, interaction: discord.Interaction):
+        """Buys the next level of the chosen building, one upgrade at a time for a member."""
+        await interaction.response.defer()
+        building = menu.values[0].replace("upgrade_", "")
+        said = await one_payment(interaction, self.buy_level(interaction, building))
+        await self.show(interaction, "kingdom")
+        await say(interaction, said)
+
+    async def buy_level(self, interaction: discord.Interaction, building: str) -> str:
+        """Pays for a building's next level; gives what to tell the member."""
+        success, said = await upgrade_building(
+            interaction.user.id, interaction.guild.id, building, interaction
+        )
+        return f"{YES_EMOTE if success else NO_EMOTE} {said}"
+
+    async def ask_days(self, most: int, interaction: discord.Interaction):
+        """Opens the box that asks how many days of the streak to restore."""
+        await interaction.response.send_modal(RestoreStreak(self, most))
+
+    async def turn(self, page: str, interaction: discord.Interaction):
+        """Acknowledges a press on a tab, then shows its page; the Stats graph is drawn after that."""
+        await interaction.response.defer()
+        await self.show(interaction, page)
+
+    def tab(self, name: str, page: str, opened: bool) -> Button:
+        """Gives the button that opens a page; the one already open is lit and cannot be pressed."""
+        style = discord.ButtonStyle.primary if opened else discord.ButtonStyle.secondary
+        made = Button(
+            label=LABELS[name], style=style, disabled=opened, custom_id=f"mora:{name}"
+        )
+        made.callback = functools.partial(self.turn, page)
+        return made
+
+    def navigation(self) -> list:
+        """Gives the rows under a page: the pages of the open tab when it has several, the tabs, and the links."""
+        here = next(tab for tab, pages in TABS.items() if self.page in pages)
+        rows = []
+        if len(TABS[here]) > 1:
+            rows.append(
+                ActionRow(
+                    *(self.tab(page, page, page == self.page) for page in TABS[here])
+                )
+            )
+        rows.append(
+            ActionRow(*(self.tab(tab, TABS[tab][0], tab == here) for tab in TABS))
+        )
+        elite = ThanksEliteTrack() if self.look["elite"] else PurchaseEliteTrack()
+        self.elite_id = elite.custom_id
+        return [*rows, ActionRow(profile_link_button(), elite)]
+
+    def draw(self) -> None:
+        """Builds the message from the page last read: the header, its sections, then the controls or the closing note."""
+        self.clear_items()
+        frame = Container(accent_color=self.look["color"] or discord.Color.gold())
+        frame.add_item(TextDisplay(self.header))
+        for block in self.blocks:
+            if isinstance(block, Picture):
+                frame.add_item(MediaGallery(discord.MediaGalleryItem(block)))
+                continue
+            frame.add_item(Separator())
+            frame.add_item(TextDisplay(block))
+        frame.add_item(Separator())
+        if self.closed:
+            frame.add_item(TextDisplay(CLOSED))
+            rows = [ActionRow(profile_link_button())]
+        else:
+            rows = [*self.controls, *self.navigation()]
+        for row in rows:
+            frame.add_item(row)
+        self.add_item(frame)
+
+    def keep(self, edit) -> None:
+        """Remembers how to edit the panel's message and restarts the time the panel stays open."""
+        if self.closed:
+            return
+        self._edit = edit
+        if self._timer:
+            self._timer.cancel()
+        self._timer = asyncio.create_task(self.close_later())
+
+    async def close_later(self) -> None:
+        """Waits out the panel's lifetime, then takes its controls away and names the command that opens a new one."""
+        await asyncio.sleep(LIFETIME)
+        self.closed = True
+        self.stop()
+        store = getattr(self._state, "_view_store", None)
+        getattr(store, "_views", {}).pop(getattr(self, "_cache_key", None), None)
+        self.draw()
+        with contextlib.suppress(discord.HTTPException):
+            await self._edit(view=self)
+
+    async def copy(self, interaction: discord.Interaction, page: str) -> None:
+        """Sends whoever pressed a tab of someone else's panel their own private panel, opened on that page."""
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        panel = MoraPanel(self.member, interaction.user.id, self.look)
+        await panel.open(interaction, page, ephemeral=True)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        """Lets the member who opened the panel use it; anyone may open the Elite offer, and a tab gives anyone else their own copy."""
+        pressed = interaction.data.get("custom_id")
+        if interaction.user.id == self.viewer_id or pressed == self.elite_id:
+            return True
+        name = f"{pressed}".removeprefix("mora:")
+        if name in TABS:
+            await self.copy(interaction, TABS[name][0])
+        elif name in LABELS:
+            await self.copy(interaction, name)
+        else:
+            await say(interaction, NOT_YOURS)
+        return False
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item):
+        """Answers a failed press with the apology and keeps the details in the log."""
+        log.error("The /%s panel failed", BALANCE_COMMAND, exc_info=error)
+        with contextlib.suppress(discord.HTTPException):
+            await say(interaction, WENT_WRONG)
+
+
+class SettingsPanel(panels.Panel):
+    """The /mora-settings panel: what a member turned on and off for themselves in this server."""
+
+    title = "Your Minigame Settings"
+    intro = "Choose what includes you in this server. A change here is only for you."
+    apology = WENT_WRONG
+    status = False
+
+    def __init__(self, interaction: discord.Interaction):
+        super().__init__(interaction)
+        self.channel, self.pool = interaction.channel, interaction.client.pool
+        self.member = getattr(interaction.namespace, "user", None) or interaction.user
+        if self.member.id != self.owner_id:
+            self.title = f"{self.member.display_name}'s Minigame Settings"
+            self.intro = "What this member has on for themselves in this server."
+
+    async def load(self) -> None:
+        """Reads what the member turned off and what this channel has on."""
+        self.off = await get_user_minigame_settings(
+            self.pool, self.guild.id, self.member.id
+        )
+        self.here = await get_channel_settings(self.pool, self.channel.id) or {}
+
+    def settings(self) -> list:
+        """Lists each switch with what it does as it stands, then what this channel has on."""
+        own = self.member.id == self.owner_id
+        rows, on_here = [], []
+        for column, needed, name, when_on, when_off in SWITCHES:
+            off = self.off[column]
+            switch = None
+            if own:
+                switch = self.button(
+                    "Turn On" if off else "Turn Off",
+                    functools.partial(self.flip, column),
+                    discord.ButtonStyle.success if off else discord.ButtonStyle.danger,
+                )
+            does = when_off if off else when_on
+            value = (
+                f"{'Off' if off else 'On'}. {does}" if own else "Off" if off else "On"
+            )
+            rows.append(panels.Setting(name, value, switch))
+            if self.here.get(needed, False):
+                on_here.append(name)
+        return [*rows, panels.Setting("This Channel", self.channel_line(on_here))]
+
+    def channel_line(self, on_here: list) -> str:
+        """Says which of the three an admin has on in this channel."""
+        has = (
+            f"{listed(on_here)} {'is' if len(on_here) == 1 else 'are'} on"
+            if on_here
+            else "None of these is on"
+        )
+        return (
+            f"{has} in <#{self.channel.id}>. Each one works only in channels where"
+            f" an admin has it on, with {SlashCommand('events settings')}."
+        )
+
+    async def flip(self, column: str, interaction: discord.Interaction) -> None:
+        """Turns one switch the other way for the member."""
+        guild_id, user_id = self.guild.id, self.owner_id
+        own = await get_user_minigame_settings(self.pool, guild_id, user_id)
+        await upsert_user_minigame_setting(
+            self.pool, guild_id, user_id, column, not own[column]
+        )
+        chests = interaction.client.get_cog("TheEventItself")
+        if chests and hasattr(chests, "chest_system"):
+            chests.chest_system.invalidate_flag_cache(guild_id, user_id)
+
+
+def gift_notice(donor, user, amount: int, tax_rate, tax: int) -> LayoutView:
+    """Gives the one public message of a gift: who gave what to whom, and what the giver paid."""
+    notice = LayoutView(timeout=None)
+    notice.add_item(
+        Container(
+            TextDisplay(
+                f"### {GIFT_STAR} Gift Sent\n"
+                f"{donor.mention} gifted {user.mention} {MORA_EMOTE} `{amount:,}`.\n"
+                f"-# {donor.display_name} paid {MORA_EMOTE} `{amount + tax:,}`, which is"
+                f" the gift plus {tax_rate}% gift tax of {MORA_EMOTE} `{tax:,}`."
+            ),
+            accent_color=0x2ECC71,
+        )
+    )
+    return notice
+
+
 class Mora(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
 
     @app_commands.command(
-        name=BALANCE_COMMAND, description=f"Check a member's {CURRENCY_NAME} inventory"
+        name=BALANCE_COMMAND,
+        description=f"See a member's {CURRENCY_NAME}, progress and {KINGDOM_NAME}",
     )
+    @app_commands.guild_only()
     @app_commands.describe(user="The member to look at (yourself if left empty)")
     async def mora(self, interaction: discord.Interaction, user: discord.Member = None):
         await interaction.response.defer(thinking=True)
         user = user or interaction.user
-        pool, guild = interaction.client.pool, interaction.guild
+        look = await profile_look(interaction.client, user)
+        await MoraPanel(user, interaction.user.id, look).open(interaction)
 
-        global_total, global_rank = await standing(
-            pool, "minigame_mora", "count", user.id
-        )
-        global_sigils, global_sigils_rank = await standing(
-            pool, "minigame_sigils", "earnings", user.id
-        )
-        guild_total, guild_rank = await standing(
-            pool, "minigame_mora", "count", user.id, guild.id
-        )
-        guild_sigils, guild_sigils_rank = await standing(
-            pool, "minigame_sigils", "earnings", user.id, guild.id
-        )
-
-        cosmetics = await get_cosmetics(pool, guild.id, user.id) or {}
-        elite = await is_elite_active(pool, user.id, guild.id)
-        color_hex = cosmetics.get("selected_embed_color_hex") if elite else None
-        custom_color = discord.Color(int(color_hex, 16)) if color_hex else None
-
-        embed = discord.Embed(
-            title=f"{user.display_name}'s Inventory in {guild.name}",
-            description="",
-            color=custom_color or discord.Color.gold(),
-        )
-        if guild_rank != "N/A":
-            embed.add_field(
-                name=guild.name,
-                value=(
-                    f"{GUILD_MORA_EMOTE} {CURRENCY_NAME}: **`{int(guild_total):,}`**\n"
-                    f"{GUILD_SIGIL_EMOTE} {SIGIL_CURRENCY_NAME}: **`{int(guild_sigils):,}`**"
-                ),
-                inline=True,
-            )
-        if global_rank != "N/A":
-            embed.add_field(
-                name="Global",
-                value=(
-                    f"{GLOBAL_MORA_EMOTE} {CURRENCY_NAME}: **`{int(global_total):,}`**\n"
-                    f"{GLOBAL_SIGIL_EMOTE} {SIGIL_CURRENCY_NAME}: **`{int(global_sigils):,}`**"
-                ),
-                inline=True,
-            )
-
-        items = await get_user_inventory(pool, user.id, guild.id)
-        embed.add_field(
-            name="Server Inventory", value=inventory_text(items), inline=False
-        )
-        milestones = await get_milestones_list(pool, guild.id)
-        embed.add_field(
-            name="Server Milestones",
-            value=milestones_text(milestones, items),
-            inline=False,
-        )
-        title = title_line(cosmetics)
-        if title:
-            embed.description = f"{title}\n{embed.description}"
-
-        animated = cosmetics.get("selected_animated_background") if elite else None
-        frame = cosmetics.get("selected_profile_frame")
-        customized = (
-            os.path.isfile(f"{INVENTORY_BG_PATH}/{user.id}.png")
-            or bool(frame)
-            or bool(animated)
-        )
-        look = {}
-        if customized:
-            background = f"{INVENTORY_BG_PATH}/{user.id}.png"
-            if animated:
-                background = f"{ANIMATED_INVENTORY_BG_PATH}/{animated}"
-                if not os.path.exists(background) and not animated.lower().endswith(
-                    ".gif"
-                ):
-                    background = f"{background}.gif"
-            look = {"bg": background, "profile_frame": frame or None}
-        card = await createProfileCard(
-            user,
-            f"{int(guild_total):,}",
-            guild_rank,
-            f"{int(guild_sigils):,}",
-            guild_sigils_rank,
-            f"{int(global_total):,}",
-            global_rank,
-            f"{int(global_sigils):,}",
-            global_sigils_rank,
-            accent_color_hex=color_hex,
-            font_name=cosmetics.get("selected_font") if elite else None,
-            **look,
-        )
-
-        levels = await get_kingdom_buildings(pool, guild.id, user.id)
-        kingdom_level = sum(levels.values())
-        if kingdom_level > 0:
-            embed.set_footer(
-                text=f"{KINGDOM_NAME} Rank: {get_rank_title(kingdom_level)} (Lv. {kingdom_level}) "
-            )
-        embed.set_image(url=await image_link(interaction.client, discord.File(card)))
-
-        view = ToggleView(
-            embed, user, interaction.user.id, custom_color=custom_color, is_elite=elite
-        )
-        view.message = await interaction.followup.send(embed=embed, view=view)
-        if not customized:
-            await interaction.followup.send(
-                f"💡 Tip: Give your inventory a custom background, profile frame and titles with {SlashCommand('customize')}.",
-                ephemeral=True,
-            )
+    @app_commands.command(
+        name=SETTINGS_COMMAND,
+        description="Choose which chat minigame features include you in this server",
+    )
+    @app_commands.guild_only()
+    @app_commands.describe(
+        user="The member whose settings to look at (your own if left empty)"
+    )
+    async def settings(
+        self, interaction: discord.Interaction, user: discord.Member = None
+    ):
+        await SettingsPanel.open(interaction)
 
     @app_commands.command(
         name="gift", description=f"Gift {CURRENCY_NAME} to another member"
     )
+    @app_commands.guild_only()
     @app_commands.describe(
         user=f"The member to gift {CURRENCY_NAME} to",
         amount=f"The amount of {CURRENCY_NAME} to gift (tax is added on top)",
@@ -1095,7 +1183,7 @@ class Mora(commands.Cog):
     async def gift(
         self, interaction: discord.Interaction, user: discord.Member, amount: int
     ):
-        await interaction.response.defer()
+        await interaction.response.defer(ephemeral=True)
         client, pool = interaction.client, interaction.client.pool
         guild_id, channel_id = interaction.guild.id, interaction.channel.id
         donor = interaction.user
@@ -1113,98 +1201,82 @@ class Mora(commands.Cog):
         elif user.bot:
             problem = f"{NO_EMOTE} You can't gift {MORA_EMOTE} to a bot."
         if problem:
-            return await interaction.followup.send(problem)
+            return await say(interaction, problem)
 
         tax_rate = stats["gift_tax"]
         tax = int(amount * tax_rate / 100)
         total_cost = amount + tax
+        price = (
+            f"{MORA_EMOTE} `{total_cost:,}`, which is the gift plus your"
+            f" {tax_rate}% gift tax of {MORA_EMOTE} `{tax:,}`"
+        )
+
+        def short(balance) -> str:
+            """Gives the refusal for a balance that does not cover the gift and its tax."""
+            return f"{NO_EMOTE} This gift costs {price}, but you only have {MORA_EMOTE} `{int(balance):,}`."
+
+        donor_mora = await get_guild_mora(pool, donor.id, guild_id)
+        if donor_mora < total_cost:
+            return await say(interaction, short(donor_mora))
+
+        offer = Confirm(donor.id, "Send Gift")
+        offer.yes.style = discord.ButtonStyle.success
+        asked = await interaction.followup.send(
+            f"**Gift {MORA_EMOTE} `{amount:,}` to {user.mention}?**\n"
+            f"You pay {price}.\n"
+            f"{user.mention} receives {MORA_EMOTE} `{amount:,}`.",
+            view=offer,
+            ephemeral=True,
+            wait=True,
+        )
+        await offer.wait()
+        press = offer.interaction
+        if not offer.confirmed:
+            unsent = f"{NO_EMOTE} You didn't confirm in time, so nothing was sent. Run {SlashCommand('gift')} again to send it."
+            with contextlib.suppress(discord.HTTPException):
+                if press:
+                    await press.response.edit_message(content=CANCELLED, view=None)
+                else:
+                    await asked.edit(content=unsent, view=None)
+            return
+
+        await press.response.defer()
         donor_mora = await get_guild_mora(pool, donor.id, guild_id)
         recipient_mora = await get_guild_mora(pool, user.id, guild_id)
-        if donor_mora < total_cost or not await spend_mora(
-            pool, donor.id, total_cost, channel_id, guild_id, client
-        ):
-            return await interaction.followup.send(
-                f"{NO_EMOTE} This gift costs {MORA_EMOTE} `{total_cost:,}` ({MORA_EMOTE} `{amount:,}` plus {tax_rate}% tax), but you only have {MORA_EMOTE} `{int(donor_mora):,}`."
+        try:
+            sent = await gift_mora(
+                pool,
+                donor.id,
+                user.id,
+                client.user.id,
+                amount,
+                tax,
+                channel_id,
+                guild_id,
+                client,
+            )
+        except Exception as error:
+            log.error("A gift could not be paid", exc_info=error)
+            return await press.edit_original_response(content=UNPAID, view=None)
+        if not sent:
+            return await press.edit_original_response(
+                content=short(donor_mora), view=None
             )
 
-        await addMora(
-            pool, user.id, amount, channel_id, guild_id, client, bypass_boost=True
+        await press.edit_original_response(
+            content=f"{YES_EMOTE} Your gift was sent.", view=None
         )
-        await addMora(
-            pool, client.user.id, tax, channel_id, guild_id, client, bypass_boost=True
-        )
-
-        embed = discord.Embed(
-            title="<a:2_star:1366158196213022800> Gift Sent",
-            description=(
-                f"**Sender:** {donor.mention}\n"
-                f"**Paid:** {MORA_EMOTE} `{total_cost:,}`\n"
-                f"-# Gift {MORA_EMOTE} `{amount:,}` + {tax_rate}% gift tax {MORA_EMOTE} `{tax:,}`\n\n"
-                f"**Recipient:** {user.mention}\n"
-                f"**Received:** {MORA_EMOTE} `{amount:,}`"
+        await press.followup.send(
+            view=gift_notice(donor, user, amount, tax_rate, tax),
+            allowed_mentions=discord.AllowedMentions(
+                everyone=False, roles=False, users=[user]
             ),
-            color=0x2ECC71,
-        )
-        embed.set_footer(
-            text="Sharing is caring! You just made someone's day a little brighter!"
-        )
-        await interaction.followup.send(
-            content=f"{user.mention} has been blessed by {donor.mention}! <a:2_star:1366158196213022800>",
-            embed=embed,
         )
 
         quests = {"gift_mora": amount, "gift_mora_unique": user.id}
         if recipient_mora < donor_mora:
             quests["gift_mora_poorer"] = 1
         await update_quest(donor.id, guild_id, channel_id, quests, client)
-
-    @app_commands.command(
-        name="streak", description=f"Check your {MORA_CHEST_NAME} streak"
-    )
-    async def streak(self, interaction: discord.Interaction):
-        await interaction.response.defer(thinking=True)
-        pool, guild_id, user = (
-            interaction.client.pool,
-            interaction.guild.id,
-            interaction.user,
-        )
-        current, longest, broken = streak_state(
-            await get_chest_streaks(pool, guild_id, user.id)
-        )
-        chests, total_chests = await chest_counts_text(pool, guild_id, user.id)
-
-        embed = discord.Embed(
-            title=f"{user.display_name}'s {MORA_CHEST_NAME} Streak",
-            description="",
-            color=discord.Color.gold(),
-        )
-        embed.add_field(
-            name=f"`📦` {MORA_CHEST_NAME}s",
-            value=f"{chests}\n**Total:** `{total_chests}`",
-            inline=False,
-        )
-        embed.add_field(
-            name="Current Streak", value=f"{EMOTE_STREAK} {days(current)}", inline=True
-        )
-        embed.add_field(
-            name="Max Streak", value=f"{EMOTE_MAX_STREAK} {days(longest)}", inline=True
-        )
-        embed.set_footer(text=STREAK_TIP)
-
-        restorable = max(0, longest - current)
-        if not broken or restorable == 0:
-            return await interaction.followup.send(embed=embed)
-        embed.add_field(
-            name="💔 Streak Broken",
-            value=(
-                f"You can restore up to {days(restorable)} "
-                f"towards your max streak.\n"
-                f"-# Costs {MORA_EMOTE} `{STREAK_RESTORE_COST_PER_DAY:,}` per day restored."
-            ),
-            inline=False,
-        )
-        view = RestoreStreakView(guild_id, user.id, restorable)
-        view.message = await interaction.followup.send(embed=embed, view=view)
 
     @app_commands.command(
         name="fixstreak", description="Fix a member's chest streak by hand"

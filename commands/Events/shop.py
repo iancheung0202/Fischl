@@ -1,53 +1,90 @@
-"""The server shop: the /shop list, and the screens admins edit its rewards with."""
+"""The server shop: the /shop list with a Buy button on every item, and the private panel admins edit the items in."""
 
-import time
+import functools
+import re
 
 import discord
 from discord import app_commands
 from discord.ext import commands
+from discord.ui import (
+    ActionRow,
+    Button,
+    Container,
+    Section,
+    Select,
+    Separator,
+    TextDisplay,
+)
 
+from commands.Events import buy
 from commands.Events.config import (
-    BALANCE_COMMAND,
     CURRENCY_INFO,
-    NO_EMOTE,
-    NO_STOCK_EMOTE,
-    REPLY_EMOTE,
     SHOP_CURRENCY_FILTERS,
     SHOP_SORT_OPTIONS,
-    YES_EMOTE,
 )
 from commands.Events.helperFunctions import (
     add_pending_edit,
     add_shop_item,
+    apply_discount,
+    balance,
     get_shop_item_by_name,
     get_shop_items,
+    get_user_inventory,
     process_pending_stock_edits,
+    progression,
     remove_shop_item_by_name,
     update_shop_item_cost,
     update_shop_item_field,
     update_shop_item_stock_by_name,
 )
+from shared.Utility import panels, times
 from utils.commands import SlashCommand
-from utils.pagination import BasePaginationView, BaseSortSelect
-from utils.replies import NOT_YOURS
+from utils.pagination import NEXT_EMOJI, PREV_EMOJI, SUPER_NEXT_EMOJI, SUPER_PREV_EMOJI
+from utils.replies import NO, WENT_WRONG, YES, failed, listed, say
 
-# A reward is [name, description, cost, multiple, stock, currency, pending stock, pending time];
+# An item is [name, description, cost, multiple, stock, currency, pending stock, pending time];
 # the name is a title or a role ID, and a stock of -1 means unlimited.
-DEFAULT_SORT = "sort by cost (high to low)"
+EMOJIS = [emoji for _, emoji in SHOP_SORT_OPTIONS]
+# Each way to order the list: what it sorts by, whether the largest comes first, its emoji.
 SORTS = {
-    "sort by cost (low to high)": ("cost", False),
-    DEFAULT_SORT: ("cost", True),
-    "sort by name (a-z)": ("name", False),
-    "sort by name (z-a)": ("name", True),
+    "Cost, Low to High": ("amount", False, EMOJIS[0]),
+    "Cost, High to Low": ("amount", True, EMOJIS[1]),
+    "Name, A to Z": ("name", False, EMOJIS[2]),
+    "Name, Z to A": ("name", True, EMOJIS[3]),
 }
+DEFAULT_SORT = "Cost, High to Low"
 MULTIPLIERS = {"k": 10**3, "m": 10**6, "b": 10**9, "t": 10**12}
-# What each edit button opens: the button and box title, the box label, the longest text, if it must be filled.
-FIELDS = {
-    "name": ("Edit Name", "Role ID / Reward Title", 50, True),
-    "description": ("Edit Description", "Description / Perk", 150, True),
-    "cost": ("Edit Cost", "Cost of Reward", 10, True),
-    "stock": ("Edit Stock", "Stock Value", 20, False),
-}
+# What one message holds, the entries a page shows, and how long a name and a description are shown.
+COMPONENT_LIMIT, TEXT_LIMIT, PER_PAGE = 40, 4000, 8
+NAME_SHOWN, TEXT_SHOWN = 100, 200
+# The longest name, description and cost an admin can type, and the largest number the database keeps.
+NAME_LIMIT, DESCRIPTION_LIMIT, COST_LIMIT, LARGEST = 50, 150, 10, buy.LARGEST
+QUIET = discord.AllowedMentions.none()
+CHANGE = re.compile(r"([+-]?)\s*(\d{1,9})")
+BAD_COST = (
+    f"{NO} The cost must be a whole number from 1 to {LARGEST:,}. You can write it"
+    " like `1500`, `1.5k` or `2m`."
+)
+BAD_STOCK = (
+    f"{NO} The stock must be a whole number from 0 to {LARGEST:,}. Leave it empty for"
+    " unlimited."
+)
+BAD_CHANGE = (
+    f"{NO} A scheduled change needs a number, such as `20` to set the stock, `+5` to"
+    " add or `-5` to take away."
+)
+BAD_NAME = f"{NO} A name can't be empty or start with `{buy.DRAFT}`."
+NO_ROLE = (
+    f"{NO} There is no role with that ID in this server. Pick the role under **Role**"
+    " instead."
+)
+TAKEN = f"{NO} There is already an item with that name. Pick another name."
+ITEM_GONE = f"{NO} That item is no longer in the shop."
+KEEP_ROLE = (
+    f"{NO} To turn this back into a title, type one with **Change Name**. Nothing was"
+    " changed."
+)
+ADMINS_ONLY = f"{NO} You need the **Administrator** permission to edit this."
 
 
 def get_currency_display(currency_type: str) -> str:
@@ -63,9 +100,18 @@ def parse_cost(cost_str: str) -> int:
     return int(float(cost_lower))
 
 
+def read_amount(text: str, largest: int = LARGEST):
+    """Reads a typed cost or amount; None unless it is a whole number from 1 to `largest`."""
+    try:
+        amount = parse_cost(text)
+    except (ValueError, IndexError, OverflowError):
+        return None
+    return amount if 1 <= amount <= largest else None
+
+
 def currency_of(item) -> str:
     """Gives the currency a reward is paid in."""
-    return item[5] if len(item) > 5 else "guild_mora"
+    return buy.currency_of(item)
 
 
 def is_role(name) -> bool:
@@ -73,672 +119,813 @@ def is_role(name) -> bool:
     return isinstance(name, int) or str(name).isdigit()
 
 
-def shop_page(guild):
-    """Starts one page of the shop."""
-    return discord.Embed(
-        title=f"{guild.name}'s Server Shop",
-        description=(
-            f"{REPLY_EMOTE} *To check your balances and inventory, use {SlashCommand(BALANCE_COMMAND)}.*\n"
-            f"{REPLY_EMOTE} *To buy an item, use {SlashCommand('buy')}.*\n"
-            f"{REPLY_EMOTE} *A 🔄 means the item can be bought more than once.*\n"
-        ),
-        color=discord.Color.gold(),
-    )
+def clip(text, limit: int) -> str:
+    """Gives a text short enough to show, ending before a mention or emoji it would break."""
+    text = f"{text}"
+    if len(text) <= limit:
+        return text
+    kept = text[: limit - 1]
+    if kept.rfind("<") > kept.rfind(">"):
+        kept = kept[: kept.rfind("<")]
+    return f"{kept.rstrip()}…"
 
 
-def add_reward_field(embed, guild, count, item):
-    """Adds one reward to a page of the shop."""
-    stock = ""
-    if item[4] != -1:
-        emote = f"{NO_STOCK_EMOTE} " if item[4] == 0 else ""
-        stock = f"\n> **Remaining:** {emote}`{item[4]}`"
-    price = f"{count}ㅤ {get_currency_display(currency_of(item))} {int(item[2]):,}"
-    repeat = "🔄" if (len(item) > 3 and item[3]) else ""
-    if isinstance(item[0], int) or item[0].isdigit():
-        role = guild.get_role(int(item[0]))
-        name = role.name if role else "Unknown Role"
-        value = f"> **Role:** {role.mention if role else 'N/A'}\n> **Description:** {item[1]}{stock}"
-    else:
-        name = item[0]
-        value = f"> **Description:** {item[1]}{stock}"
-    embed.add_field(name=f"{price} • {name} {repeat}", value=value, inline=False)
+def shown_name(guild, name) -> str:
+    """Gives a reward as members read it: the role's mention, or the title."""
+    if not is_role(name):
+        return clip(name, NAME_SHOWN)
+    role = guild.get_role(int(name))
+    return role.mention if role else "Unknown Role"
 
 
-async def get_shop_embeds(
-    interaction,
-    item_list,
-    empty_condition,
-    sort_by="cost",
-    reverse=True,
-    currency_filter="all",
-):
-    """Gives the shop's pages, five rewards each, and the rewards in the order shown."""
-    if empty_condition:
-        return [
-            discord.Embed(
-                title="This Shop Is Empty",
-                description="An admin can add the first item with **Add Reward**.",
-            )
-        ], []
-
-    if currency_filter != "all":
-        filtered = [
-            item for item in item_list if len(item) > 5 and item[5] == currency_filter
-        ]
-        if not filtered:
-            currency_display = get_currency_display(currency_filter)
-            return [
-                discord.Embed(
-                    title="No Items Found",
-                    description=f"Nothing in this shop costs {currency_display}. Pick another currency in the filter.",
-                )
-            ], []
-        item_list = filtered
-
-    def key_func(x):
-        if sort_by == "cost":
-            return int(x[2])
-        if isinstance(x[0], int) or x[0].isdigit():
-            role = interaction.guild.get_role(int(x[0]))
-            return role.name.lower() if role else ""
-        return str(x[0]).lower()
-
-    order_text = "Descending" if reverse else "Ascending"
-    sort_text = "Cost" if sort_by == "cost" else "Name"
-    sorted_items = sorted(item_list, key=key_func, reverse=reverse)
-    pages = []
-    for start in range(0, len(sorted_items), 5):
-        embed = shop_page(interaction.guild)
-        for offset, item in enumerate(sorted_items[start : start + 5]):
-            add_reward_field(embed, interaction.guild, start + offset + 1, item)
-        embed.set_footer(text=f"Sorted by {sort_text} in {order_text} order")
-        pages.append(embed)
-    return pages, sorted_items
+def plain_name(guild, name) -> str:
+    """Gives a reward in plain words that ping nobody: the role's name, or the title."""
+    if str(name).startswith(buy.DRAFT):
+        return "Unfinished"
+    if not is_role(name):
+        return clip(name, NAME_SHOWN)
+    role = guild.get_role(int(name))
+    return f"@{clip(role.name, NAME_SHOWN)}" if role else "Unknown Role"
 
 
-def build_reward_detail_embed(item, guild=None):
-    """Draws the screen of one reward."""
-    description_text = (
-        f"> **Description:** {item[1] if item[1] else 'No description provided.'}"
-    )
-    stock_display = "`Unlimited`" if item[4] == -1 else f"`{item[4]}`"
-    pending_change = item[6] if len(item) > 6 else None
-    pending_time = item[7] if len(item) > 7 else None
-    if pending_change is not None and pending_time is not None:
-        stock_display += f"\n⏰ Scheduled: `{pending_change}` <t:{int(pending_time)}:R>"
-
-    title_name = item[0]
-    if is_role(item[0]) and guild:
-        role_obj = guild.get_role(int(item[0]))
-        if role_obj:
-            title_name = role_obj.name
-            description_text = (
-                f"> **Role:** {role_obj.mention}\n> **Description:** {description_text}"
-            )
-
-    embed = discord.Embed(
-        title=f"Reward: {title_name}",
-        description=description_text,
-        color=discord.Color.gold(),
-    )
-    embed.add_field(
-        name="Cost",
-        value=f"{get_currency_display(currency_of(item))} `{int(item[2]):,}`",
-        inline=True,
-    )
-    embed.add_field(name="Stock", value=f"{stock_display}", inline=True)
-    embed.add_field(
-        name="Multiple Purchases", value="Yes 🔄" if item[3] else "No", inline=True
-    )
-    return embed
+def sort_name(guild, name) -> str:
+    """Gives what a reward is ordered by when the list is sorted by name."""
+    if not is_role(name):
+        return str(name).lower()
+    role = guild.get_role(int(name))
+    return role.name.lower() if role else ""
 
 
-async def listing(interaction, author, sort=DEFAULT_SORT, currency_filter="all"):
-    """Reads the server's shop; gives the first page of the list and its view."""
-    items = await get_shop_items(interaction.client.pool, interaction.guild.id)
-    pages, ordered = await get_shop_embeds(
-        interaction,
-        items,
-        len(items) == 0,
-        *SORTS.get(sort, SORTS[DEFAULT_SORT]),
-        currency_filter,
-    )
-    view = ShopView(
-        pages,
-        ordered,
-        author,
-        sort,
-        interaction.user.guild_permissions.administrator,
-        currency_filter,
-        interaction.guild,
-    )
-    return pages[0], view
+def wallet_line(funds: dict) -> str:
+    """Gives a member's balances in words, or nothing when no currency is in use."""
+    held = [
+        f"{CURRENCY_INFO[currency]['emoji']} **{funds[currency]:,}**"
+        for currency in CURRENCY_INFO
+        if currency in funds
+    ]
+    return listed(held)
 
 
-async def apply_due_stock_edits(interaction):
-    """Applies the scheduled stock changes that are due."""
-    processed = await process_pending_stock_edits(
-        interaction.client.pool, interaction.guild.id
-    )
-    if processed > 0:
-        print(
-            f"Processed {processed} scheduled stock edits for guild {interaction.guild.id}"
-        )
+async def read_funds(pool, uid: int, gid: int, currencies) -> dict:
+    """Gives the member's balance in each of these currencies that exists."""
+    return {
+        currency: await balance(pool, currency, uid, gid)
+        for currency in CURRENCY_INFO
+        if currency in currencies
+    }
 
 
-async def show_detail(interaction, item, author, parent_message=None):
-    """Swaps the message for the screen of one reward."""
-    await interaction.response.edit_message(
-        embed=build_reward_detail_embed(item, guild=interaction.guild),
-        view=RewardDetailView(item, author, parent_message),
-    )
+async def settle_stock(interaction) -> None:
+    """Applies the scheduled stock changes that are due, in turn with purchases."""
+    async with buy.purchase_lock(interaction.client, interaction.guild.id):
+        await process_pending_stock_edits(interaction.client.pool, interaction.guild.id)
 
 
-async def show_saved(interaction, name, author):
-    """Reads a reward again and shows its screen, if it is still there."""
-    item = await get_shop_item_by_name(
-        interaction.client.pool, interaction.guild.id, name
-    )
-    if item:
-        await show_detail(interaction, item, author)
+def is_admin(interaction) -> bool:
+    """Says whether whoever pressed may edit the shop and the milestones."""
+    return interaction.user.guild_permissions.administrator
 
 
-def refuse(text, title=None):
-    """Gives the red embed that turns down an edit."""
-    return discord.Embed(title=title, description=text, color=discord.Color.red())
-
-
-class SortSelection(BaseSortSelect):
-    """Reorders the shop."""
-
-    def __init__(self, default=DEFAULT_SORT, initial_author=None):
-        super().__init__(
-            SHOP_SORT_OPTIONS, default, initial_author, custom_id="sortselection"
-        )
-
-    async def callback(self, interaction: discord.Interaction):
-        embed, view = await listing(
-            interaction,
-            self.initial_author,
-            interaction.data["values"][0],
-            getattr(self.view, "currency_filter", "all"),
-        )
-        view.message = await interaction.response.edit_message(embed=embed, view=view)
-        self.view.stop()
-
-
-class CurrencyFilterSelect(discord.ui.Select):
-    """Narrows the shop to the rewards paid in one currency."""
-
-    def __init__(self, current_filter="all", initial_author=None):
-        self.initial_author = initial_author
-        all_emoji = next(
-            (
-                emoji
-                for label, emoji in SHOP_CURRENCY_FILTERS
-                if label == "All currencies"
-            ),
-            None,
-        )
-        options = [
+def currency_menu(current, handler, panel) -> Select:
+    """Gives the menu an admin picks an entry's currency from."""
+    menu = Select(
+        placeholder="Select a currency",
+        options=[
             discord.SelectOption(
-                label="All currencies",
-                emoji=all_emoji,
-                default=(current_filter == "all"),
+                label=info["label"],
+                value=key,
+                emoji=info["emoji"],
+                default=key == current,
             )
-        ]
-        for key, info in CURRENCY_INFO.items():
-            options.append(
-                discord.SelectOption(
-                    label=info["filter_label"],
-                    emoji=info["emoji"],
-                    default=(current_filter == key),
-                )
-            )
-        super().__init__(
-            placeholder="Filter by currency...",
-            max_values=1,
-            min_values=1,
-            options=options,
-            custom_id="currencyfilter",
+            for key, info in CURRENCY_INFO.items()
+        ],
+    )
+
+    async def chosen(interaction):
+        await panel.act(handler, interaction, menu.values[0])
+
+    menu.callback = chosen
+    return menu
+
+
+class Listing(panels.Panel):
+    """A paged list members browse, sort and filter; someone else's press gives them a copy of their own, and admins get one more button."""
+
+    apology = WENT_WRONG
+    # The command that opens the list, its accent color, and the label of the button only admins get.
+    command = ""
+    color = discord.Color.gold()
+    edit_label = ""
+    sorts = SORTS
+    default_sort = DEFAULT_SORT
+
+    def __init__(self, interaction: discord.Interaction):
+        super().__init__(interaction)
+        self.pool = interaction.client.pool
+        self.member = interaction.user
+        self.admin = is_admin(interaction)
+        self.sort = self.default_sort
+        self.currency = "all"
+        self.entries = []
+
+    @classmethod
+    async def open(cls, interaction: discord.Interaction, public=False, **state):
+        """Answers with a fresh list: the command's own for everyone to see, or a copy only the member sees."""
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=not public, thinking=True)
+        view = cls(interaction)
+        vars(view).update(state)
+        await view.load()
+        view.draw()
+        sent = await interaction.followup.send(
+            view=view, ephemeral=not public, allowed_mentions=QUIET, wait=True
         )
-
-    async def callback(self, interaction: discord.Interaction):
-        new_filter = next(
-            (
-                key
-                for key, info in CURRENCY_INFO.items()
-                if info["filter_label"] == self.values[0]
-            ),
-            "all",
-        )
-        embed, view = await listing(
-            interaction, self.initial_author, currency_filter=new_filter
-        )
-        view.message = await interaction.response.edit_message(embed=embed, view=view)
-        self.view.stop()
-
-
-class ShopItemSelect(discord.ui.Select):
-    """Lets an admin open one of the rewards on the page."""
-
-    def __init__(self, items_page, initial_author, current_page=0, guild=None):
-        self.initial_author = initial_author
-        options = []
-        for item in items_page:
-            display = item[0]
-            if is_role(display):
-                role = guild.get_role(int(display)) if guild else None
-                display = role.name if role else "Unknown Role"
-            if len(str(display)) > 90:
-                display = str(display)[:87] + "..."
-            options.append(
-                discord.SelectOption(
-                    label=f"{int(item[2]):,} • {display}",
-                    description=f"Stock: {'∞' if item[4] == -1 else item[4]}",
-                    emoji=get_currency_display(currency_of(item)),
-                    value=str(item[0]),
-                )
-            )
-        super().__init__(
-            placeholder=f"Select an item to edit (page {current_page+1})...",
-            max_values=1,
-            min_values=1,
-            options=options,
-            row=3,
-        )
-
-    async def callback(self, interaction: discord.Interaction):
-        item = await get_shop_item_by_name(
-            interaction.client.pool, interaction.guild.id, self.values[0]
-        )
-        if not item:
-            return await interaction.response.send_message(
-                f"{NO_EMOTE} That item is no longer in the shop. Run {SlashCommand('shop')} again.",
-                ephemeral=True,
-            )
-        await show_detail(interaction, item, self.initial_author, interaction.message)
-
-
-class ShopView(BasePaginationView):
-    """The shop, with its sort and filter menus and, for admins, the edit controls."""
-
-    def __init__(
-        self,
-        pages=None,
-        items=None,
-        initial_author=None,
-        default=DEFAULT_SORT,
-        is_admin=False,
-        currency_filter="all",
-        guild=None,
-        *,
-        timeout=300,
-    ):
-        self.is_admin = is_admin
-        self.currency_filter = currency_filter
-        self.guild = guild
-        self.items = items or []
-        super().__init__(pages=pages, initial_author=initial_author, timeout=timeout)
-        self.add_item(SortSelection(default, initial_author))
-        self.add_item(CurrencyFilterSelect(currency_filter, initial_author))
-
-    def _update_button_states(self) -> None:
-        super()._update_button_states()
-        for child in [
-            child
-            for child in self.children
-            if isinstance(child, ShopItemSelect)
-            or (isinstance(child, discord.ui.Button) and child.label == "Add Reward")
-        ]:
-            self.remove_item(child)
-        if not self.is_admin:
-            return
-        page_items = self.items[self.page * 5 : self.page * 5 + 5]
-        if page_items:
-            self.add_item(
-                ShopItemSelect(page_items, self.initial_author, self.page, self.guild)
-            )
-        self.add_item(ShopAddRewardButton(self.initial_author))
-
-
-class ShopAddRewardButton(discord.ui.Button):
-    """Makes an empty reward and opens it for editing."""
-
-    def __init__(self, initial_author=None):
-        super().__init__(label="Add Reward", style=discord.ButtonStyle.green, row=0)
-        self.initial_author = initial_author
-
-    async def callback(self, interaction: discord.Interaction):
-        pool, gid = interaction.client.pool, interaction.guild.id
-        temp_name = f"_new_{int(time.time())}"
-        await add_shop_item(pool, gid, temp_name, "", "0", False, -1, "guild_mora")
-        item = await get_shop_item_by_name(pool, gid, temp_name)
-        if not item:
-            return await interaction.response.send_message(
-                f"{NO_EMOTE} I couldn't create the reward. Please try again.",
-                ephemeral=True,
-            )
-        await show_detail(interaction, item, self.initial_author, interaction.message)
-
-
-class RewardDetailView(discord.ui.View):
-    """The screen of one reward, with the buttons that edit it."""
-
-    def __init__(self, item, initial_author=None, parent_message=None, *, timeout=300):
-        super().__init__(timeout=timeout)
-        self.item = item
-        self.initial_author = initial_author
-        self.parent_message = parent_message
-        name = str(item[0])
-        values = {
-            "name": name,
-            "description": str(item[1]),
-            "cost": str(item[2]),
-            "stock": str(item[4]) if item[4] != -1 else "",
-        }
-        for field in ("name", "description", "cost"):
-            self.add_item(
-                EditFieldButton(field, values[field], initial_author, 0, name)
-            )
-        self.add_item(ShopItemCurrencySelect(initial_author, item))
-        self.add_item(ToggleMultipleButton(initial_author, name))
-        self.add_item(
-            EditFieldButton("stock", values["stock"], initial_author, 2, name)
-        )
-        self.add_item(DeleteRewardButton(initial_author, name))
-        self.add_item(BackToShopButton(initial_author, name))
+        view.keep(sent.edit)
+        return view
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if self.initial_author and self.initial_author != interaction.user:
-            await interaction.response.send_message(NOT_YOURS, ephemeral=True)
-            return False
-        return True
+        """Lets the member who opened the list use it; anyone else gets their own copy of the same page."""
+        if interaction.user.id == self.owner_id:
+            return await super().interaction_check(interaction)
+        await type(self).open(
+            interaction, sort=self.sort, currency=self.currency, page=self.page
+        )
+        return False
 
-    async def on_timeout(self):
+    async def hold(self, interaction: discord.Interaction) -> None:
+        """Acknowledges a press and keeps the member as Discord sent them now, with their roles and permissions."""
+        await super().hold(interaction)
+        self.member = interaction.user
+        self.admin = is_admin(interaction)
+
+    def currency_of(self, entry) -> str:
+        """Gives the currency of an entry."""
+        raise NotImplementedError
+
+    def amount_of(self, entry) -> int:
+        """Gives the number an entry is ordered by: its cost or its threshold."""
+        raise NotImplementedError
+
+    def name_of(self, entry):
+        """Gives the stored name of an entry: a title or a role ID."""
+        raise NotImplementedError
+
+    def heading(self) -> str:
+        """Gives the title and what the member has."""
+        raise NotImplementedError
+
+    def nothing(self) -> str:
+        """Gives the sentence shown in place of the entries when there are none."""
+        raise NotImplementedError
+
+    def row(self, entry):
+        """Gives one entry as a component; without a control once the list has expired."""
+        raise NotImplementedError
+
+    def shown(self) -> list:
+        """Gives the entries in the chosen currency, in the chosen order."""
+        kept = [
+            entry
+            for entry in self.entries
+            if self.currency in ("all", self.currency_of(entry))
+        ]
+        by, largest_first, _ = self.sorts.get(self.sort, self.sorts[self.default_sort])
+        if by == "amount":
+            return sorted(kept, key=self.amount_of, reverse=largest_first)
+        return sorted(
+            kept,
+            key=lambda entry: sort_name(self.guild, self.name_of(entry)),
+            reverse=largest_first,
+        )
+
+    def where(self) -> str:
+        """Gives the small line saying the order, the filter and the page."""
+        parts = [f"Sorted by {self.sort.lower()}."]
+        if self.currency != "all":
+            only = CURRENCY_INFO[self.currency]["filter_label"]
+            parts.append(f"Showing {only} only.")
+        parts.append(f"Page {self.page + 1} of {self.pages}.")
+        return "-# " + " ".join(parts)
+
+    def draw(self) -> None:
+        """Builds the list from what `load` read; ValueError when Discord would refuse it."""
         self.clear_items()
-        self.add_item(
-            discord.ui.Button(
-                label="Expired",
-                style=discord.ButtonStyle.grey,
-                emoji="<a:clock:1382887924273774754>",
-                disabled=True,
+        shown = self.shown()
+        self.pages = max(1, -(-len(shown) // PER_PAGE))
+        self.page = max(0, min(self.page, self.pages - 1))
+        frame = Container(accent_color=self.color)
+        top = self.heading()
+        if shown:
+            top += f"\n{self.where()}"
+        frame.add_item(TextDisplay(top))
+        for entry in shown[self.page * PER_PAGE : (self.page + 1) * PER_PAGE]:
+            frame.add_item(self.row(entry))
+        if not shown:
+            frame.add_item(TextDisplay(self.nothing()))
+        rows = [] if self.expired else self.controls()
+        if rows or self.expired:
+            frame.add_item(Separator())
+        if self.expired:
+            again = SlashCommand(self.command)
+            frame.add_item(
+                TextDisplay(f"-# These controls have timed out. Run {again} again.")
+            )
+        for one in rows:
+            frame.add_item(one)
+        self.add_item(frame)
+        self.measure()
+
+    def measure(self) -> None:
+        """Raises ValueError when the list would not fit one message."""
+        parts = list(self.walk_children())
+        text = sum(len(one.content) for one in parts if isinstance(one, TextDisplay))
+        if len(parts) > COMPONENT_LIMIT or text > TEXT_LIMIT:
+            raise ValueError(
+                f"{type(self).__name__} has {len(parts)} components and {text}"
+                f" characters; Discord takes {COMPONENT_LIMIT} and {TEXT_LIMIT}."
+            )
+
+    def controls(self) -> list:
+        """Gives the rows under the entries: the pages, the order, the currency, and the admins' button."""
+        rows = []
+        if self.pages > 1:
+            rows.append(self.pager())
+        if self.entries:
+            rows.append(ActionRow(self.sort_menu()))
+            rows.append(ActionRow(self.currency_filter()))
+        if self.admin:
+            rows.append(ActionRow(self.button(self.edit_label, self.edit)))
+        return rows
+
+    def pager(self) -> ActionRow:
+        """Gives the row that goes to the first, previous, next and last page."""
+        last = self.pages - 1
+        steps = (
+            (SUPER_PREV_EMOJI, 0, self.page == 0),
+            (PREV_EMOJI, self.page - 1, self.page == 0),
+            (NEXT_EMOJI, self.page + 1, self.page == last),
+            (SUPER_NEXT_EMOJI, last, self.page == last),
+        )
+        return ActionRow(
+            *(
+                self.button(
+                    None, functools.partial(self.go, page), emoji=emoji, disabled=off
+                )
+                for emoji, page, off in steps
             )
         )
+
+    async def go(self, page: int, interaction: discord.Interaction) -> None:
+        """Shows another page."""
+        self.page = page
+
+    def menu(self, placeholder, options, handler) -> Select:
+        """Gives a menu that runs `handler(interaction, value)` and shows the list again."""
+        made = Select(placeholder=placeholder, options=options)
+
+        async def chosen(interaction):
+            await self.act(handler, interaction, made.values[0])
+
+        made.callback = chosen
+        return made
+
+    def sort_menu(self) -> Select:
+        """Gives the menu that orders the list."""
+        options = [
+            discord.SelectOption(label=label, emoji=emoji, default=label == self.sort)
+            for label, (_, _, emoji) in self.sorts.items()
+        ]
+        return self.menu("Sort the list", options, self.set_sort)
+
+    def currency_filter(self) -> Select:
+        """Gives the menu that keeps the entries of one currency."""
+        options = [
+            discord.SelectOption(
+                label="All Currencies",
+                value="all",
+                emoji=dict(SHOP_CURRENCY_FILTERS).get("All currencies"),
+                default=self.currency == "all",
+            )
+        ] + [
+            discord.SelectOption(
+                label=info["filter_label"],
+                value=key,
+                emoji=info["emoji"],
+                default=self.currency == key,
+            )
+            for key, info in CURRENCY_INFO.items()
+        ]
+        return self.menu("Filter by currency", options, self.set_currency)
+
+    async def set_sort(self, interaction, value) -> None:
+        """Orders the list another way, from its first page."""
+        self.sort, self.page = value, 0
+
+    async def set_currency(self, interaction, value) -> None:
+        """Keeps one currency, or all of them, from the first page."""
+        self.currency, self.page = value, 0
+
+    async def edit(self, interaction: discord.Interaction) -> None:
+        """Opens the private panel admins edit the entries in."""
+        raise NotImplementedError
+
+
+class ShopView(Listing):
+    """The /shop list: every item with a button that buys it."""
+
+    command = "shop"
+    edit_label = "Edit Shop"
+
+    async def load(self) -> None:
+        """Reads the items for sale and what the member has to spend."""
+        pool, gid, uid = self.pool, self.guild.id, self.owner_id
+        items = await get_shop_items(pool, gid)
+        self.entries = [buy.read_item(item) for item in items if not buy.is_draft(item)]
+        row = await progression(pool, gid, uid, "shop_discount")
+        self.discount = min(50, (row["shop_discount"] or 0) if row else 0)
+        self.owned = {held[0] for held in await get_user_inventory(pool, uid, gid)}
+        used = {currency_of(item) for item in self.entries}
+        self.funds = await read_funds(pool, uid, gid, used)
+
+    @classmethod
+    async def open(cls, interaction: discord.Interaction, public=False, **state):
+        """Applies the stock changes that are due, then answers with a fresh shop."""
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=not public, thinking=True)
+        await settle_stock(interaction)
+        return await super().open(interaction, public, **state)
+
+    def currency_of(self, entry) -> str:
+        """Gives the currency an item is paid in."""
+        return currency_of(entry)
+
+    def amount_of(self, entry) -> int:
+        """Gives an item's cost before any discount, nothing for one that cannot be read."""
+        return buy.cost_of(entry) or 0
+
+    def name_of(self, entry):
+        """Gives an item's stored name."""
+        return entry[0]
+
+    def heading(self) -> str:
+        """Gives the shop's title, the member's balances and their discount."""
+        lines = [f"## {clip(self.guild.name, NAME_SHOWN)}'s Shop"]
+        if self.funds:
+            lines.append(f"{self.member.mention}, you have {wallet_line(self.funds)}.")
+        if self.discount > 0 and self.entries:
+            lines.append(f"Your {self.discount}% discount is already in the prices.")
+        return "\n".join(lines)
+
+    def nothing(self) -> str:
+        """Says the shop is empty, or that the filter left nothing."""
+        if self.entries:
+            only = CURRENCY_INFO[self.currency]["filter_label"]
+            return (
+                f"Nothing here is paid in {only}. Pick another currency in the filter."
+            )
+        if self.admin and not self.expired:
+            return (
+                "There is nothing for sale yet. Add the first item with **Edit Shop**."
+            )
+        return "There is nothing for sale yet."
+
+    def price(self, item) -> int:
+        """Gives what this member pays for an item, or None for a price that cannot be charged."""
+        cost = buy.cost_of(item)
+        return None if cost is None else apply_discount(cost, self.discount)
+
+    def details(self, item) -> str:
+        """Gives the small line under an item: what is left, whether it can be bought again, the price before the discount."""
+        parts = []
+        if item[4] == 0:
+            parts.append("sold out")
+        elif item[4] > 0:
+            parts.append(f"{item[4]:,} left")
+        if item[3]:
+            parts.append("can be bought more than once")
+        if (self.price(item) or 0) < (buy.cost_of(item) or 0):
+            parts.append(f"was {buy.cost_of(item):,}")
+        text = ", ".join(parts)
+        return f"\n-# {text[0].upper()}{text[1:]}" if text else ""
+
+    def buy_button(self, item) -> Button:
+        """Gives the button showing an item's price: green when the member can buy it, grey and off when they cannot."""
+        name, cost = item[0], self.price(item)
+        role = buy.role_of(self.guild, name)
+        funds = self.funds.get(currency_of(item), -1)
+        stopped = buy.blocker(item, role, self.member, self.owned, funds, cost)
+        emoji, label = get_currency_display(currency_of(item)), f"{cost or 0:,}"
+        if stopped == buy.BROKEN:
+            emoji, label = None, "Unavailable"
+        elif stopped == buy.OWNED and role is not None:
+            stopped, emoji, label = None, None, "Restore Role"
+        elif stopped in (buy.HELD, buy.OWNED):
+            emoji, label = None, "Owned"
+        elif stopped == buy.SOLD:
+            emoji, label = None, "Sold Out"
+        return self.button(
+            label,
+            functools.partial(self.buy_item, name),
+            discord.ButtonStyle.secondary if stopped else discord.ButtonStyle.success,
+            emoji=emoji,
+            disabled=bool(stopped),
+        )
+
+    def row(self, item):
+        """Gives one item with its Buy button, or with its price in words once the shop has expired."""
+        text = f"**{shown_name(self.guild, item[0])}**"
+        if f"{item[1]}".strip():
+            text += f"\n{clip(item[1], TEXT_SHOWN)}"
+        text += self.details(item)
+        if self.expired:
+            cost = self.price(item)
+            price = f"{get_currency_display(currency_of(item))} **{cost or 0:,}**"
+            if cost is None or (
+                str(item[0]).isdigit() and buy.role_of(self.guild, item[0]) is None
+            ):
+                price = "Unavailable"
+            return TextDisplay(f"{text}\n{price}")
+        return Section(text, accessory=self.buy_button(item))
+
+    async def buy_item(self, name, interaction: discord.Interaction) -> None:
+        """Runs the purchase /buy runs; the shop stays usable while the question is open, and is drawn again after."""
+        self.running -= 1
         try:
-            if self.parent_message:
-                await self.parent_message.edit(view=self)
-        except discord.NotFound:
-            pass
+            await buy.checkout(interaction, name)
+        finally:
+            self.running += 1
+
+    async def refresh(self, interaction: discord.Interaction = None) -> None:
+        """Applies the stock changes that are due, then draws the shop again."""
+        if interaction and not self.expired:
+            await settle_stock(interaction)
+        await super().refresh(interaction)
+
+    async def edit(self, interaction: discord.Interaction) -> None:
+        """Opens the admin panel for whoever may edit the shop."""
+        if not is_admin(interaction):
+            return await say(interaction, ADMINS_ONLY)
+        await ShopAdmin.open(interaction)
 
 
-class ShopItemCurrencySelect(discord.ui.Select):
-    """Changes the currency a reward is paid in."""
-
-    def __init__(self, initial_author, item):
-        self.initial_author = initial_author
-        self.item_name = str(item[0])
-        super().__init__(
-            placeholder="Select a currency...",
-            max_values=1,
-            min_values=1,
-            options=[
-                discord.SelectOption(
-                    label=info["label"],
-                    value=key,
-                    emoji=info["emoji"],
-                    default=(currency_of(item) == key),
-                )
-                for key, info in CURRENCY_INFO.items()
-            ],
-            row=1,
-        )
-
-    async def callback(self, interaction: discord.Interaction):
-        await update_shop_item_field(
-            interaction.client.pool,
-            interaction.guild.id,
-            self.item_name,
-            "currency_type",
-            self.values[0],
-        )
-        await show_saved(interaction, self.item_name, self.initial_author)
+def cost_box(item) -> str:
+    """Gives the cost the Change Cost form starts with: the stored one, or nothing when it cannot be charged or does not fit the box."""
+    cost = buy.cost_of(item)
+    return "" if cost is None or len(f"{cost}") > COST_LIMIT else f"{cost}"
 
 
-class EditFieldButton(discord.ui.Button):
-    """Opens the box that edits one field of a reward."""
+def cost_words(item) -> str:
+    """Gives an item's stored cost in words, as it is stored when it is no number that can be charged."""
+    cost = buy.cost_of(item)
+    return f"`{clip(item[2], NAME_LIMIT)}`" if cost is None else f"**{cost:,}**"
 
-    def __init__(self, field_name, current_value, initial_author, row, item_name):
-        super().__init__(
-            label=FIELDS[field_name][0], style=discord.ButtonStyle.secondary, row=row
-        )
-        self.field_name = field_name
-        self.current_value = current_value
-        self.initial_author = initial_author
-        self.item_name = item_name or current_value
 
-    async def callback(self, interaction: discord.Interaction):
-        await interaction.response.send_modal(
-            EditFieldModal(
-                self.field_name, self.current_value, self.initial_author, self.item_name
+def stock_words(item) -> str:
+    """Gives an item's stock in words."""
+    return "Unlimited" if item[4] == -1 else f"`{item[4]:,}` left"
+
+
+def change_words(change: str) -> str:
+    """Gives a scheduled stock change in words."""
+    found = CHANGE.fullmatch(f"{change}".strip())
+    if not found:
+        return f"`{clip(change, NAME_LIMIT)}`"
+    amount = int(found[2])
+    if found[1] == "+":
+        return f"`{amount:,}` more"
+    if found[1] == "-":
+        return f"`{amount:,}` fewer"
+    return f"set to `{amount:,}`"
+
+
+class ShopAdmin(panels.Panel):
+    """The private panel admins edit the shop in: the list of items, and one item's settings once it is opened."""
+
+    title = "Shop Items"
+    intro = (
+        f"Members buy these in {SlashCommand('shop')} or with {SlashCommand('buy')}."
+    )
+    apology = WENT_WRONG
+    status = False
+
+    def __init__(self, interaction: discord.Interaction):
+        super().__init__(interaction)
+        self.pool = interaction.client.pool
+        # The stored name of the item whose settings are shown; None shows the list.
+        self.opened = None
+
+    @classmethod
+    async def open(cls, interaction: discord.Interaction):
+        """Applies the stock changes that are due, then opens the panel."""
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True)
+        await settle_stock(interaction)
+        return await super().open(interaction)
+
+    async def load(self) -> None:
+        """Reads the server's items."""
+        items = await get_shop_items(self.pool, self.guild.id)
+        self.items = [buy.read_item(item) for item in items]
+        self.item = next((one for one in self.items if one[0] == self.opened), None)
+        if self.item is None:
+            self.opened = None
+
+    def settings(self) -> list:
+        """Lists the items, or the settings of the opened one."""
+        if self.item:
+            return self.item_settings(self.item)
+        boxes = [
+            panels.box("Name", max_length=NAME_LIMIT),
+            panels.box("Description", max_length=DESCRIPTION_LIMIT),
+            panels.box("Cost", max_length=COST_LIMIT),
+            panels.box("Stock, empty for unlimited", required=False, max_length=10),
+        ]
+        rows = [
+            panels.Setting(
+                "Add Item",
+                f"A new item is a title paid in {CURRENCY_INFO['guild_mora']['label']}"
+                " and bought once per member. Open it afterwards to sell a role or to"
+                " change the rest.",
+                self.form("Add Item", "Add Item", boxes, self.create),
             )
-        )
-
-
-class EditFieldModal(discord.ui.Modal):
-    """The box an admin types a reward's new name, description, cost or stock into."""
-
-    def __init__(self, field_name, current_value, initial_author, item_name):
-        title, label, max_length, required = FIELDS[field_name]
-        super().__init__(title=title)
-        self.field_name = field_name
-        self.initial_author = initial_author
-        self.item_name = item_name
-        self.input = discord.ui.TextInput(
-            label=label,
-            style=discord.TextStyle.short,
-            placeholder=current_value or "Enter new value",
-            required=required,
-            max_length=max_length,
-            default=str(current_value) if current_value else "",
-        )
-        self.add_item(self.input)
-        self.time_input = None
-        if field_name == "stock":
-            self.time_input = discord.ui.TextInput(
-                label="Apply at Unix Timestamp (optional)",
-                style=discord.TextStyle.short,
-                placeholder="Leave blank to apply now",
-                required=False,
-                max_length=15,
-            )
-            self.add_item(self.time_input)
-
-    async def turn_down(self, interaction, reason):
-        """Tells the admin why the value was not saved."""
-        await interaction.response.send_message(
-            embed=refuse(f"{NO_EMOTE} {reason}"), ephemeral=True
-        )
-
-    async def save_stock(self, interaction, stock_part):
-        """Sets the stock now, or schedules the change when a time is given."""
-        pool, gid = interaction.client.pool, interaction.guild.id
-        timestamp_str = str(self.time_input.value).strip() if self.time_input else ""
-        if stock_part == "" or stock_part == "-1":
-            stock_val = -1
-        else:
-            try:
-                stock_val = int(stock_part)
-                if stock_val < -1:
-                    raise ValueError
-            except ValueError:
-                return await self.turn_down(
-                    interaction,
-                    "Stock must be `-1` (unlimited), `0` or a positive whole number.",
+        ]
+        for item in self.items:
+            hidden = ", hidden from members until it has a name"
+            rows.append(
+                panels.Setting(
+                    plain_name(self.guild, item[0]),
+                    f"{get_currency_display(currency_of(item))} {cost_words(item)},"
+                    f" {stock_words(item).lower()}"
+                    f"{hidden if buy.is_draft(item) else ''}",
+                    self.button(
+                        "Edit Item", functools.partial(self.open_item, item[0])
+                    ),
                 )
-        if timestamp_str:
-            try:
-                await add_pending_edit(
-                    pool, gid, self.item_name, stock_part, int(timestamp_str)
-                )
-            except (ValueError, IndexError):
-                return await self.turn_down(
-                    interaction,
-                    "That isn't a Unix timestamp. Enter one such as `1767225600`.",
-                )
-        else:
-            await update_shop_item_stock_by_name(pool, gid, self.item_name, stock_val)
-        await show_saved(interaction, self.item_name, self.initial_author)
-
-    async def on_submit(self, interaction: discord.Interaction):
-        pool, gid = interaction.client.pool, interaction.guild.id
-        new_value = str(self.input.value).strip()
-        if self.field_name == "stock":
-            return await self.save_stock(interaction, new_value)
-        if self.field_name == "cost":
-            try:
-                parsed = parse_cost(new_value)
-                if parsed <= 0:
-                    raise ValueError
-            except (ValueError, IndexError):
-                return await self.turn_down(
-                    interaction, "The cost must be a whole number above zero."
-                )
-            await update_shop_item_cost(pool, gid, self.item_name, str(parsed))
-        else:
-            if self.field_name == "name" and not new_value:
-                return await self.turn_down(interaction, "The name can't be empty.")
-            await update_shop_item_field(
-                pool, gid, self.item_name, self.field_name, new_value
             )
-        await show_saved(
-            interaction,
-            new_value if self.field_name == "name" else self.item_name,
-            self.initial_author,
-        )
+        return rows
 
-
-def shown_reward(interaction, item_name):
-    """Gives the reward a button belongs to, read off the screen when it has no name."""
-    return item_name or interaction.message.embeds[0].title.replace("Reward: ", "")
-
-
-class ToggleMultipleButton(discord.ui.Button):
-    """Switches whether a reward can be bought more than once."""
-
-    def __init__(self, initial_author, item_name=None):
-        super().__init__(
-            label="Toggle Allow Multiple", style=discord.ButtonStyle.secondary, row=2
-        )
-        self.initial_author = initial_author
-        self.item_name = item_name
-
-    async def callback(self, interaction: discord.Interaction):
-        pool, gid = interaction.client.pool, interaction.guild.id
-        name = shown_reward(interaction, self.item_name)
-        current = await get_shop_item_by_name(pool, gid, name)
-        if not current:
-            return await interaction.response.send_message(
-                f"{NO_EMOTE} That reward is no longer in the shop. Run {SlashCommand('shop')} again.",
-                ephemeral=True,
+    def item_settings(self, item) -> list:
+        """Lists one item's name, role, description, cost, currency, stock and repeat purchases, and the ways out."""
+        name, role = str(item[0]), None
+        if is_role(name):
+            role = self.guild.get_role(int(name))
+        draft = buy.is_draft(item)
+        typed = "" if draft or is_role(name) else name
+        stock = "" if item[4] == -1 else str(item[4])
+        when = [
+            panels.box(
+                "Stock, empty for unlimited", stock, required=False, max_length=10
+            ),
+            panels.box("Change On, empty for now", required=False, max_length=40),
+        ]
+        scheduled = ""
+        if len(item) > 7 and item[6] is not None and item[7] is not None:
+            scheduled = (
+                f"\nScheduled, {change_words(item[6])} <t:{int(item[7])}:F>"
+                f" (<t:{int(item[7])}:R>)"
             )
-        await update_shop_item_field(pool, gid, name, "multiple", not current[3])
-        await show_saved(interaction, name, self.initial_author)
-
-
-class DeleteRewardButton(discord.ui.Button):
-    """Asks before deleting a reward."""
-
-    def __init__(self, initial_author, item_name=None):
-        super().__init__(label="Delete Reward", style=discord.ButtonStyle.danger, row=2)
-        self.initial_author = initial_author
-        self.item_name = item_name
-
-    async def callback(self, interaction: discord.Interaction):
-        name = shown_reward(interaction, self.item_name)
-        await interaction.response.send_message(
-            embed=refuse(f"Delete **{name}** from the shop? This can't be undone."),
-            view=ConfirmDeleteView(name, self.initial_author, interaction.message),
-            ephemeral=True,
-        )
-
-
-class ConfirmDeleteView(discord.ui.View):
-    """The Yes button that deletes a reward."""
-
-    def __init__(self, item_name, initial_author, parent_message=None):
-        super().__init__(timeout=30)
-        self.item_name = item_name
-        self.initial_author = initial_author
-        self.parent_message = parent_message
-
-    @discord.ui.button(label="Delete", style=discord.ButtonStyle.danger)
-    async def confirm_delete(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ):
-        await remove_shop_item_by_name(
-            interaction.client.pool, interaction.guild.id, self.item_name
-        )
-        embed, view = await listing(interaction, self.initial_author)
-        await interaction.response.edit_message(
-            content=f"{YES_EMOTE} I deleted **{self.item_name}** from the shop.",
-            embed=None,
-            view=None,
-        )
-        if self.parent_message:
-            try:
-                await self.parent_message.edit(embed=embed, view=view)
-            except (discord.HTTPException, discord.NotFound):
-                pass
-
-
-def missing_parts(item):
-    """Lists what a reward still needs before it can be left."""
-    try:
-        cost = int(item[2])
-    except (ValueError, TypeError):
-        cost = 0
-    name = str(item[0]).strip()
-    errors = []
-    if not name or name.startswith("_new_"):
-        errors.append("Set a reward title or role ID.")
-    if not str(item[1]).strip():
-        errors.append("Add a description.")
-    if cost <= 0:
-        errors.append("Set a cost above zero.")
-    if currency_of(item) not in CURRENCY_INFO:
-        errors.append("Choose a currency.")
-    return errors
-
-
-class BackToShopButton(discord.ui.Button):
-    """Goes back to the shop once the reward is complete."""
-
-    def __init__(self, initial_author, item_name=None):
-        super().__init__(label="Back to Shop", style=discord.ButtonStyle.blurple, row=2)
-        self.initial_author = initial_author
-        self.item_name = item_name
-
-    async def callback(self, interaction: discord.Interaction):
-        item = (
-            await get_shop_item_by_name(
-                interaction.client.pool, interaction.guild.id, self.item_name
-            )
-            if self.item_name
-            else None
-        )
-        errors = missing_parts(item) if item else []
-        if errors:
-            return await interaction.response.send_message(
-                embed=refuse(
-                    "\n".join(f"{NO_EMOTE} {e}" for e in errors),
-                    "This Reward Isn't Finished Yet",
+        return [
+            panels.Setting(
+                "Name",
+                "Not set" if draft else f"**{shown_name(self.guild, name)}**",
+                self.form(
+                    "Change Name",
+                    "Name",
+                    [panels.box("Name", typed, max_length=NAME_LIMIT)],
+                    self.rename,
                 ),
-                ephemeral=True,
+            ),
+            panels.Setting(
+                "Role",
+                (
+                    "Members who buy this get the role."
+                    if is_role(name)
+                    else "Members get the name as a title. Pick a role to sell the"
+                    " role instead."
+                ),
+                self.role_select(self.set_role, role and role.id),
+            ),
+            panels.Setting(
+                "Description",
+                clip(item[1], TEXT_SHOWN) if f"{item[1]}".strip() else "Not set",
+                self.form(
+                    "Change Description",
+                    "Description",
+                    [
+                        panels.box(
+                            "Description",
+                            f"{item[1]}"[:DESCRIPTION_LIMIT],
+                            max_length=DESCRIPTION_LIMIT,
+                        )
+                    ],
+                    self.set_description,
+                ),
+            ),
+            panels.Setting(
+                "Cost",
+                f"{get_currency_display(currency_of(item))} {cost_words(item)}",
+                self.form(
+                    "Change Cost",
+                    "Cost",
+                    [panels.box("Cost", cost_box(item), max_length=COST_LIMIT)],
+                    self.set_cost,
+                ),
+            ),
+            panels.Setting(
+                "Currency",
+                CURRENCY_INFO.get(currency_of(item), {}).get("label", "Not set"),
+                currency_menu(currency_of(item), self.set_currency, self),
+            ),
+            panels.Setting(
+                "Stock",
+                f"{stock_words(item)}{scheduled}\n-# To change it later, also fill in"
+                " a date such as `tomorrow 18:00` or `in 3 days`. Dates are read in"
+                " UTC.",
+                self.form("Change Stock", "Stock", when, self.set_stock),
+            ),
+            panels.Setting(
+                "Repeat Purchases",
+                (
+                    "A member can buy this more than once."
+                    if item[3]
+                    else "A member can buy this once."
+                ),
+                self.button(
+                    "Allow Once" if item[3] else "Allow Repeats", self.toggle_repeat
+                ),
+            ),
+            panels.Setting(
+                "Remove Item",
+                "Deletes this item from the shop. Members keep what they bought.",
+                self.button("Remove Item", self.remove, discord.ButtonStyle.danger),
+            ),
+            panels.Setting(
+                "All Items",
+                "Go back to the list of items.",
+                self.button("Show Items", self.close_item),
+            ),
+        ]
+
+    async def open_item(self, name, interaction) -> None:
+        """Shows one item's settings."""
+        self.opened = name
+
+    async def close_item(self, interaction) -> None:
+        """Shows the list of items again."""
+        self.opened = None
+
+    async def current(self, interaction):
+        """Gives the opened item as stored now, or says it is gone and gives None."""
+        item = self.opened is not None and buy.read_item(
+            await get_shop_item_by_name(self.pool, self.guild.id, self.opened)
+        )
+        if not item:
+            await say(interaction, ITEM_GONE)
+            return None
+        return item
+
+    async def name_problem(self, name: str, current=None):
+        """Gives why a typed name cannot be used, or None."""
+        if not name or name.startswith(buy.DRAFT):
+            return BAD_NAME
+        if name.isdigit() and not self.guild.get_role(int(name)):
+            return NO_ROLE
+        if name != current and await get_shop_item_by_name(
+            self.pool, self.guild.id, name
+        ):
+            return TAKEN
+        return None
+
+    @staticmethod
+    def read_stock(text: str):
+        """Reads a typed stock: -1 for unlimited, a number from 0, or None when it cannot be read."""
+        text = text.strip()
+        if text in ("", "-1"):
+            return -1
+        try:
+            stock = int(text)
+        except ValueError:
+            return None
+        return stock if 0 <= stock <= LARGEST else None
+
+    async def create(self, interaction, name, description, cost, stock) -> None:
+        """Adds a complete item and shows its settings."""
+        name, description = name.strip(), description.strip()
+        problem = await self.name_problem(name)
+        amount, left = read_amount(cost), self.read_stock(stock)
+        if not problem and not description:
+            problem = f"{NO} The description can't be empty."
+        if not problem and amount is None:
+            problem = BAD_COST
+        if not problem and left is None:
+            problem = BAD_STOCK
+        if problem:
+            return await say(interaction, problem)
+        await add_shop_item(
+            self.pool, self.guild.id, name, description, str(amount), False, left
+        )
+        self.opened = name
+
+    async def rename(self, interaction, typed) -> None:
+        """Saves a new name: a title, or the ID of a role of this server."""
+        typed = typed.strip()
+        item = await self.current(interaction)
+        if not item:
+            return
+        problem = await self.name_problem(typed, item[0])
+        if problem:
+            return await say(interaction, problem)
+        await update_shop_item_field(self.pool, self.guild.id, item[0], "name", typed)
+        self.opened = typed
+
+    async def set_role(self, interaction, role) -> None:
+        """Sells the picked role in place of the title."""
+        item = await self.current(interaction)
+        if not item:
+            return
+        if role is None:
+            if is_role(item[0]):
+                await say(interaction, KEEP_ROLE)
+            return
+        await self.rename(interaction, str(role.id))
+
+    async def set_description(self, interaction, typed) -> None:
+        """Saves the description."""
+        item = await self.current(interaction)
+        if not item:
+            return
+        if not typed.strip():
+            return await say(interaction, f"{NO} The description can't be empty.")
+        await update_shop_item_field(
+            self.pool, self.guild.id, item[0], "description", typed.strip()
+        )
+
+    async def set_cost(self, interaction, typed) -> None:
+        """Saves the cost, as text the way it is stored."""
+        item = await self.current(interaction)
+        if not item:
+            return
+        amount = read_amount(typed)
+        if amount is None:
+            return await say(interaction, BAD_COST)
+        await update_shop_item_cost(self.pool, self.guild.id, item[0], str(amount))
+
+    async def set_currency(self, interaction, value) -> None:
+        """Saves the currency the item is paid in."""
+        item = await self.current(interaction)
+        if item and value in CURRENCY_INFO:
+            await update_shop_item_field(
+                self.pool, self.guild.id, item[0], "currency_type", value
             )
-        await apply_due_stock_edits(interaction)
-        embed, view = await listing(interaction, self.initial_author)
-        view.message = await interaction.response.edit_message(embed=embed, view=view)
+
+    async def set_stock(self, interaction, typed, when) -> None:
+        """Sets the stock now, or schedules the change when a date is given."""
+        item = await self.current(interaction)
+        if not item:
+            return
+        typed = typed.strip()
+        if not when.strip():
+            stock = self.read_stock(typed)
+            if stock is None:
+                return await say(interaction, BAD_STOCK)
+            return await update_shop_item_stock_by_name(
+                self.pool, self.guild.id, item[0], stock
+            )
+        if not CHANGE.fullmatch(typed):
+            return await say(interaction, BAD_CHANGE)
+        try:
+            due = times.parse_when(when, future=True)
+        except times.Unreadable as error:
+            return await say(interaction, str(error))
+        await add_pending_edit(
+            self.pool, self.guild.id, item[0], typed, int(due.timestamp())
+        )
+
+    async def toggle_repeat(self, interaction) -> None:
+        """Switches whether the item can be bought more than once."""
+        item = await self.current(interaction)
+        if item:
+            await update_shop_item_field(
+                self.pool, self.guild.id, item[0], "multiple", not item[3]
+            )
+
+    async def remove(self, interaction) -> None:
+        """Asks, then deletes the item and shows the list."""
+        item = await self.current(interaction)
+        if not item:
+            return
+        shown = plain_name(self.guild, item[0])
+        press = await self.ask(
+            interaction,
+            f"Remove **{shown}** from the shop? Members keep what they already bought.",
+            "Remove Item",
+        )
+        if press is None:
+            return
+        await press.response.defer()
+        await remove_shop_item_by_name(self.pool, self.guild.id, item[0])
+        self.opened = None
+        await press.edit_original_response(content=f"{YES} Item removed.", view=None)
 
 
 class Shop(commands.Cog):
@@ -747,14 +934,14 @@ class Shop(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
 
-    @app_commands.command(
-        name="shop", description="View the server shop (admins can edit it here too)"
-    )
+    @app_commands.command(name="shop", description="Browse the server shop and buy")
     async def shop(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer(thinking=True)
-        await apply_due_stock_edits(interaction)
-        embed, view = await listing(interaction, interaction.user)
-        view.message = await interaction.followup.send(embed=embed, view=view)
+        await ShopView.open(interaction, public=True)
+
+    @shop.error
+    async def shop_error(self, interaction: discord.Interaction, error):
+        """Tells the member the shop could not be opened."""
+        await failed(interaction, error)
 
 
 async def setup(bot: commands.Bot) -> None:

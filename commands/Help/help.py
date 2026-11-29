@@ -36,12 +36,12 @@ LINKS = (
 PLAIN_MINIGAMES = (
     "customize",
     "mora",
+    "mora-settings",
     "buy",
     "shop",
     "milestones",
     "gift",
     "summon",
-    "preview",
 )
 MINIGAMES = (*PLAIN_MINIGAMES, "events")
 NOT_UTILITY = (

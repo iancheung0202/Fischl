@@ -1,23 +1,19 @@
-"""Server milestones: the /milestones list, and the screens admins edit them with."""
+"""Server milestones: the /milestones list, and the private panel admins edit them in."""
 
-import time
+import functools
 
 import discord
 from discord import app_commands
 from discord.ext import commands
+from discord.ui import TextDisplay
 
-from commands.Events.config import (
-    CURRENCY_INFO,
-    MILESTONE_SORT_OPTIONS,
-    NO_EMOTE,
-    REPLY_EMOTE,
-    SHOP_CURRENCY_FILTERS,
-    YES_EMOTE,
-)
+from commands.Events.buy import DRAFT
+from commands.Events.config import CURRENCY_INFO
 from commands.Events.helperFunctions import (
     add_milestone,
     get_milestone_by_name,
     get_milestones_list,
+    get_user_inventory,
     migrate_milestone_reward,
     remove_milestone_by_name,
     revoke_all_milestone_holders,
@@ -25,633 +21,430 @@ from commands.Events.helperFunctions import (
     update_milestone_field,
     update_milestone_threshold,
 )
-from utils.commands import SlashCommand
-from utils.pagination import BasePaginationView, BaseSortSelect
-from utils.replies import NOT_YOURS
+from commands.Events.shop import (
+    ADMINS_ONLY,
+    BAD_NAME,
+    EMOJIS,
+    NAME_SHOWN,
+    NO_ROLE,
+    TEXT_SHOWN,
+    Listing,
+    clip,
+    currency_menu,
+    get_currency_display,
+    is_admin,
+    is_role,
+    plain_name,
+    read_amount,
+    read_funds,
+    shown_name,
+    wallet_line,
+)
+from shared.Utility import panels
+from utils.replies import NO, WENT_WRONG, YES, failed, say
 
 # A milestone is [description, reward, threshold, currency]; the reward is a title or a role ID.
-DEFAULT_SORT = "sort by threshold (high to low)"
 SORTS = {
-    "sort by threshold (low to high)": ("threshold", False),
-    DEFAULT_SORT: ("threshold", True),
-    "sort by name (a-z)": ("name", False),
-    "sort by name (z-a)": ("name", True),
+    "Amount, Low to High": ("amount", False, EMOJIS[0]),
+    "Amount, High to Low": ("amount", True, EMOJIS[1]),
+    "Name, A to Z": ("name", False, EMOJIS[2]),
+    "Name, Z to A": ("name", True, EMOJIS[3]),
 }
-MULTIPLIERS = {"k": 10**3, "m": 10**6, "b": 10**9, "t": 10**12}
-# What each edit button changes: its place in the milestone, the box label, the longest text, if it must be filled.
-FIELDS = {
-    "name": (1, "Role ID / Title", 100, True),
-    "description": (0, "Description", 200, False),
-    "threshold": (2, "Mora/Sigils Threshold", 10, True),
-}
+DEFAULT_SORT = "Amount, High to Low"
+# The longest name, description and amount an admin can type, and the largest amount the database keeps.
+NAME_LIMIT, DESCRIPTION_LIMIT, AMOUNT_LIMIT, LARGEST = 100, 200, 10, 2**63 - 1
+NO_DESCRIPTION = "Reached milestone"
+BAD_AMOUNT = (
+    f"{NO} The amount must be a whole number above zero. You can write it like"
+    " `1500`, `2.5k` or `3m`."
+)
+TAKEN = f"{NO} There is already a milestone with that name. Pick another name."
+MILESTONE_GONE = f"{NO} That milestone no longer exists."
+KEEP_ROLE = (
+    f"{NO} To turn this back into a title, type one with **Change Name**. Nothing was"
+    " changed."
+)
 
 
-def get_currency_display(currency_type: str) -> str:
-    """Gives the emoji of a currency, the server's Mora for one it does not know."""
-    return f"{CURRENCY_INFO.get(currency_type, CURRENCY_INFO['guild_mora'])['emoji']}"
+def is_draft(milestone) -> bool:
+    """Says whether a milestone is an unnamed leftover of the old editor."""
+    return str(milestone[1]).startswith(DRAFT)
 
 
-def parse_threshold(value_str: str) -> int:
-    """Reads a number such as `1500`, `2.5k` or `3m`."""
-    text = value_str.lower().strip()
-    if text and text[-1] in MULTIPLIERS:
-        return int(float(text[:-1]) * MULTIPLIERS[text[-1]])
-    return int(float(text))
+def members(count: int) -> str:
+    """Gives a number of members in words."""
+    return f"{count:,} member{'' if count == 1 else 's'}"
 
 
-def list_page(guild):
-    """Gives an empty page of the milestone list."""
-    return discord.Embed(
-        title=f"{guild.name}'s Server Milestones",
-        description=(
-            f"{REPLY_EMOTE} *Unlike {SlashCommand('shop')} items, all milestones cost `0`.*\n"
-            f"{REPLY_EMOTE} *You earn these roles and titles automatically when you reach each threshold, and you keep the earlier ones.*"
-        ),
-        color=discord.Color.pink(),
-    )
-
-
-def get_milestone_embeds(
-    guild, milestones, sort_by="threshold", reverse=True, currency_filter="all"
-):
-    """Gives the list as pages of five, and the milestones in the order shown."""
-    if not milestones:
-        return [
-            discord.Embed(
-                title="No Milestones Yet",
-                description="An admin can add the first one with **Add Milestone**.",
-            )
-        ], []
-    if currency_filter != "all":
-        milestones = [m for m in milestones if m[3] == currency_filter]
-        if not milestones:
-            return [
-                discord.Embed(
-                    title="No Milestones Found",
-                    description=f"No milestone uses {get_currency_display(currency_filter)}. Pick another currency in the filter.",
-                )
-            ], []
-
-    def name(milestone):
-        reward = str(milestone[1])
-        if reward.isdigit():
-            role = guild.get_role(int(reward))
-            return role.name.lower() if role else ""
-        return reward.lower()
-
-    ordered = sorted(
-        milestones,
-        key=(lambda m: int(m[2])) if sort_by == "threshold" else name,
-        reverse=reverse,
-    )
-    footer = f"Sorted by {'Threshold' if sort_by == 'threshold' else 'Name'} in {'Descending' if reverse else 'Ascending'} order"
-    pages = []
-    for i, (description, reward, threshold, currency) in enumerate(ordered):
-        if i % 5 == 0:
-            pages.append(list_page(guild).set_footer(text=footer))
-        start = f"{i + 1}ㅤ {get_currency_display(currency)} {int(threshold):,} • "
-        if str(reward).isdigit():
-            role = guild.get_role(int(reward))
-            pages[-1].add_field(
-                name=start + (role.name if role else "Unknown Role"),
-                value=f"> **Role:** {role.mention if role else 'Unknown'}\n> **Description:** {description}",
-                inline=False,
-            )
-        else:
-            pages[-1].add_field(
-                name=f"{start}{reward}",
-                value=f"> **Description:** {description}",
-                inline=False,
-            )
-    return pages, ordered
-
-
-def build_milestone_detail_embed(milestone, guild=None):
-    """Gives the screen showing one milestone."""
-    description, reward, threshold, currency = milestone
-    title = reward
-    text = f"> **Description:** {description if description else 'No description provided.'}"
-    role = guild.get_role(int(reward)) if str(reward).isdigit() and guild else None
-    if role:
-        title = role.name
-        text = f"> **Role:** {role.mention}\n> **Description:** {text}"
-    return discord.Embed(
-        title=f"Milestone: {title}", description=text, color=discord.Color.pink()
-    ).add_field(
-        name="Threshold",
-        value=f"{get_currency_display(currency)} `{int(threshold):,}`",
-        inline=True,
-    )
-
-
-async def listing(interaction, author, sort=DEFAULT_SORT, currency_filter="all"):
-    """Reads the server's milestones; gives the first page of the list and its view."""
-    milestones = await get_milestones_list(
-        interaction.client.pool, interaction.guild.id
-    )
-    pages, ordered = get_milestone_embeds(
-        interaction.guild,
-        milestones,
-        *SORTS.get(sort, SORTS[DEFAULT_SORT]),
-        currency_filter,
-    )
-    view = MilestoneView(
-        pages,
-        ordered,
-        author,
-        sort,
-        interaction.user.guild_permissions.administrator,
-        currency_filter,
-        interaction.guild,
-    )
-    return pages[0], view
-
-
-async def show_detail(interaction, milestone, author, parent_message=None):
-    """Swaps the message for the screen of one milestone."""
-    await interaction.response.edit_message(
-        embed=build_milestone_detail_embed(milestone, guild=interaction.guild),
-        view=MilestoneDetailView(milestone, author, parent_message),
-    )
-
-
-async def say_recheck(interaction, result, start, awarded):
-    """Tells the admin how many members gained or lost the reward, if any did."""
+def recheck(result: dict):
+    """Gives the sentence saying who gained or lost a milestone after an edit, or None when nobody did."""
     parts = []
     if result["awarded"]:
-        parts.append(f"awarded to {result['awarded']} {awarded}")
+        parts.append(f"gave it to {members(result['awarded'])} over the amount")
     if result["revoked"]:
-        parts.append(
-            f"removed from {result['revoked']} member(s) who no longer qualify"
-        )
+        parts.append(f"took it from {members(result['revoked'])} under it")
     if not parts:
-        return
-    try:
-        await interaction.followup.send(
-            f"{YES_EMOTE} {start}" + " and ".join(parts) + ".", ephemeral=True
-        )
-    except discord.HTTPException:
-        pass
+        return None
+    return f"{YES} I rechecked this milestone and {' and '.join(parts)}."
 
 
-def refuse(text, title=None):
-    """Gives the red embed that turns an edit down."""
-    return discord.Embed(title=title, description=text, color=discord.Color.red())
+class MilestoneView(Listing):
+    """The /milestones list: every milestone, its amount and whether the member earned it."""
 
+    command = "milestones"
+    color = discord.Color.pink()
+    edit_label = "Edit Milestones"
+    sorts = SORTS
+    default_sort = DEFAULT_SORT
 
-class MilestoneSort(BaseSortSelect):
-    """The menu that orders the list."""
+    async def load(self) -> None:
+        """Reads the milestones, what the member holds and what they have earned towards the rest."""
+        pool, gid, uid = self.pool, self.guild.id, self.owner_id
+        milestones = await get_milestones_list(pool, gid)
+        self.entries = [one for one in milestones if not is_draft(one)]
+        self.owned = {held[0] for held in await get_user_inventory(pool, uid, gid)}
+        used = {milestone[3] for milestone in self.entries}
+        self.funds = await read_funds(pool, uid, gid, used)
 
-    def __init__(self, default=DEFAULT_SORT, initial_author=None):
-        super().__init__(
-            MILESTONE_SORT_OPTIONS,
-            default,
-            initial_author,
-            custom_id="milestonesorting",
-        )
+    def currency_of(self, entry) -> str:
+        """Gives the currency a milestone counts."""
+        return entry[3]
 
-    async def callback(self, interaction: discord.Interaction):
-        embed, view = await listing(
-            interaction,
-            self.initial_author,
-            interaction.data["values"][0],
-            getattr(self.view, "currency_filter", "all"),
-        )
-        view.message = await interaction.response.edit_message(embed=embed, view=view)
-        self.view.stop()
+    def amount_of(self, entry) -> int:
+        """Gives the amount a milestone is reached at."""
+        return int(entry[2])
 
+    def name_of(self, entry):
+        """Gives a milestone's reward as stored."""
+        return entry[1]
 
-class MilestoneCurrencyFilterSelect(discord.ui.Select):
-    """The menu that keeps only the milestones of one currency."""
-
-    def __init__(self, current_filter="all", initial_author=None):
-        self.initial_author = initial_author
-        options = [
-            discord.SelectOption(
-                label="All currencies",
-                emoji=dict(SHOP_CURRENCY_FILTERS).get("All currencies"),
-                default=current_filter == "all",
-            )
-        ] + [
-            discord.SelectOption(
-                label=info["filter_label"],
-                emoji=info["emoji"],
-                default=current_filter == key,
-            )
-            for key, info in CURRENCY_INFO.items()
+    def heading(self) -> str:
+        """Gives the title, how milestones work and the member's balances."""
+        lines = [
+            f"## {clip(self.guild.name, NAME_SHOWN)}'s Milestones",
+            "You earn each title or role automatically when your balance reaches its"
+            " amount, and you keep the ones you earned.",
         ]
-        super().__init__(
-            placeholder="Filter by currency...",
-            max_values=1,
-            min_values=1,
-            options=options,
-            custom_id="milestonecurrencyfilter",
-        )
+        if self.funds:
+            lines.append(f"{self.member.mention}, you have {wallet_line(self.funds)}.")
+        return "\n".join(lines)
 
-    async def callback(self, interaction: discord.Interaction):
-        chosen = next(
-            (
-                key
-                for key, info in CURRENCY_INFO.items()
-                if info["filter_label"] == self.values[0]
+    def nothing(self) -> str:
+        """Says there are no milestones, or that the filter left none."""
+        if self.entries:
+            only = CURRENCY_INFO[self.currency]["filter_label"]
+            return f"No milestone counts {only}. Pick another currency in the filter."
+        if self.admin and not self.expired:
+            return "There are no milestones yet. Add the first one with **Edit Milestones**."
+        return "There are no milestones yet."
+
+    def row(self, milestone):
+        """Gives one milestone: its reward, its description, its amount and whether the member earned it."""
+        description, reward, threshold, currency = milestone
+        text = f"**{shown_name(self.guild, reward)}**"
+        if f"{description}".strip():
+            text += f"\n{clip(description, TEXT_SHOWN)}"
+        text += f"\n{get_currency_display(currency)} **{int(threshold):,}**"
+        if reward in self.owned:
+            text += "\n-# Earned"
+        return TextDisplay(text)
+
+    async def edit(self, interaction: discord.Interaction) -> None:
+        """Opens the admin panel for whoever may edit the milestones."""
+        if not is_admin(interaction):
+            return await say(interaction, ADMINS_ONLY)
+        await MilestoneAdmin.open(interaction)
+
+
+class MilestoneAdmin(panels.Panel):
+    """The private panel admins edit milestones in: the list of them, and one milestone's settings once it is opened."""
+
+    title = "Milestones"
+    intro = "Members earn these titles and roles when their balance reaches an amount."
+    apology = WENT_WRONG
+    status = False
+
+    def __init__(self, interaction: discord.Interaction):
+        super().__init__(interaction)
+        self.pool = interaction.client.pool
+        # The stored reward of the milestone whose settings are shown; None shows the list.
+        self.opened = None
+
+    async def load(self) -> None:
+        """Reads the server's milestones."""
+        self.milestones = await get_milestones_list(self.pool, self.guild.id)
+        self.milestone = next(
+            (one for one in self.milestones if one[1] == self.opened), None
+        )
+        if self.milestone is None:
+            self.opened = None
+
+    def settings(self) -> list:
+        """Lists the milestones, or the settings of the opened one."""
+        if self.milestone:
+            return self.milestone_settings(self.milestone)
+        boxes = [
+            panels.box("Name", max_length=NAME_LIMIT),
+            panels.box("Amount", max_length=AMOUNT_LIMIT),
+            panels.box(
+                "Description", required=False, long=True, max_length=DESCRIPTION_LIMIT
             ),
-            "all",
-        )
-        embed, view = await listing(
-            interaction, self.initial_author, currency_filter=chosen
-        )
-        view.message = await interaction.response.edit_message(embed=embed, view=view)
-        self.view.stop()
-
-
-class MilestoneItemSelect(discord.ui.Select):
-    """The admin menu that opens one of the milestones on the page."""
-
-    def __init__(self, items_page, initial_author, current_page=0, guild=None):
-        self.initial_author = initial_author
-        options = []
-        for _, reward, threshold, currency in items_page:
-            display = reward
-            if str(reward).isdigit():
-                role = guild.get_role(int(reward)) if guild else None
-                display = role.name if role else "Unknown Role"
-            if len(str(display)) > 90:
-                display = str(display)[:87] + "..."
-            options.append(
-                discord.SelectOption(
-                    label=f"{int(threshold):,} • {display}",
-                    emoji=get_currency_display(currency),
-                    value=str(reward),
-                )
+        ]
+        rows = [
+            panels.Setting(
+                "Add Milestone",
+                "A new milestone is a title earned with"
+                f" {CURRENCY_INFO['guild_mora']['label']}, and members who already"
+                " have the amount get it at once. Open it afterwards to give a role"
+                " or to count another currency.",
+                self.form("Add Milestone", "Add Milestone", boxes, self.add),
             )
-        super().__init__(
-            placeholder=f"Select a milestone to edit (page {current_page+1})...",
-            max_values=1,
-            min_values=1,
-            options=options,
-            row=3,
-        )
-
-    async def callback(self, interaction: discord.Interaction):
-        milestone = await get_milestone_by_name(
-            interaction.client.pool, interaction.guild.id, self.values[0]
-        )
-        if not milestone:
-            return await interaction.response.send_message(
-                f"{NO_EMOTE} That milestone no longer exists. Run {SlashCommand('milestones')} again.",
-                ephemeral=True,
-            )
-        await show_detail(
-            interaction, milestone, self.initial_author, interaction.message
-        )
-
-
-class MilestoneView(BasePaginationView):
-    """The list, with its sort and filter menus and, for admins, the edit controls."""
-
-    def __init__(
-        self,
-        pages=None,
-        items=None,
-        initial_author=None,
-        default=DEFAULT_SORT,
-        is_admin=False,
-        currency_filter="all",
-        guild=None,
-        *,
-        timeout=300,
-    ):
-        self.is_admin = is_admin
-        self.currency_filter = currency_filter
-        self.guild = guild
-        self.items = items or []
-        super().__init__(pages=pages, initial_author=initial_author, timeout=timeout)
-        self.add_item(MilestoneSort(default, initial_author))
-        self.add_item(MilestoneCurrencyFilterSelect(currency_filter, initial_author))
-
-    def _update_button_states(self) -> None:
-        super()._update_button_states()
-        for child in [
-            child
-            for child in self.children
-            if isinstance(child, (MilestoneItemSelect, MilestoneAddButton))
-        ]:
-            self.remove_item(child)
-        if not self.is_admin:
-            return
-        page_items = self.items[self.page * 5 : self.page * 5 + 5]
-        if page_items:
-            self.add_item(
-                MilestoneItemSelect(
-                    page_items, self.initial_author, self.page, self.guild
-                )
-            )
-        self.add_item(MilestoneAddButton(self.initial_author))
-
-
-class MilestoneAddButton(discord.ui.Button):
-    """Makes an empty milestone and opens it for editing."""
-
-    def __init__(self, initial_author=None):
-        super().__init__(label="Add Milestone", style=discord.ButtonStyle.green, row=0)
-        self.initial_author = initial_author
-
-    async def callback(self, interaction: discord.Interaction):
-        pool, guild_id = interaction.client.pool, interaction.guild.id
-        name = f"_new_{int(time.time())}"
-        await add_milestone(pool, guild_id, name, "", 0, "guild_mora")
-        milestone = await get_milestone_by_name(pool, guild_id, name)
-        if not milestone:
-            return await interaction.response.send_message(
-                f"{NO_EMOTE} I couldn't create the milestone. Please try again.",
-                ephemeral=True,
-            )
-        await show_detail(
-            interaction, milestone, self.initial_author, interaction.message
-        )
-
-
-class MilestoneDetailView(discord.ui.View):
-    """The screen of one milestone: three edit buttons, the currency, delete and back."""
-
-    def __init__(self, milestone, initial_author=None, parent_message=None):
-        super().__init__(timeout=300)
-        self.initial_author = initial_author
-        self.parent_message = parent_message
-        for field in FIELDS:
-            self.add_item(MilestoneEditFieldButton(field, milestone, initial_author))
-        self.add_item(MilestoneCurrencySelect(initial_author, milestone))
-        self.add_item(DeleteMilestoneButton(initial_author, str(milestone[1])))
-        self.add_item(BackToMilestonesButton(initial_author, str(milestone[1])))
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if self.initial_author and self.initial_author != interaction.user:
-            await interaction.response.send_message(NOT_YOURS, ephemeral=True)
-            return False
-        return True
-
-    async def on_timeout(self):
-        self.clear_items()
-        self.add_item(
-            discord.ui.Button(
-                label="Expired", style=discord.ButtonStyle.grey, disabled=True
-            )
-        )
-        try:
-            if self.parent_message:
-                await self.parent_message.edit(view=self)
-        except discord.NotFound:
-            pass
-
-
-class MilestoneCurrencySelect(discord.ui.Select):
-    """Picks the currency the threshold is counted in."""
-
-    def __init__(self, initial_author, milestone):
-        self.initial_author = initial_author
-        self.item_name = str(milestone[1])
-        super().__init__(
-            placeholder="Select a currency...",
-            max_values=1,
-            min_values=1,
-            options=[
-                discord.SelectOption(
-                    label=info["label"],
-                    value=key,
-                    emoji=info["emoji"],
-                    default=milestone[3] == key,
-                )
-                for key, info in CURRENCY_INFO.items()
-            ],
-            row=1,
-        )
-
-    async def callback(self, interaction: discord.Interaction):
-        pool, guild_id = interaction.client.pool, interaction.guild.id
-        await update_milestone_field(
-            pool, guild_id, self.item_name, "currency_type", self.values[0]
-        )
-        milestone = await get_milestone_by_name(pool, guild_id, self.item_name)
-        if milestone:
-            # Another currency changes who qualifies.
-            await sync_milestone_holders(pool, interaction.guild, milestone)
-            await show_detail(interaction, milestone, self.initial_author)
-
-
-class MilestoneEditFieldButton(discord.ui.Button):
-    """Opens the box that edits the name, the description or the threshold."""
-
-    def __init__(self, field_name, milestone, initial_author):
-        super().__init__(
-            label=f"Edit {field_name.capitalize()}",
-            style=discord.ButtonStyle.secondary,
-            row=0,
-        )
-        self.field_name = field_name
-        self.milestone = milestone
-        self.initial_author = initial_author
-
-    async def callback(self, interaction: discord.Interaction):
-        await interaction.response.send_modal(
-            MilestoneEditFieldModal(
-                self.field_name, self.milestone, self.initial_author
-            )
-        )
-
-
-class MilestoneEditFieldModal(discord.ui.Modal):
-    """The box that edits one field, then rechecks who holds the reward."""
-
-    def __init__(self, field_name, milestone, initial_author):
-        super().__init__(title=f"Edit {field_name.capitalize()}")
-        place, label, longest, required = FIELDS[field_name]
-        value = str(milestone[place])
-        self.field_name = field_name
-        self.initial_author = initial_author
-        # A milestone with no name is found by the value being edited.
-        self.item_name = str(milestone[1]) or value
-        self.input = discord.ui.TextInput(
-            label=label,
-            style=(
-                discord.TextStyle.paragraph
-                if field_name == "description"
-                else discord.TextStyle.short
-            ),
-            placeholder=value or "Enter new value",
-            required=required,
-            max_length=longest,
-            default=value,
-        )
-        self.add_item(self.input)
-
-    async def save(self, interaction, value):
-        """Stores the new value; gives the milestone's name after, or None when turned down."""
-        pool, guild_id, name = (
-            interaction.client.pool,
-            interaction.guild.id,
-            self.item_name,
-        )
-        if self.field_name == "threshold":
-            try:
-                threshold = parse_threshold(value)
-                if threshold <= 0:
-                    raise ValueError
-            except (ValueError, IndexError):
-                return await self.turn_down(
-                    interaction, "The threshold must be a whole number above zero."
-                )
-            await update_milestone_threshold(pool, guild_id, name, threshold)
-        elif self.field_name == "name":
-            if not value:
-                return await self.turn_down(interaction, "The name can't be empty.")
-            if value.isdigit() and not interaction.guild.get_role(int(value)):
-                return await self.turn_down(
-                    interaction, "There is no role with that ID in this server."
-                )
-            await update_milestone_field(pool, guild_id, name, "name", value)
-            # Members who hold the old name (and its role) keep it under the new one.
-            await migrate_milestone_reward(pool, interaction.guild, name, value)
-            return value
-        else:
-            await update_milestone_field(
-                pool, guild_id, name, "description", value or "Reached milestone"
-            )
-        return name
-
-    async def turn_down(self, interaction, reason):
-        """Tells the admin why the value was not saved."""
-        await interaction.response.send_message(
-            embed=refuse(f"{NO_EMOTE} {reason}"), ephemeral=True
-        )
-
-    async def on_submit(self, interaction: discord.Interaction):
-        name = await self.save(interaction, str(self.input.value).strip())
-        if name is None:
-            return
-        pool = interaction.client.pool
-        milestone = await get_milestone_by_name(pool, interaction.guild.id, name)
-        if not milestone:
-            return
-        result = {"awarded": 0, "revoked": 0}
-        if self.field_name in ("threshold", "name"):
-            # A new threshold or name can change who qualifies.
-            result = await sync_milestone_holders(pool, interaction.guild, milestone)
-        await show_detail(interaction, milestone, self.initial_author)
-        await say_recheck(
-            interaction, result, "I rechecked the milestone: ", "member(s)"
-        )
-
-
-class DeleteMilestoneButton(discord.ui.Button):
-    """Asks before deleting the milestone."""
-
-    def __init__(self, initial_author, item_name):
-        super().__init__(
-            label="Delete Milestone", style=discord.ButtonStyle.danger, row=2
-        )
-        self.initial_author = initial_author
-        self.item_name = item_name
-
-    async def callback(self, interaction: discord.Interaction):
-        await interaction.response.send_message(
-            embed=refuse(
-                "Delete this milestone and take it from every member who earned it? This can't be undone."
-            ),
-            view=ConfirmDeleteMilestoneView(
-                self.item_name
-                or str(interaction.message.embeds[0].title).replace("Milestone: ", ""),
-                self.initial_author,
-                interaction.message,
-            ),
-            ephemeral=True,
-        )
-
-
-class ConfirmDeleteMilestoneView(discord.ui.View):
-    """The Yes button that deletes a milestone and takes it from everyone."""
-
-    def __init__(self, item_name, initial_author, parent_message=None):
-        super().__init__(timeout=30)
-        self.item_name = item_name
-        self.initial_author = initial_author
-        self.parent_message = parent_message
-
-    @discord.ui.button(label="Delete", style=discord.ButtonStyle.danger)
-    async def confirm_delete(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ):
-        pool = interaction.client.pool
-        await remove_milestone_by_name(pool, interaction.guild.id, self.item_name)
-        revoked = await revoke_all_milestone_holders(
-            pool, interaction.guild, self.item_name
-        )
-        embed, view = await listing(interaction, self.initial_author)
-        content = f"{YES_EMOTE} I deleted the milestone."
-        if revoked:
-            content += f" I also took it from {revoked} member(s) who had it."
-        await interaction.response.edit_message(content=content, embed=None, view=None)
-        if self.parent_message:
-            try:
-                await self.parent_message.edit(embed=embed, view=view)
-            except discord.HTTPException:
-                pass
-
-
-class BackToMilestonesButton(discord.ui.Button):
-    """Checks the milestone is complete, rechecks its holders and returns to the list."""
-
-    def __init__(self, initial_author, item_name):
-        super().__init__(
-            label="Back to Milestones", style=discord.ButtonStyle.blurple, row=2
-        )
-        self.initial_author = initial_author
-        self.item_name = item_name
-
-    async def callback(self, interaction: discord.Interaction):
-        pool, guild_id = interaction.client.pool, interaction.guild.id
-        milestone = None
-        if self.item_name:
-            milestone = await get_milestone_by_name(pool, guild_id, self.item_name)
-        result = {"awarded": 0, "revoked": 0}
-        if milestone:
-            description = str(milestone[0]).strip()
-            reward = str(milestone[1]).strip()
-            try:
-                threshold = int(milestone[2])
-            except (ValueError, TypeError):
-                threshold = 0
-            errors = []
-            if not reward or reward.startswith("_new_"):
-                errors.append("Set a reward title or role ID.")
-            if threshold <= 0:
-                errors.append("Set a threshold above zero.")
-            if milestone[3] not in CURRENCY_INFO:
-                errors.append("Choose a currency.")
-            if errors:
-                return await interaction.response.send_message(
-                    embed=refuse(
-                        "\n".join(f"{NO_EMOTE} {error}" for error in errors),
-                        "This Milestone Isn't Finished Yet",
+        ]
+        for milestone in self.milestones:
+            hidden = ", hidden from members until it has a name"
+            rows.append(
+                panels.Setting(
+                    plain_name(self.guild, milestone[1]),
+                    f"{get_currency_display(milestone[3])} **{int(milestone[2]):,}**"
+                    f"{hidden if is_draft(milestone) else ''}",
+                    self.button(
+                        "Edit Milestone",
+                        functools.partial(self.open_milestone, milestone[1]),
                     ),
-                    ephemeral=True,
                 )
-            if not description:
-                description = "Reached milestone"
-                await update_milestone_field(
-                    pool, guild_id, reward, "description", description
-                )
-            result = await sync_milestone_holders(
-                pool, interaction.guild, [description, reward, threshold, milestone[3]]
+            )
+        return rows
+
+    def milestone_settings(self, milestone) -> list:
+        """Lists one milestone's name, role, description, amount and currency, and the ways out."""
+        description, reward, threshold, currency = milestone
+        reward, role = str(reward), None
+        if is_role(reward):
+            role = self.guild.get_role(int(reward))
+        draft = is_draft(milestone)
+        typed = "" if draft or is_role(reward) else reward
+        return [
+            panels.Setting(
+                "Name",
+                "Not set" if draft else f"**{shown_name(self.guild, reward)}**",
+                self.form(
+                    "Change Name",
+                    "Name",
+                    [panels.box("Name", typed, max_length=NAME_LIMIT)],
+                    self.rename,
+                ),
+            ),
+            panels.Setting(
+                "Role",
+                (
+                    "Members who reach the amount get the role."
+                    if is_role(reward)
+                    else "Members get the name as a title. Pick a role to give the"
+                    " role instead."
+                ),
+                self.role_select(self.set_role, role and role.id),
+            ),
+            panels.Setting(
+                "Description",
+                (
+                    clip(description, TEXT_SHOWN)
+                    if f"{description}".strip()
+                    else "Not set"
+                ),
+                self.form(
+                    "Change Description",
+                    "Description",
+                    [
+                        panels.box(
+                            "Description",
+                            f"{description}"[:DESCRIPTION_LIMIT],
+                            True,
+                            required=False,
+                            max_length=DESCRIPTION_LIMIT,
+                        )
+                    ],
+                    self.set_description,
+                ),
+            ),
+            panels.Setting(
+                "Amount",
+                f"{get_currency_display(currency)} **{int(threshold):,}**",
+                self.form(
+                    "Change Amount",
+                    "Amount",
+                    [
+                        panels.box(
+                            "Amount",
+                            f"{threshold}"[:AMOUNT_LIMIT],
+                            max_length=AMOUNT_LIMIT,
+                        )
+                    ],
+                    self.set_amount,
+                ),
+            ),
+            panels.Setting(
+                "Currency",
+                CURRENCY_INFO.get(currency, {}).get("label", "Not set"),
+                currency_menu(currency, self.set_currency, self),
+            ),
+            panels.Setting(
+                "Remove Milestone",
+                "Deletes this milestone and takes it from every member who earned it.",
+                self.button(
+                    "Remove Milestone", self.remove, discord.ButtonStyle.danger
+                ),
+            ),
+            panels.Setting(
+                "All Milestones",
+                "Go back to the list of milestones.",
+                self.button("Show Milestones", self.close_milestone),
+            ),
+        ]
+
+    async def open_milestone(self, reward, interaction) -> None:
+        """Shows one milestone's settings."""
+        self.opened = reward
+
+    async def close_milestone(self, interaction) -> None:
+        """Shows the list of milestones again."""
+        self.opened = None
+
+    async def current(self, interaction):
+        """Gives the opened milestone as stored now, or says it is gone and gives None."""
+        milestone = self.opened is not None and await get_milestone_by_name(
+            self.pool, self.guild.id, self.opened
+        )
+        if not milestone:
+            await say(interaction, MILESTONE_GONE)
+            return None
+        return milestone
+
+    async def name_problem(self, name: str, current=None):
+        """Gives why a typed name cannot be used, or None."""
+        if not name or name.startswith(DRAFT):
+            return BAD_NAME
+        if name.isdigit() and not self.guild.get_role(int(name)):
+            return NO_ROLE
+        if name != current and await get_milestone_by_name(
+            self.pool, self.guild.id, name
+        ):
+            return TAKEN
+        return None
+
+    async def sync(self, interaction, reward) -> None:
+        """Gives the milestone to members who now qualify, takes it from those who do not, and says how many."""
+        milestone = await get_milestone_by_name(self.pool, self.guild.id, reward)
+        if not milestone:
+            return
+        result = await sync_milestone_holders(self.pool, self.guild, milestone)
+        said = recheck(result)
+        if said:
+            await say(interaction, said)
+
+    async def add(self, interaction, name, amount, description) -> None:
+        """Adds a complete milestone, gives it to members who already qualify and shows its settings."""
+        name = name.strip()
+        problem = await self.name_problem(name)
+        threshold = read_amount(amount, LARGEST)
+        if not problem and threshold is None:
+            problem = BAD_AMOUNT
+        if problem:
+            return await say(interaction, problem)
+        await add_milestone(
+            self.pool,
+            self.guild.id,
+            name,
+            description.strip() or NO_DESCRIPTION,
+            threshold,
+        )
+        self.opened = name
+        await self.sync(interaction, name)
+
+    async def rename(self, interaction, typed) -> None:
+        """Saves a new name, a title or the ID of a role of this server, and moves its holders over."""
+        typed = typed.strip()
+        milestone = await self.current(interaction)
+        if not milestone:
+            return
+        old = milestone[1]
+        problem = await self.name_problem(typed, old)
+        if problem:
+            return await say(interaction, problem)
+        await update_milestone_field(self.pool, self.guild.id, old, "name", typed)
+        await migrate_milestone_reward(self.pool, self.guild, old, typed)
+        self.opened = typed
+        await self.sync(interaction, typed)
+
+    async def set_role(self, interaction, role) -> None:
+        """Gives the picked role in place of the title."""
+        milestone = await self.current(interaction)
+        if not milestone:
+            return
+        if role is None:
+            if is_role(milestone[1]):
+                await say(interaction, KEEP_ROLE)
+            return
+        await self.rename(interaction, str(role.id))
+
+    async def set_description(self, interaction, typed) -> None:
+        """Saves the description; an empty one is stored as the stock sentence."""
+        milestone = await self.current(interaction)
+        if milestone:
+            await update_milestone_field(
+                self.pool,
+                self.guild.id,
+                milestone[1],
+                "description",
+                typed.strip() or NO_DESCRIPTION,
             )
 
-        embed, view = await listing(interaction, self.initial_author)
-        view.message = await interaction.response.edit_message(embed=embed, view=view)
-        await say_recheck(
-            interaction,
-            result,
-            "I saved the milestone: ",
-            "member(s) who already qualify",
+    async def set_amount(self, interaction, typed) -> None:
+        """Saves the amount, then rechecks who holds the milestone."""
+        milestone = await self.current(interaction)
+        if not milestone:
+            return
+        threshold = read_amount(typed, LARGEST)
+        if threshold is None:
+            return await say(interaction, BAD_AMOUNT)
+        await update_milestone_threshold(
+            self.pool, self.guild.id, milestone[1], threshold
         )
+        await self.sync(interaction, milestone[1])
+
+    async def set_currency(self, interaction, value) -> None:
+        """Saves the currency the amount is counted in, then rechecks who holds the milestone."""
+        milestone = await self.current(interaction)
+        if not milestone or value not in CURRENCY_INFO:
+            return
+        await update_milestone_field(
+            self.pool, self.guild.id, milestone[1], "currency_type", value
+        )
+        await self.sync(interaction, milestone[1])
+
+    async def remove(self, interaction) -> None:
+        """Asks, then deletes the milestone, takes it from everyone who holds it and shows the list."""
+        milestone = await self.current(interaction)
+        if not milestone:
+            return
+        shown = plain_name(self.guild, milestone[1])
+        press = await self.ask(
+            interaction,
+            f"Remove **{shown}** and take it from every member who earned it? This"
+            " can't be undone.",
+            "Remove Milestone",
+        )
+        if press is None:
+            return
+        await press.response.defer()
+        await remove_milestone_by_name(self.pool, self.guild.id, milestone[1])
+        revoked = await revoke_all_milestone_holders(
+            self.pool, self.guild, milestone[1]
+        )
+        self.opened = None
+        done = f"{YES} Milestone removed."
+        if revoked:
+            done += f" I also took it from {members(revoked)} who had it."
+        await press.edit_original_response(content=done, view=None)
 
 
 class Milestones(commands.Cog):
@@ -662,12 +455,15 @@ class Milestones(commands.Cog):
 
     @app_commands.command(
         name="milestones",
-        description="View the server milestones (admins can edit them here too)",
+        description="See the server milestones and which ones you earned",
     )
     async def milestones(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer(thinking=True)
-        embed, view = await listing(interaction, interaction.user)
-        view.message = await interaction.followup.send(embed=embed, view=view)
+        await MilestoneView.open(interaction, public=True)
+
+    @milestones.error
+    async def milestones_error(self, interaction: discord.Interaction, error):
+        """Tells the member the milestones could not be opened."""
+        await failed(interaction, error)
 
 
 async def setup(bot: commands.Bot) -> None:

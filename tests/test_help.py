@@ -291,12 +291,12 @@ async def test_minigame_list():
     plain = [
         "customize",
         "mora",
+        "mora-settings",
         "buy",
         "shop",
         "milestones",
         "gift",
         "summon",
-        "preview",
     ]
     listed = [group(name, number) for number, name in enumerate(plain, 1)]
     listed += [group("leaderboard", 20), group("moral", 21), group("lb", 22)]

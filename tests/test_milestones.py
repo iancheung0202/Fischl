@@ -1,24 +1,41 @@
+"""The /milestones list, and the private panel admins edit milestones in."""
+
+import asyncio
+import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import discord
 import pytest
+from discord.ui import Section, TextDisplay
 
-from commands.Events import config, milestones
+from commands.Events import config, milestones, shop
+from shared.Utility import panels, pickers
+from tests.pressing import AMY, BEN, GUILD, control, press, typed, use
 from utils import replies
 
-GUILD = 10
-MORA = config.CURRENCY_INFO["guild_mora"]["emoji"]
-NO = config.NO_EMOTE
+INFO = config.CURRENCY_INFO
+MORA = INFO["guild_mora"]["emoji"]
+SIGILS = INFO["guild_sigils"]["emoji"]
+NO, YES = replies.NO, replies.YES
+PLACES = {"description": 0, "name": 1, "currency_type": 3}
+KNIGHT = MagicMock(id=500, mention="<@&500>")
+KNIGHT.name = "Knight"
 
 
 class Store:
-    """Stands in for the stored milestones and the holder checks; `calls` lists what was asked."""
+    """Stands in for the stored milestones and what a member has; `calls` lists every write that was asked for."""
 
     def __init__(self):
         self.rows = []
         self.calls = []
+        self.balances = {"guild_mora": 1000}
+        self.inventory = []
         self.result = {"awarded": 0, "revoked": 0}
+        self.revoked = 0
+
+    def add(self, name, threshold=100, description="well done", currency="guild_mora"):
+        self.rows.append([description, name, threshold, currency])
 
     def row(self, name):
         return next((row for row in self.rows if str(row[1]) == name), None)
@@ -30,616 +47,578 @@ class Store:
         row = self.row(name)
         return list(row) if row else None
 
-    async def add_milestone(self, pool, gid, name, description, threshold, currency):
+    async def add_milestone(self, pool, gid, name, description, threshold, currency="guild_mora"):  # fmt: skip
+        self.calls.append(("add", gid, name, description, threshold, currency))
         self.rows.append([description, name, threshold, currency])
 
     async def update_milestone_field(self, pool, gid, name, field, value):
-        self.calls.append(("field", name, field, value))
-        place = {"description": 0, "name": 1, "currency_type": 3}[field]
-        if self.row(name):
-            self.row(name)[place] = value
+        self.calls.append(("field", gid, name, field, value))
+        self.row(name)[PLACES[field]] = value
 
     async def update_milestone_threshold(self, pool, gid, name, value):
-        self.calls.append(("threshold", name, value))
+        self.calls.append(("threshold", gid, name, value))
         self.row(name)[2] = value
 
-    async def migrate_milestone_reward(self, pool, guild, old, new):
-        self.calls.append(("migrate", old, new))
-
     async def remove_milestone_by_name(self, pool, gid, name):
+        self.calls.append(("remove", gid, name))
         self.rows = [row for row in self.rows if str(row[1]) != name]
 
-    async def revoke_all_milestone_holders(self, pool, guild, name):
-        self.calls.append(("revoke", name))
-        return self.result["revoked"]
+    async def migrate_milestone_reward(self, pool, guild, old, new):
+        self.calls.append(("migrate", guild.id, old, new))
 
     async def sync_milestone_holders(self, pool, guild, milestone):
-        self.calls.append(("sync", list(milestone)))
-        return dict(self.result)
+        self.calls.append(("sync", guild.id, list(milestone)))
+        return self.result
+
+    async def revoke_all_milestone_holders(self, pool, guild, name):
+        self.calls.append(("revoke", guild.id, name))
+        return self.revoked
+
+    async def balance(self, pool, currency, uid, gid):
+        return self.balances.get(currency, 0)
+
+    async def get_user_inventory(self, pool, uid, gid):
+        return [(title, "", 0, gid, 1, False, None) for title in self.inventory]
 
 
 @pytest.fixture
-def store(monkeypatch):
+async def store(monkeypatch):
     store = Store()
     for name in dir(Store):
-        if not name.startswith("_") and hasattr(milestones, name):
-            monkeypatch.setattr(milestones, name, getattr(store, name))
-    monkeypatch.setattr(milestones.time, "time", lambda: 1234.5)
-    return store
+        for module in (milestones, shop):
+            if not name.startswith("_") and hasattr(module, name):
+                monkeypatch.setattr(module, name, getattr(store, name))
+    opened = []
+    original = panels.Panel.__init__
+
+    def remember(self, interaction):
+        original(self, interaction)
+        opened.append(self)
+
+    monkeypatch.setattr(panels.Panel, "__init__", remember)
+    yield store
+    for panel in opened:
+        panel.retire()
 
 
-AUTHOR = SimpleNamespace(id=20, guild_permissions=SimpleNamespace(administrator=True))
-ROLE = SimpleNamespace(id=500, name="Knight", mention="<@&500>")
+def member(user=AMY, admin=False):
+    """A press or command by a member of a server that has the Knight role."""
+    it = press(user)
+    it.user = MagicMock(id=user, roles=[], mention=f"<@{user}>")
+    it.user.guild_permissions.administrator = admin
+    it.guild.name = "Mondstadt"
+    it.guild.get_role = lambda role_id: KNIGHT if role_id == 500 else None
+    it.client = SimpleNamespace(pool="pool")
+    return it
 
 
-def press(user=AUTHOR, admin=True):
-    """Gives an interaction from an admin in a server that has one role."""
-    interaction = MagicMock()
-    interaction.guild.id = GUILD
-    interaction.guild.name = "Mondstadt"
-    interaction.guild.get_role = lambda role_id: ROLE if role_id == 500 else None
-    interaction.user = user
-    user.guild_permissions.administrator = admin
-    interaction.response.send_message = AsyncMock()
-    interaction.response.edit_message = AsyncMock(return_value="message")
-    interaction.response.send_modal = AsyncMock()
-    interaction.response.defer = AsyncMock()
-    interaction.followup.send = AsyncMock(return_value="message")
-    interaction.message.edit = AsyncMock()
-    return interaction
-
-
-async def opened(store, admin=True):
-    """Runs /milestones; gives the interaction, the embed and the view."""
-    interaction = press(admin=admin)
+async def opened(store, **who):
+    """Runs /milestones; gives the view and the interaction."""
+    it = member(**who)
     cog = milestones.Milestones(MagicMock())
-    await cog.milestones.callback(cog, interaction)
-    sent = interaction.followup.send.await_args.kwargs
-    return interaction, sent["embed"], sent["view"]
+    await cog.milestones.callback(cog, it)
+    return it.followup.send.await_args.kwargs["view"], it
 
 
-def child(view, kind):
-    return next(item for item in view.children if isinstance(item, kind))
+def texts(view) -> list:
+    return [i.content for i in view.walk_children() if isinstance(i, TextDisplay)]
 
 
-def labels(view):
+def labels(view) -> list:
+    """Gives the label of every button and the placeholder of every menu, top to bottom."""
     return [
-        getattr(item, "label", None) or item.placeholder for item in view.children[4:]
+        getattr(one, "label", None) or getattr(one, "placeholder", None)
+        for one in view.walk_children()
+        if hasattr(one, "disabled")
     ]
 
 
-async def detail(store, name):
-    """Opens one milestone the way the admin menu does; gives its view and embed."""
-    _, _, view = await opened(store)
-    menu = child(view, milestones.MilestoneItemSelect)
-    menu._values = [name]
-    interaction = press()
-    await menu.callback(interaction)
-    edited = interaction.response.edit_message.await_args.kwargs
-    return edited["view"], edited["embed"], interaction
+def measured(view):
+    """Gives a drawn view's number of components and characters of text as Discord counts them."""
+    parts, text = 0, 0
+    waiting = list(view.to_components())
+    while waiting:
+        part = waiting.pop()
+        parts += 1
+        text += len(part.get("content", ""))
+        waiting += part.get("components", [])
+        waiting += [part["accessory"]] if "accessory" in part else []
+    return parts, text
 
 
-async def submit(view, field, text, interaction=None):
-    """Types into one of the three edit boxes and sends it."""
-    button = next(i for i in view.children if getattr(i, "field_name", "") == field)
-    first = press()
-    await button.callback(first)
-    modal = first.response.send_modal.await_args.args[0]
-    modal.input._value = text
-    interaction = interaction or press()
-    await modal.on_submit(interaction)
-    return interaction, modal
+def told(it) -> list:
+    """Gives the private sentences an interaction was answered with."""
+    return [call.args[0] for call in it.followup.send.await_args_list if call.args]
 
 
-@pytest.mark.parametrize(
-    "text, number",
-    [
-        ("1500", 1500),
-        ("2.5k", 2500),
-        (" 3M ", 3_000_000),
-        ("1b", 10**9),
-        ("2t", 2 * 10**12),
-        ("1e3", 1000),
-        ("0.4", 0),
-    ],
+async def pick(view, placeholder, value):
+    """Picks a value in a menu the way Discord sends it."""
+    it = member(view.owner_id, admin=True)
+    menu = control(view, placeholder)
+    menu._values = [value]
+    await use(view, menu, it)
+    return it
+
+
+HEAD = (
+    "## Mondstadt's Milestones\n"
+    "You earn each title or role automatically when your balance reaches its"
+    " amount, and you keep the ones you earned."
 )
-def test_thresholds_read_suffixes(text, number):
-    assert milestones.parse_threshold(text) == number
 
 
-@pytest.mark.parametrize("text", ["", "k", "abc"])
-def test_thresholds_that_are_not_numbers_raise(text):
-    with pytest.raises(ValueError):
-        milestones.parse_threshold(text)
+# The command and what members see
 
 
-def test_an_unknown_currency_shows_server_mora():
-    assert milestones.get_currency_display("nope") == MORA
-    assert (
-        milestones.get_currency_display("global_sigils")
-        == config.CURRENCY_INFO["global_sigils"]["emoji"]
-    )
+def test_the_command_keeps_its_name_and_has_no_options():
+    command = milestones.Milestones.milestones
+    assert command.name == "milestones"
+    assert command.description == "See the server milestones and which ones you earned"
+    assert command.parameters == []
 
 
 async def test_no_milestones(store):
-    interaction, embed, view = await opened(store)
-    interaction.response.defer.assert_awaited_once_with(thinking=True)
-    assert embed.title == "No Milestones Yet"
-    assert embed.description == "An admin can add the first one with **Add Milestone**."
-    assert embed.footer.text == "Page 1 of 1"
-    assert labels(view) == [
-        "Add Milestone",
-        "Choose the Sorting",
-        "Filter by currency...",
-    ]
-    assert view.message == "message" and view.timeout == 300
-
-
-async def test_the_list_is_paged_by_five_highest_first(store):
-    store.rows = [[f"d{i}", f"Title {i}", i * 100, "guild_mora"] for i in range(1, 7)]
-    store.rows.append(["knighted", "500", 50, "global_mora"])
-    store.rows.append(["lost", "501", 1_000_000, "guild_sigils"])
-    _, embed, view = await opened(store)
-    assert embed.title == "Mondstadt's Server Milestones"
-    assert embed.color == discord.Color.pink()
-    assert "all milestones cost `0`" in embed.description
-    assert embed.footer.text == (
-        "Page 1 of 2 • Sorted by Threshold in Descending order"
+    view, it = await opened(store)
+    it.response.defer.assert_awaited_once_with(ephemeral=False, thinking=True)
+    assert texts(view) == [HEAD, "There are no milestones yet."]
+    assert labels(view) == []
+    view, it = await opened(store, admin=True)
+    assert texts(view)[1] == (
+        "There are no milestones yet. Add the first one with **Edit Milestones**."
     )
-    sigil = config.CURRENCY_INFO["guild_sigils"]["emoji"]
-    assert [(f.name, f.value, f.inline) for f in embed.fields][:2] == [
-        (
-            f"1ㅤ {sigil} 1,000,000 • Unknown Role",
-            "> **Role:** Unknown\n> **Description:** lost",
-            False,
-        ),
-        (f"2ㅤ {MORA} 600 • Title 6", "> **Description:** d6", False),
+    assert labels(view) == ["Edit Milestones"]
+
+
+async def test_each_milestone_shows_its_reward_amount_and_whether_it_is_earned(store):
+    store.add("Rich", 5000, "Earn a lot")
+    store.add("500", 100, "")
+    store.add("404", 50)
+    store.add("Devout", 7, currency="guild_sigils")
+    store.add("_new_1700000000", 0, "")
+    store.balances = {"guild_mora": 1200, "guild_sigils": 3}
+    store.inventory = ["500"]
+    view, it = await opened(store)
+    sent = it.followup.send.await_args.kwargs
+    assert sent["ephemeral"] is False
+    assert sent["allowed_mentions"].to_dict() == {"parse": []}
+    assert texts(view) == [
+        f"{HEAD}\n<@{AMY}>, you have {MORA} **1,200** and {SIGILS} **3**.\n"
+        "-# Sorted by amount, high to low. Page 1 of 1.",
+        f"**Rich**\nEarn a lot\n{MORA} **5,000**",
+        f"**<@&500>**\n{MORA} **100**\n-# Earned",
+        f"**Unknown Role**\nwell done\n{MORA} **50**",
+        f"**Devout**\nwell done\n{SIGILS} **7**",
     ]
-    assert len(embed.fields) == 5 and len(view.pages[1].fields) == 3
-    assert view.pages[1].fields[-1].value == (
-        "> **Role:** <@&500>\n> **Description:** knighted"
-    )
-    menu = child(view, milestones.MilestoneItemSelect)
-    assert menu.row == 3
-    assert menu.placeholder == "Select a milestone to edit (page 1)..."
-    assert [(o.label, o.value) for o in menu.options][:2] == [
-        ("1,000,000 • Unknown Role", "501"),
-        ("600 • Title 6", "Title 6"),
+    assert labels(view) == ["Sort the list", "Filter by currency"]
+    assert not [one for one in view.walk_children() if isinstance(one, Section)]
+
+
+async def test_the_list_holds_eight_a_page_and_can_be_sorted_and_filtered(store):
+    for number in range(1, 12):
+        store.add(f"Rank {number:02}", number * 10)
+    store.add("Devout", 7, currency="guild_sigils")
+    view, it = await opened(store)
+    assert len(texts(view)) == 9 and texts(view)[0].endswith("Page 1 of 2.")
+    menu = control(view, "Sort the list")
+    assert [(o.label, str(o.emoji), o.default) for o in menu.options] == [
+        ("Amount, Low to High", config.PRICE_UP_EMOTE, False),
+        ("Amount, High to Low", config.PRICE_DOWN_EMOTE, True),
+        ("Name, A to Z", config.NAME_UP_EMOTE, False),
+        ("Name, Z to A", config.NAME_DOWN_EMOTE, False),
     ]
-    add = child(view, milestones.MilestoneAddButton)
-    assert (add.label, add.style, add.row) == (
-        "Add Milestone",
-        discord.ButtonStyle.green,
-        0,
-    )
-
-
-async def test_turning_the_page_swaps_the_edit_menu(store):
-    store.rows = [["d", f"T{i}", i + 1, "guild_mora"] for i in range(7)]
-    _, _, view = await opened(store)
-    interaction = press()
-    await view.next_button.callback(interaction)
-    menu = child(view, milestones.MilestoneItemSelect)
-    assert menu.placeholder == "Select a milestone to edit (page 2)..."
-    assert [o.value for o in menu.options] == ["T1", "T0"]
-    assert labels(view)[2:] == [menu.placeholder, "Add Milestone"]
-
-
-async def test_members_get_no_edit_controls(store):
-    store.rows = [["d", "Title", 5, "guild_mora"]]
-    _, _, view = await opened(store, admin=False)
-    assert labels(view) == ["Choose the Sorting", "Filter by currency..."]
-
-
-async def test_long_names_are_cut_in_the_menu(store):
-    store.rows = [["d", "x" * 100, 5, "guild_mora"]]
-    _, _, view = await opened(store)
-    option = child(view, milestones.MilestoneItemSelect).options[0]
-    assert option.label == "5 • " + "x" * 87 + "..."
-    assert option.value == "x" * 100
-
-
-async def test_sorting_by_name_uses_role_names(store):
-    store.rows = [
-        ["d", "zeta", 1, "guild_mora"],
-        ["d", "500", 2, "guild_mora"],
-        ["d", "Alpha", 3, "guild_sigils"],
-    ]
-    _, _, view = await opened(store)
-    view.currency_filter = "guild_mora"
-    interaction = press()
-    interaction.data = {"values": ["sort by name (a-z)"]}
-    await child(view, milestones.MilestoneSort).callback(interaction)
-    edited = interaction.response.edit_message.await_args.kwargs
-    assert [f.name.split(" • ")[1] for f in edited["embed"].fields] == [
-        "Knight",
-        "zeta",
-    ]
-    assert (
-        edited["embed"].footer.text == "Page 1 of 1 • Sorted by Name in Ascending order"
-    )
-    new = edited["view"]
-    assert new.currency_filter == "guild_mora" and new.message == "message"
-    assert [o.default for o in child(new, milestones.MilestoneSort).options] == [
-        False,
-        False,
-        True,
-        False,
-    ]
-    assert [
-        o.default for o in child(new, milestones.MilestoneCurrencyFilterSelect).options
-    ] == [False, True, False, False, False]
-
-
-async def test_filtering_by_a_currency_nobody_uses(store):
-    store.rows = [["d", "Title", 5, "guild_mora"]]
-    _, _, view = await opened(store)
-    menu = child(view, milestones.MilestoneCurrencyFilterSelect)
-    assert [o.label for o in menu.options] == ["All currencies"] + [
-        info["filter_label"] for info in config.CURRENCY_INFO.values()
-    ]
-    menu._values = [config.CURRENCY_INFO["global_sigils"]["filter_label"]]
-    interaction = press()
-    await menu.callback(interaction)
-    edited = interaction.response.edit_message.await_args.kwargs
-    sigil = config.CURRENCY_INFO["global_sigils"]["emoji"]
-    assert edited["embed"].title == "No Milestones Found"
-    assert edited["embed"].description == (
-        f"No milestone uses {sigil}. Pick another currency in the filter."
-    )
-    assert edited["view"].currency_filter == "global_sigils"
-    assert child(edited["view"], milestones.MilestoneSort).options[1].default
-    menu._values = ["All currencies"]
-    await menu.callback(interaction)
-    assert (
-        interaction.response.edit_message.await_args.kwargs["view"].currency_filter
-        == "all"
+    await pick(view, "Sort the list", "Name, A to Z")
+    assert texts(view)[1].startswith("**Devout**")
+    assert "Sorted by name, a to z." in texts(view)[0]
+    await pick(view, "Filter by currency", "guild_sigils")
+    assert len(texts(view)) == 2 and "Showing Server Sigils only." in texts(view)[0]
+    await pick(view, "Filter by currency", "global_mora")
+    assert texts(view)[1] == (
+        "No milestone counts Global Mora. Pick another currency in the filter."
     )
 
 
-async def test_only_the_author_may_press(store):
-    store.rows = [["d", "Title", 5, "guild_mora"]]
-    view, _, _ = await detail(store, "Title")
-    assert await view.interaction_check(press()) is True
-    stranger = press(SimpleNamespace(id=99, guild_permissions=SimpleNamespace()))
-    assert await view.interaction_check(stranger) is False
-    stranger.response.send_message.assert_awaited_once_with(
+async def test_someone_else_gets_their_own_copy(store):
+    store.add("Rich")
+    view, it = await opened(store)
+    other = member(BEN)
+    await use(view, control(view, "Sort the list"), other)
+    sent = other.followup.send.await_args.kwargs
+    assert sent["ephemeral"] is True and sent["view"].owner_id == BEN
+    assert isinstance(sent["view"], milestones.MilestoneView)
+
+
+async def test_an_expired_list_has_no_controls_and_names_the_command(store):
+    store.add("Rich")
+    view, it = await opened(store, admin=True)
+    view.retire()
+    view.draw()
+    assert labels(view) == []
+    assert texts(view)[-1] == (
+        "-# These controls have timed out. Run `/milestones` again."
+    )
+
+
+async def test_only_admins_reach_the_editor(store):
+    store.add("Rich")
+    view, it = await opened(store)
+    assert "Edit Milestones" not in labels(view)
+    view, it = await opened(store, admin=True)
+    pressed = member(admin=True)
+    await use(view, control(view, "Edit Milestones"), pressed)
+    sent = pressed.followup.send.await_args.kwargs
+    assert isinstance(sent["view"], milestones.MilestoneAdmin)
+    assert sent["ephemeral"] is True
+    demoted = member(admin=False)
+    await use(view, control(view, "Edit Milestones"), demoted)
+    assert told(demoted) == [shop.ADMINS_ONLY]
+
+
+async def test_the_fullest_list_fits_one_message(store):
+    long = "W" * 5000
+    for number in range(40):
+        store.add(f"{number} {long}", 2**63 - 1, long, list(INFO)[number % 4])
+    store.balances = {key: 10**15 for key in INFO}
+    store.inventory = [row[1] for row in store.rows]
+    view, it = await opened(store, admin=True)
+    it.guild.name = long[:100]
+    sizes = []
+    for page in range(view.pages):
+        view.page = page
+        await view.refresh()
+        json.dumps(view.to_components())
+        sizes.append(measured(view))
+    view.retire()
+    view.draw()
+    sizes.append(measured(view))
+    assert view.pages == 5
+    assert max(parts for parts, _ in sizes) == 22
+    assert max(text for _, text in sizes) < 3900
+
+
+# The admin panel
+
+
+async def editing(store, name=None):
+    """Opens the admin panel, on one milestone when it is named; gives the panel and the interaction."""
+    it = member(admin=True)
+    panel = await milestones.MilestoneAdmin.open(it)
+    if name:
+        found = [
+            section.accessory
+            for section in panel.walk_children()
+            if isinstance(section, Section)
+            and section.children[0].content.startswith(f"**{name}**")
+        ]
+        await use(panel, found[0], member(admin=True))
+    return panel, it
+
+
+async def fill(panel, label, *values):
+    """Opens the form behind a button, types the values and sends it; gives the interaction it was sent with."""
+    first = member(admin=True)
+    await use(panel, control(panel, label), first)
+    modal = first.response.send_modal.await_args.args[0]
+    sent = member(admin=True)
+    await typed(modal, *values).on_submit(sent)
+    return sent, modal
+
+
+def lines(panel) -> dict:
+    """Gives the panel's settings as {name: value}."""
+    found = {}
+    for text in texts(panel)[1:]:
+        name, _, value = text.partition("\n")
+        found[name.strip("*")] = value
+    return found
+
+
+async def test_the_panel_is_private_and_lists_every_milestone(store):
+    store.add("Rich", 5000)
+    store.add("500", 100, currency="guild_sigils")
+    store.add("_new_1700000000", 0, "")
+    panel, it = await editing(store)
+    assert it.followup.send.await_args.kwargs["ephemeral"] is True
+    assert texts(panel)[0] == (
+        "## Milestones\nMembers earn these titles and roles when their balance reaches an amount."
+    )
+    assert lines(panel) == {
+        "Add Milestone": "A new milestone is a title earned with Server Mora, and members"
+        " who already have the amount get it at once. Open it afterwards to give a"
+        " role or to count another currency.",
+        "Rich": f"{MORA} **5,000**",
+        "@Knight": f"{SIGILS} **100**",
+        "Unfinished": f"{MORA} **0**, hidden from members until it has a name",
+    }
+    assert labels(panel) == ["Add Milestone"] + ["Edit Milestone"] * 3
+    other = member(BEN, admin=True)
+    await use(panel, control(panel, "Edit Milestone"), other)
+    other.response.send_message.assert_awaited_once_with(
         replies.NOT_YOURS, ephemeral=True
     )
 
 
-async def test_opening_a_milestone(store):
-    store.rows = [["", "500", 2500, "global_mora"]]
-    view, embed, _ = await detail(store, "500")
-    assert embed.title == "Milestone: Knight"
-    assert embed.description == (
-        "> **Role:** <@&500>\n> **Description:** > **Description:** No description provided."
-    )
-    emoji = config.CURRENCY_INFO["global_mora"]["emoji"]
-    assert [(f.name, f.value, f.inline) for f in embed.fields] == [
-        ("Threshold", f"{emoji} `2,500`", True)
+async def test_adding_a_milestone_gives_it_to_members_who_qualify(store):
+    store.result = {"awarded": 3, "revoked": 0}
+    panel, it = await editing(store)
+    sent, modal = await fill(panel, "Add Milestone", " Rich ", "2.5k", "")
+    boxes = [(box.label, box.required, box.max_length) for box in modal.children]
+    assert boxes == [
+        ("Name", True, 100),
+        ("Amount", True, 10),
+        ("Description", False, 200),
     ]
-    assert [
-        (getattr(i, "label", None) or i.placeholder, i.row) for i in view.children
-    ] == [
-        ("Edit Name", 0),
-        ("Edit Description", 0),
-        ("Edit Threshold", 0),
-        ("Select a currency...", 1),
-        ("Delete Milestone", 2),
-        ("Back to Milestones", 2),
-    ]
-    assert [i.style for i in view.children if isinstance(i, discord.ui.Button)] == [
-        discord.ButtonStyle.secondary,
-        discord.ButtonStyle.secondary,
-        discord.ButtonStyle.secondary,
-        discord.ButtonStyle.danger,
-        discord.ButtonStyle.blurple,
-    ]
-    currency = child(view, milestones.MilestoneCurrencySelect)
-    assert [(o.value, o.label, o.default) for o in currency.options] == [
-        (key, info["label"], key == "global_mora")
-        for key, info in config.CURRENCY_INFO.items()
-    ]
-    assert view.timeout == 300
-
-
-async def test_a_title_milestone_and_a_missing_one(store):
-    store.rows = [["earned", "Hero", 5, "guild_mora"]]
-    view, embed, _ = await detail(store, "Hero")
-    assert (embed.title, embed.description) == (
-        "Milestone: Hero",
-        "> **Description:** earned",
-    )
-    _, _, listing = await opened(store)
-    menu = child(listing, milestones.MilestoneItemSelect)
-    store.rows = []
-    menu._values = ["Hero"]
-    interaction = press()
-    await menu.callback(interaction)
-    interaction.response.send_message.assert_awaited_once_with(
-        f"{NO} That milestone no longer exists. Run `/milestones` again.",
-        ephemeral=True,
-    )
-
-
-async def test_the_detail_screen_expires(store):
-    store.rows = [["d", "Hero", 5, "guild_mora"]]
-    view, _, interaction = await detail(store, "Hero")
-    await view.on_timeout()
-    assert [(i.label, i.disabled) for i in view.children] == [("Expired", True)]
-    interaction.message.edit.assert_awaited_once_with(view=view)
-    interaction.message.edit.side_effect = discord.NotFound(
-        MagicMock(status=404), "gone"
-    )
-    await view.on_timeout()
-
-
-async def test_adding_a_milestone_opens_an_empty_one(store):
-    _, _, view = await opened(store)
-    interaction = press()
-    await child(view, milestones.MilestoneAddButton).callback(interaction)
-    assert store.rows == [["", "_new_1234", 0, "guild_mora"]]
-    edited = interaction.response.edit_message.await_args.kwargs
-    assert edited["embed"].title == "Milestone: _new_1234"
-    assert edited["embed"].fields[0].value == f"{MORA} `0`"
-    assert edited["view"].parent_message is interaction.message
-
-
-async def test_adding_fails_when_nothing_was_stored(store, monkeypatch):
-    _, _, view = await opened(store)
-    monkeypatch.setattr(milestones, "add_milestone", AsyncMock())
-    interaction = press()
-    await child(view, milestones.MilestoneAddButton).callback(interaction)
-    interaction.response.send_message.assert_awaited_once_with(
-        f"{NO} I couldn't create the milestone. Please try again.", ephemeral=True
-    )
-
-
-async def test_the_edit_boxes(store):
-    store.rows = [["", "Hero", 5, "guild_mora"]]
-    view, _, _ = await detail(store, "Hero")
-    shown = []
-    for field in ("name", "description", "threshold"):
-        _, modal = await submit(view, field, "Hero" if field != "threshold" else "5")
-        box = modal.input
-        shown.append(
-            (
-                modal.title,
-                box.label,
-                box.style,
-                box.placeholder,
-                box.default,
-                box.required,
-                box.max_length,
-            )
-        )
-    short, long = discord.TextStyle.short, discord.TextStyle.paragraph
-    assert shown == [
-        ("Edit Name", "Role ID / Title", short, "Hero", "Hero", True, 100),
-        ("Edit Description", "Description", long, "Enter new value", "", False, 200),
-        ("Edit Threshold", "Mora/Sigils Threshold", short, "5", "5", True, 10),
-    ]
-
-
-@pytest.mark.parametrize("text", ["abc", "0", "-3", "", "0.4"])
-async def test_a_bad_threshold_is_turned_down(store, text):
-    store.rows = [["d", "Hero", 5, "guild_mora"]]
-    view, _, _ = await detail(store, "Hero")
-    interaction, _ = await submit(view, "threshold", text)
-    sent = interaction.response.send_message.await_args.kwargs
-    assert (
-        sent["embed"].description
-        == f"{NO} The threshold must be a whole number above zero."
-    )
-    assert sent["embed"].color == discord.Color.red() and sent["ephemeral"] is True
-    assert store.calls == [] and store.rows[0][2] == 5
-    interaction.response.edit_message.assert_not_awaited()
-
-
-async def test_a_new_threshold_rechecks_holders(store):
-    store.rows = [["d", "Hero", 5, "guild_mora"]]
-    store.result = {"awarded": 2, "revoked": 3}
-    view, _, _ = await detail(store, "Hero")
-    interaction, _ = await submit(view, "threshold", " 2.5K ")
     assert store.calls == [
-        ("threshold", "Hero", 2500),
-        ("sync", ["d", "Hero", 2500, "guild_mora"]),
+        ("add", GUILD, "Rich", "Reached milestone", 2500, "guild_mora"),
+        ("sync", GUILD, ["Reached milestone", "Rich", 2500, "guild_mora"]),
     ]
-    edited = interaction.response.edit_message.await_args.kwargs
-    assert edited["embed"].fields[0].value == f"{MORA} `2,500`"
-    assert edited["view"].parent_message is None
-    interaction.followup.send.assert_awaited_once_with(
-        f"{config.YES_EMOTE} I rechecked the milestone: awarded to 2 member(s) and removed from 3 member(s) who no longer qualify.",
-        ephemeral=True,
-    )
-
-
-async def test_nothing_is_said_when_nobody_changed(store):
-    store.rows = [["d", "Hero", 5, "guild_mora"]]
-    view, _, _ = await detail(store, "Hero")
-    interaction, _ = await submit(view, "threshold", "9")
-    interaction.response.edit_message.assert_awaited_once()
-    interaction.followup.send.assert_not_awaited()
-
-
-async def test_a_failed_recheck_notice_is_ignored(store):
-    store.rows = [["d", "Hero", 5, "guild_mora"]]
-    store.result = {"awarded": 0, "revoked": 1}
-    view, _, _ = await detail(store, "Hero")
-    interaction = press()
-    interaction.followup.send.side_effect = discord.HTTPException(
-        MagicMock(status=500), "x"
-    )
-    await submit(view, "threshold", "9", interaction)
-    assert interaction.followup.send.await_args.args == (
-        f"{config.YES_EMOTE} I rechecked the milestone: removed from 1 member(s) who no longer qualify.",
-    )
+    assert told(sent) == [
+        f"{YES} I rechecked this milestone and gave it to 3 members over the amount."
+    ]
+    assert panel.opened == "Rich"
+    assert list(lines(panel)) == [
+        "Name",
+        "Role",
+        "Description",
+        "Amount",
+        "Currency",
+        "Remove Milestone",
+        "All Milestones",
+    ]
 
 
 @pytest.mark.parametrize(
-    "text, reason",
+    "values, reason",
     [
-        ("  ", "The name can't be empty."),
-        ("501", "There is no role with that ID in this server."),
+        ((" ", "5", ""), shop.BAD_NAME),
+        (("_new_1", "5", ""), shop.BAD_NAME),
+        (("Rich", "5", ""), milestones.TAKEN),
+        (("12345", "5", ""), shop.NO_ROLE),
+        (("Poor", "0", ""), milestones.BAD_AMOUNT),
+        (("Poor", "-3", ""), milestones.BAD_AMOUNT),
+        (("Poor", "lots", ""), milestones.BAD_AMOUNT),
+        (("Poor", "nan", ""), milestones.BAD_AMOUNT),
+        (("Poor", "1e999", ""), milestones.BAD_AMOUNT),
+        (("Poor", "9999999999t", ""), milestones.BAD_AMOUNT),
     ],
 )
-async def test_a_bad_name_is_turned_down(store, text, reason):
-    store.rows = [["d", "Hero", 5, "guild_mora"]]
-    view, _, _ = await detail(store, "Hero")
-    interaction, _ = await submit(view, "name", text)
-    sent = interaction.response.send_message.await_args.kwargs
-    assert sent["embed"].description == f"{NO} {reason}" and sent["ephemeral"] is True
-    assert store.calls == []
+async def test_a_milestone_that_is_not_complete_is_not_added(store, values, reason):
+    store.add("Rich")
+    panel, it = await editing(store)
+    sent, modal = await fill(panel, "Add Milestone", *values)
+    assert told(sent) == [reason]
+    assert store.calls == [] and panel.opened is None
 
 
-async def test_renaming_carries_holders_over(store):
-    store.rows = [["d", "Hero", 5, "guild_mora"]]
-    view, _, _ = await detail(store, "Hero")
-    interaction, _ = await submit(view, "name", " 500 ")
-    assert store.calls == [
-        ("field", "Hero", "name", "500"),
-        ("migrate", "Hero", "500"),
-        ("sync", ["d", "500", 5, "guild_mora"]),
+async def test_an_opened_milestone_shows_every_setting(store):
+    store.add("Rich", 5000, "Earn a lot", "guild_sigils")
+    panel, it = await editing(store, "Rich")
+    assert lines(panel) == {
+        "Name": "**Rich**",
+        "Role": "Members get the name as a title. Pick a role to give the role instead.",
+        "Description": "Earn a lot",
+        "Amount": f"{SIGILS} **5,000**",
+        "Currency": "Server Sigils",
+        "Remove Milestone": "Deletes this milestone and takes it from every member who earned it.",
+        "All Milestones": "Go back to the list of milestones.",
+    }
+    assert labels(panel) == [
+        "Change Name",
+        "Select a role",
+        "Change Description",
+        "Change Amount",
+        "Select a currency",
+        "Remove Milestone",
+        "Show Milestones",
     ]
-    edited = interaction.response.edit_message.await_args.kwargs
-    assert edited["embed"].title == "Milestone: Knight"
-    assert child(edited["view"], milestones.DeleteMilestoneButton).item_name == "500"
+    await use(panel, control(panel, "Show Milestones"), member(admin=True))
+    assert panel.opened is None
+
+
+async def test_renaming_carries_holders_over_and_rechecks(store):
+    store.add("Rich")
+    store.add("Poor")
+    store.result = {"awarded": 1, "revoked": 2}
+    panel, it = await editing(store, "Rich")
+    sent, modal = await fill(panel, "Change Name", " 500 ")
+    assert (modal.children[0].default, modal.children[0].max_length) == ("Rich", 100)
+    assert store.calls == [
+        ("field", GUILD, "Rich", "name", "500"),
+        ("migrate", GUILD, "Rich", "500"),
+        ("sync", GUILD, ["well done", "500", 100, "guild_mora"]),
+    ]
+    assert told(sent) == [
+        f"{YES} I rechecked this milestone and gave it to 1 member over the amount"
+        " and took it from 2 members under it."
+    ]
+    assert panel.opened == "500"
+    assert lines(panel)["Role"] == "Members who reach the amount get the role."
+    for bad, reason in (
+        ("Poor", milestones.TAKEN),
+        ("_new_2", shop.BAD_NAME),
+        ("999", shop.NO_ROLE),
+    ):
+        sent, modal = await fill(panel, "Change Name", bad)
+        assert told(sent) == [reason]
+    assert len(store.calls) == 3
+
+
+async def test_picking_a_role_gives_the_role(store):
+    store.add("Rich")
+    panel, it = await editing(store, "Rich")
+    select = control(panel, "Select a role")
+    select._values = [MagicMock(spec=discord.Role, id=500)]
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(pickers, "role_problem", lambda role, me: None)
+        await use(panel, select, member(admin=True))
+    assert [call[0] for call in store.calls] == ["field", "migrate", "sync"]
+    assert store.calls[0] == ("field", GUILD, "Rich", "name", "500")
+    cleared = member(admin=True)
+    select = control(panel, "Select a role")
+    select._values = []
+    await use(panel, select, cleared)
+    assert told(cleared) == [milestones.KEEP_ROLE] and len(store.calls) == 3
 
 
 async def test_the_description_is_saved_without_a_recheck(store):
-    store.rows = [["d", "Hero", 5, "guild_mora"]]
-    view, _, _ = await detail(store, "Hero")
-    interaction, _ = await submit(view, "description", " braver ")
-    await submit(view, "description", "")
+    store.add("Rich")
+    panel, it = await editing(store, "Rich")
+    sent, modal = await fill(panel, "Change Description", " Earn it ")
+    assert modal.children[0].required is False
+    sent, modal = await fill(panel, "Change Description", "  ")
     assert store.calls == [
-        ("field", "Hero", "description", "braver"),
-        ("field", "Hero", "description", "Reached milestone"),
+        ("field", GUILD, "Rich", "description", "Earn it"),
+        ("field", GUILD, "Rich", "description", "Reached milestone"),
     ]
-    assert interaction.response.edit_message.await_args.kwargs["embed"].description == (
-        "> **Description:** braver"
-    )
+    assert told(sent) == []
 
 
-async def test_an_edit_to_a_deleted_milestone_says_nothing(store):
-    store.rows = [["d", "Hero", 5, "guild_mora"]]
-    view, _, _ = await detail(store, "Hero")
-    store.rows = []
-    interaction, _ = await submit(view, "description", "x")
-    interaction.response.edit_message.assert_not_awaited()
-    interaction.response.send_message.assert_not_awaited()
+async def test_a_new_amount_rechecks_holders(store):
+    store.add("Rich")
+    panel, it = await editing(store, "Rich")
+    sent, modal = await fill(panel, "Change Amount", "3m")
+    assert modal.children[0].default == "100"
+    assert store.calls == [
+        ("threshold", GUILD, "Rich", 3000000),
+        ("sync", GUILD, ["well done", "Rich", 3000000, "guild_mora"]),
+    ]
+    assert told(sent) == []
+    for bad in ("0", "-5", "abc", "nan", "1e999"):
+        sent, modal = await fill(panel, "Change Amount", bad)
+        assert told(sent) == [milestones.BAD_AMOUNT]
+    assert len(store.calls) == 2
 
 
 async def test_changing_the_currency_rechecks_holders(store):
-    store.rows = [["d", "Hero", 5, "guild_mora"]]
-    view, _, _ = await detail(store, "Hero")
-    menu = child(view, milestones.MilestoneCurrencySelect)
-    menu._values = ["global_sigils"]
-    interaction = press()
-    await menu.callback(interaction)
-    assert store.calls == [
-        ("field", "Hero", "currency_type", "global_sigils"),
-        ("sync", ["d", "Hero", 5, "global_sigils"]),
-    ]
-    edited = interaction.response.edit_message.await_args.kwargs
-    sigil = config.CURRENCY_INFO["global_sigils"]["emoji"]
-    assert edited["embed"].fields[0].value == f"{sigil} `5`"
-    interaction.followup.send.assert_not_awaited()
-    store.rows, store.calls = [], []
-    again = press()
-    await menu.callback(again)
-    assert len(store.calls) == 1
-    again.response.edit_message.assert_not_awaited()
-
-
-async def test_deleting_asks_first_then_takes_it_from_everyone(store):
-    store.rows = [["d", "Hero", 5, "guild_mora"], ["d", "Sage", 9, "guild_mora"]]
+    store.add("Rich")
     store.result = {"awarded": 0, "revoked": 4}
-    view, _, _ = await detail(store, "Hero")
-    ask = press()
-    await child(view, milestones.DeleteMilestoneButton).callback(ask)
-    sent = ask.response.send_message.await_args.kwargs
-    assert sent["embed"].description == (
-        "Delete this milestone and take it from every member who earned it? This can't be undone."
-    )
-    assert sent["embed"].color == discord.Color.red() and sent["ephemeral"] is True
-    confirm = sent["view"]
-    assert confirm.timeout == 30
-    assert [(b.label, b.style) for b in confirm.children] == [
-        ("Delete", discord.ButtonStyle.danger)
+    panel, it = await editing(store, "Rich")
+    picked = await pick(panel, "Select a currency", "global_sigils")
+    assert store.calls == [
+        ("field", GUILD, "Rich", "currency_type", "global_sigils"),
+        ("sync", GUILD, ["well done", "Rich", 100, "global_sigils"]),
     ]
-    interaction = press()
-    await confirm.confirm_delete.callback(interaction)
-    assert [row[1] for row in store.rows] == ["Sage"]
-    assert store.calls == [("revoke", "Hero")]
-    interaction.response.edit_message.assert_awaited_once_with(
-        content=f"{config.YES_EMOTE} I deleted the milestone. I also took it from 4 member(s) who had it.",
-        embed=None,
+    assert told(picked) == [
+        f"{YES} I rechecked this milestone and took it from 4 members under it."
+    ]
+
+
+async def removing(panel, yes=True):
+    """Presses Remove Milestone and answers the question; gives the answer and what was asked."""
+    pressed = member(admin=True)
+    task = asyncio.create_task(use(panel, control(panel, "Remove Milestone"), pressed))
+    for _ in range(50):
+        await asyncio.sleep(0)
+        if pressed.followup.send.await_count:
+            break
+    asked = pressed.followup.send.await_args
+    answer = member(admin=True)
+    question = asked.kwargs["view"]
+    await (question.yes if yes else question.no).callback(answer)
+    await task
+    return answer, asked
+
+
+async def test_removing_asks_first_then_takes_it_from_everyone(store):
+    store.add("500")
+    store.revoked = 1
+    panel, it = await editing(store, "@Knight")
+    answer, asked = await removing(panel, yes=False)
+    assert asked.args == (
+        "⚠️ Remove **@Knight** and take it from every member who earned it? This"
+        " can't be undone.",
+    )
+    assert asked.kwargs["view"].yes.label == "Remove Milestone"
+    assert store.calls == [] and panel.opened == "500"
+    answer, asked = await removing(panel)
+    assert store.calls == [("remove", GUILD, "500"), ("revoke", GUILD, "500")]
+    answer.edit_original_response.assert_awaited_once_with(
+        content=f"{YES} Milestone removed. I also took it from 1 member who had it.",
         view=None,
     )
-    back = ask.message.edit.await_args.kwargs
-    assert [f.name for f in back["embed"].fields] == [f"1ㅤ {MORA} 9 • Sage"]
-    assert isinstance(back["view"], milestones.MilestoneView)
+    assert panel.opened is None and list(lines(panel)) == ["Add Milestone"]
 
 
-async def test_deleting_when_nobody_held_it_and_the_list_is_gone(store):
-    store.rows = [["d", "Hero", 5, "guild_mora"]]
-    view, _, _ = await detail(store, "Hero")
-    ask = press()
-    ask.message.edit.side_effect = discord.NotFound(MagicMock(status=404), "gone")
-    await child(view, milestones.DeleteMilestoneButton).callback(ask)
-    interaction = press()
-    confirm = ask.response.send_message.await_args.kwargs["view"]
-    await confirm.confirm_delete.callback(interaction)
-    interaction.response.edit_message.assert_awaited_once_with(
-        content=f"{config.YES_EMOTE} I deleted the milestone.", embed=None, view=None
+async def test_removing_when_nobody_held_it(store):
+    store.add("Rich")
+    panel, it = await editing(store, "Rich")
+    answer, asked = await removing(panel)
+    answer.edit_original_response.assert_awaited_once_with(
+        content=f"{YES} Milestone removed.", view=None
     )
 
 
-async def test_an_unfinished_milestone_cannot_be_left(store):
-    store.rows = [["", "_new_1234", 0, "weird"]]
-    view, _, _ = await detail(store, "_new_1234")
-    interaction = press()
-    await child(view, milestones.BackToMilestonesButton).callback(interaction)
-    sent = interaction.response.send_message.await_args.kwargs
-    assert sent["embed"].title == "This Milestone Isn't Finished Yet"
-    assert sent["embed"].description == (
-        f"{NO} Set a reward title or role ID.\n"
-        f"{NO} Set a threshold above zero.\n"
-        f"{NO} Choose a currency."
-    )
-    assert sent["embed"].color == discord.Color.red() and sent["ephemeral"] is True
-    assert store.calls == []
-    interaction.response.edit_message.assert_not_awaited()
+async def test_an_edit_to_a_milestone_that_is_gone_says_so(store):
+    store.add("Rich")
+    panel, it = await editing(store, "Rich")
+    store.rows.clear()
+    sent, modal = await fill(panel, "Change Amount", "5")
+    assert told(sent) == [milestones.MILESTONE_GONE]
+    assert store.calls == [] and panel.opened is None
 
 
-async def test_going_back_fills_the_description_and_rechecks(store):
-    store.rows = [["  ", "Hero", "7", "guild_sigils"]]
-    store.result = {"awarded": 1, "revoked": 0}
-    view, _, _ = await detail(store, "Hero")
-    interaction = press()
-    await child(view, milestones.BackToMilestonesButton).callback(interaction)
-    assert store.calls == [
-        ("field", "Hero", "description", "Reached milestone"),
-        ("sync", ["Reached milestone", "Hero", 7, "guild_sigils"]),
-    ]
-    edited = interaction.response.edit_message.await_args.kwargs
-    assert edited["embed"].title == "Mondstadt's Server Milestones"
-    assert edited["view"].message == "message"
-    interaction.followup.send.assert_awaited_once_with(
-        f"{config.YES_EMOTE} I saved the milestone: awarded to 1 member(s) who already qualify.",
-        ephemeral=True,
-    )
+async def test_an_unfinished_milestone_of_the_old_editor_can_be_finished(store):
+    store.add("_new_1700000000", 0, "")
+    panel, it = await editing(store, "Unfinished")
+    assert lines(panel)["Name"] == "Not set"
+    sent, modal = await fill(panel, "Change Name", "Rich")
+    assert store.calls[0] == ("field", GUILD, "_new_1700000000", "name", "Rich")
 
 
-async def test_going_back_from_a_deleted_milestone_shows_the_list(store):
-    store.rows = [["d", "Hero", 5, "guild_mora"]]
-    view, _, _ = await detail(store, "Hero")
-    store.rows = []
-    interaction = press()
-    await child(view, milestones.BackToMilestonesButton).callback(interaction)
-    assert store.calls == []
-    assert interaction.response.edit_message.await_args.kwargs["embed"].title == (
-        "No Milestones Yet"
-    )
-    interaction.followup.send.assert_not_awaited()
+def test_nothing_is_said_when_nobody_changed():
+    assert milestones.recheck({"awarded": 0, "revoked": 0}) is None
+
+
+async def test_the_fullest_admin_panel_fits_one_message(store):
+    long = "W" * 5000
+    for number in range(60):
+        store.add(f"{number} {long}", 2**63 - 1, long)
+    panel, it = await editing(store)
+    sizes = []
+    for page in range(panel.pages):
+        panel.page = page
+        await panel.refresh()
+        json.dumps(panel.to_components())
+        sizes.append(measured(panel))
+    panel.opened = store.rows[0][1]
+    await panel.refresh()
+    sizes.append(measured(panel))
+    panel.expired = True
+    panel.draw()
+    sizes.append(measured(panel))
+    panel.expired = False
+    assert max(parts for parts, _ in sizes) <= 40
+    assert max(text for _, text in sizes) <= 4000
+
+
+async def test_an_unfinished_milestone_is_not_awarded_in_the_background(pool):
+    from commands.Events import helperFunctions
+
+    await helperFunctions.create_tables(pool)
+    await helperFunctions.add_milestone(pool, GUILD, "_new_1700000000", "", 0)
+    await helperFunctions.add_milestone(pool, GUILD, "Rich", "A title", 100)
+    await pool.execute(helperFunctions.MORA_ENTRY, AMY, GUILD, 1, 1, 500)
+    client = MagicMock()
+    client.get_channel.return_value = None
+    await helperFunctions.check_milestones(pool, AMY, GUILD, None, client)
+    held = await helperFunctions.get_user_inventory(pool, AMY, GUILD)
+    assert [item[0] for item in held] == ["Rich"]

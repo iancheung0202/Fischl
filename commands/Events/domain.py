@@ -17,7 +17,7 @@ from commands.Events.helperFunctions import (
     get_domain_discount,
     get_kingdom_buildings,
     increment_building_level,
-    subtractGuildMora,
+    take_mora_with,
 )
 from commands.Events.quests import update_quest
 
@@ -49,8 +49,12 @@ async def upgrade_building(user_id, guild_id, building_key, interaction):
             f"**{name}** can't go above your {castle} level ({castle_level}). Upgrade your {castle} first.",
         )
 
-    result = await subtractGuildMora(
-        pool, user_id, cost, interaction.channel.id, guild_id
+    async def raise_level(conn):
+        """Raises the building in the transaction that takes the Mora."""
+        await increment_building_level(conn, guild_id, user_id, building_key)
+
+    result = await take_mora_with(
+        pool, user_id, cost, interaction.channel.id, guild_id, raise_level
     )
     if result is False:
         return (
@@ -58,7 +62,6 @@ async def upgrade_building(user_id, guild_id, building_key, interaction):
             f"You need {MORA_EMOTE} `{cost:,}` for this upgrade.",
         )
 
-    await increment_building_level(pool, guild_id, user_id, building_key)
     await update_quest(
         user_id,
         guild_id,

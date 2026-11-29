@@ -1,20 +1,44 @@
+import asyncio
 import io
+import json
 import os
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
 from PIL import Image
 
-from commands.Events import config, customize
+from commands.Events import customize, helperFunctions
+from shared.Utility import panels
+from tests import wire as wires
 from utils import replies
 
-NO = config.NO_EMOTE
-YES = config.YES_EMOTE
-BAD_IMAGE = f"{NO} I couldn't process that image. Please try another PNG or JPEG file."
-USER, GUILD, CHANNEL = 20, 10, 30
+NO, YES = replies.NO, replies.YES
+USER, GUILD, CHANNEL = wires.AMY, wires.GUILD, wires.CHANNEL
 SAMPLE = ("69,420", "69", "6,767", "67", "69,420", "69", "6,767", "67")
+INTRO = (
+    "## Customize Your Profile\nChange a part below and the preview follows."
+    " Nothing is saved until you press **Save**."
+)
+NOTE = "-# The numbers on the card are placeholders."
+UPLOAD = "-# To change it, run `/customize` and attach a picture as `background`."
+UPLOAD_GIF = "-# To change it, run `/customize` and attach a picture as `background` or a GIF as `animated_background`."
+PIN_NOTE = "-# It appears next to your name every time you win a minigame."
+FREE = [
+    INTRO,
+    NOTE,
+    f"**Background**\nThe default background.\n{UPLOAD}",
+    "**Profile Frame**\nNone",
+    "**Font**\nDefault\n-# More fonts unlock on the Elite Track.",
+    "**Accent Color**\nUnlocks on the Elite Track.",
+    "**Title**\nNone\n-# Custom titles unlock on the Elite Track.",
+    f"**Pinned Item**\nNone\n{PIN_NOTE}",
+]
+ELITE = {
+    "embed_color": True,
+    "selected_font_unlocked": True,
+    "selected_custom_title_unlocked": True,
+    "selected_animated_background_unlocked": True,
+}
 
 
 def picture(size, kind="PNG", frames=1):
@@ -53,11 +77,15 @@ class World:
         self.elite = False
         self.calls = []
         self.cards = []
+        # Set to hold every write until it is set, the way a slow database would.
+        self.gate = None
 
     async def get_cosmetics(self, pool, gid, uid):
         return dict(self.cosmetics) if self.cosmetics is not None else None
 
     async def upsert_cosmetics(self, pool, gid, uid, **values):
+        if self.gate:
+            await self.gate.wait()
         self.calls.append(("cosmetics", gid, uid, values))
         self.cosmetics = {**(self.cosmetics or {}), **values}
 
@@ -69,9 +97,11 @@ class World:
 
     async def unpin_all_items(self, pool, uid, gid):
         self.calls.append(("unpin", uid, gid))
+        self.pinned = None
 
     async def pin_item(self, pool, uid, gid, title):
         self.calls.append(("pin", uid, gid, title))
+        self.pinned = title
 
     async def update_quest(self, uid, gid, channel, progress, client):
         self.calls.append(("quest", uid, gid, channel, progress))
@@ -82,8 +112,61 @@ class World:
     async def createProfileCard(self, user, *numbers, **looks):
         self.cards.append((numbers, looks))
         card = io.BytesIO(b"card")
-        card.name = "card.png"
+        card.name = "card.gif" if f"{looks['bg']}".endswith(".gif") else "card.png"
         return card
+
+    def path(self, folder, name):
+        return f"{self.root}/{folder}/{name}"
+
+    def waiting(self, folder):
+        """Gives the path of the one upload waiting in a folder."""
+        (name,) = [one for one in os.listdir(self.path(folder, "")) if "-temp" in one]
+        assert name.startswith(f"{USER}-temp-")
+        return self.path(folder, name)
+
+    def frames(self, *names):
+        for name in names:
+            with open(self.path("FRAMES_DIRECTORY", name), "wb") as file:
+                file.write(b"frame")
+
+
+class Wire(wires.Wire):
+    """The wire, taking the card a panel is sent with: `files` lists the file names of each request that had some."""
+
+    def __init__(self, monkeypatch):
+        super().__init__(monkeypatch)
+        self.files = []
+        self.sizes = []
+        self.client.pool = None
+        # The cog whose panels `settle` waits for; a test that holds a press on purpose turns `patient` off.
+        self.cog = None
+        self.patient = True
+
+    async def settle(self):
+        """Lets a press run to its end, the part done in a thread too."""
+        await super().settle()
+        for _ in range(400):
+            busy = any(panel.busy for panel in list(self.cog.panels.values()))
+            if not (self.patient and busy):
+                break
+            await asyncio.sleep(0.005)
+        await super().settle()
+
+    async def request(self, route, session=None, *, payload=None, **more):
+        multipart, files = more.pop("multipart", None), more.pop("files", None)
+        if multipart:
+            payload = json.loads(
+                next(one["value"] for one in multipart if one["name"] == "payload_json")
+            )
+            self.files.append([file.filename for file in files])
+        if payload and "attachments" in payload:
+            payload["attachments"] = [
+                {"size": 4, "url": "https://cdn/card", "proxy_url": "https://cdn/card"}
+                | one
+                for one in payload["attachments"]
+            ]
+        self.sizes.append(len(json.dumps(payload or {})))
+        return await super().request(route, session, payload=payload, **more)
 
 
 @pytest.fixture
@@ -100,783 +183,855 @@ def world(monkeypatch, tmp_path):
     return world
 
 
-def path(world, folder, name):
-    return f"{world.root}/{folder}/{name}"
+@pytest.fixture
+async def wire(monkeypatch, world):
+    return Wire(monkeypatch)
 
 
-def interaction(user=USER):
-    it = MagicMock()
-    it.user.id = user
-    it.user.mention = f"<@{user}>"
-    it.guild.id = GUILD
-    it.channel.id = CHANNEL
-    it.guild.get_role = lambda rid: (
-        SimpleNamespace(name="Champion") if rid == 123 else None
-    )
-    it.response.defer = AsyncMock()
-    it.response.send_message = AsyncMock()
-    it.response.edit_message = AsyncMock()
-    it.followup.send = AsyncMock()
-    return it
+@pytest.fixture
+def cog(wire):
+    wire.cog = customize.Customize(wire.client)
+    return wire.cog
 
 
-def cog(channel=True):
-    bot = MagicMock()
-    room = MagicMock()
-    room.send = AsyncMock(
-        return_value=SimpleNamespace(
-            attachments=[SimpleNamespace(proxy_url="https://proxy/card.png")]
-        )
-    )
-    bot.get_channel = MagicMock(return_value=room if channel else None)
-    return customize.Customize(bot), room
-
-
-async def run(world, it=None, **options):
-    it = it or interaction()
-    the_cog, room = cog()
-    await customize.Customize.customize.callback(the_cog, it, **options)
-    return it, room
-
-
-def sent(it):
-    """Gives each follow-up as its text or embed, with whether it was ephemeral."""
-    out = []
-    for call in it.followup.send.await_args_list:
-        body = call.args[0] if call.args else call.kwargs["embed"]
-        out.append((body, call.kwargs.get("ephemeral", False)))
-    return out
-
-
-def choices(found):
-    return [(choice.name, choice.value) for choice in found]
-
-
-def test_the_commands_keep_their_names_and_options():
-    command = customize.Customize.customize
-    assert (command.name, command.description) == (
-        "customize",
-        "Customize your inventory and profile",
-    )
-    assert [p.name for p in command.parameters] == [
-        "background",
-        "pin_inventory",
-        "profile_frame",
-        "profile_title",
-        "animated_background",
-        "custom_accent_color",
-        "profile_font",
+async def run(wire, cog, who=USER, **options):
+    """Runs /customize and gives the key of the panel it sent, None when it sent none."""
+    before = set(wire.messages)
+    await cog.customize.callback(cog, wire.command(who), **options)
+    panel = [
+        key
+        for key in set(wire.messages) - before
+        if wire.messages[key]["flags"] & wires.V2
     ]
-    assert all(not p.required for p in command.parameters)
-    assert [str(p.description) for p in command.parameters] == [
-        "Your inventory background (cropped and scaled to 720x256px)",
-        "Server inventory item to pin (shown next to your name in minigames)",
-        "Your inventory profile frame (static or animated)",
-        "Free Track: pick a title you own from the list. Elite Track: type any custom title",
-        "Elite Track only: upload a GIF to use as your animated inventory background",
-        "Elite Track only: your custom accent color in hex code (e.g. #ff0000)",
-        "Elite Track only: your profile card font preset",
-    ]
-    assert customize.PREVIEW_CHANNEL == 1026968305208131645
-    assert [p.name for p in command.parameters if p.autocomplete] == [
-        "pin_inventory",
-        "profile_frame",
-        "profile_title",
-        "profile_font",
-    ]
-    preview = customize.Customize.preview
-    assert (preview.name, preview.description) == (
-        "preview",
-        "Preview a profile frame on your profile card",
-    )
-    assert [(p.name, p.required) for p in preview.parameters] == [
-        ("profile_frame", True)
+    return panel[0] if panel else None
+
+
+def texts(wire, key):
+    """Gives the texts of a message, top to bottom."""
+    parts = wires.flat(wire.messages[key]["components"])
+    return [one["content"] for one in parts if one["type"] == 10]
+
+
+def line(wire, key, name):
+    """Gives the line of one part of the panel."""
+    return next(one for one in texts(wire, key) if one.startswith(f"**{name}**"))
+
+
+def said(wire, since=0):
+    """Gives the plain private replies sent since a mark."""
+    found = []
+    for method, _, payload in wire.requests[since:]:
+        data = (payload or {}).get("data", payload) or {}
+        if method == "POST" and data.get("content"):
+            assert data["flags"] & wires.EPHEMERAL
+            found.append(data["content"])
+    return found
+
+
+def options(wire, key, placeholder):
+    """Gives a menu's choices as (label, description, chosen)."""
+    return [
+        (one["label"], one.get("description"), one.get("default", False))
+        for one in wire.find(key, placeholder)["options"]
     ]
 
 
-async def test_pin_choices_skip_free_items_and_repeats(world):
-    world.inventory = [
-        ("123", "d", 5, GUILD, 0, False),
-        ("Cool Item", "d", 3, GUILD, 0, True),
-        ("Free", "d", 0, GUILD, 0, False),
-        ("123", "d", 9, GUILD, 0, False),
-        ("999", "d", 1, GUILD, 0, False),
-    ]
-    assert choices(await customize.pin_title_autocomplete(interaction(), "")) == [
-        ("Unpin my current item only", "unpin"),
-        ("Role: Champion", "123"),
-        ("Title: Cool Item", "Cool Item"),
-        ("Role: 999", "999"),
-    ]
-    assert choices(await customize.pin_title_autocomplete(interaction(), "CHAMP")) == [
-        ("Unpin my current item only", "unpin"),
-        ("Role: Champion", "123"),
+async def choose(wire, key, placeholder, value, who=USER):
+    """Picks a value in a menu the way Discord sends it, which is without `resolved`."""
+    one = wire.find(key, placeholder)
+    data = {"custom_id": one["custom_id"], "component_type": 3, "values": [value]}
+    wire.interaction(3, data, who, key)
+    await wire.settle()
+
+
+async def pick(wire, key, placeholder, label, who=USER):
+    """Picks the choice with this label in a menu."""
+    found = wire.find(key, placeholder)["options"]
+    value = next(one["value"] for one in found if one["label"] == label)
+    await choose(wire, key, placeholder, value, who)
+
+
+async def typed(wire, key, button, *values):
+    """Presses a button that opens a form and sends the form with these values."""
+    await wire.press(key, button)
+    await wire.submit(key, *values)
+
+
+def labels(wire, key):
+    """Gives the labels and placeholders of the controls on a message."""
+    parts = wires.flat(wire.messages[key]["components"])
+    return [
+        one.get("label") or one.get("placeholder")
+        for one in parts
+        if "custom_id" in one
     ]
 
 
-async def test_pin_choices_survive_a_failed_read(world, monkeypatch):
-    monkeypatch.setattr(
-        customize, "get_user_inventory", AsyncMock(side_effect=RuntimeError("down"))
-    )
-    assert choices(await customize.pin_title_autocomplete(interaction(), "")) == [
-        ("Unpin my current item only", "unpin")
-    ]
+# The command
 
 
-async def test_title_choices_mark_animated_titles(world):
-    assert choices(await customize.title_autocomplete(interaction(), "")) == [
-        ("Unset title", "unset")
-    ]
-    world.cosmetics = {
-        "titles": [["t1", "Hero"], ["t2", "<a:tada:12> Cool"], ["t3", ""], ["t4"]]
+def test_the_command_keeps_its_name_and_takes_the_two_uploads():
+    found = {
+        command.name: command for command in customize.Customize.__cog_app_commands__
     }
-    assert choices(await customize.title_autocomplete(interaction(), "")) == [
-        ("Unset title", "unset"),
-        ("Hero", "t1"),
-        ("Cool (Animated)", "t2"),
+    assert list(found) == ["customize"]
+    command = found["customize"]
+    assert command.description == "Customize your inventory and profile"
+    assert command.guild_only
+    assert [(one.name, one.type, one.required) for one in command.parameters] == [
+        ("background", discord.AppCommandOptionType.attachment, False),
+        ("animated_background", discord.AppCommandOptionType.attachment, False),
     ]
-    assert choices(await customize.title_autocomplete(interaction(), "anim")) == [
-        ("Unset title", "unset"),
-        ("Cool (Animated)", "t2"),
-    ]
-
-
-async def test_font_choices_mark_elite_fonts(world):
-    found = choices(await customize.font_autocomplete(interaction(), ""))
-    assert found[0] == ("Default", "Default")
-    assert ("Arimo (Elite Track)", "Arimo") in found
-    assert choices(await customize.font_autocomplete(interaction(), "arim")) == [
-        ("Arimo (Elite Track)", "Arimo")
+    assert [one.description for one in command.parameters] == [
+        "A picture for your inventory background (cropped and scaled to 720x256px)",
+        "Elite Track only: a GIF for your animated inventory background",
     ]
 
 
-async def test_frame_choices_are_the_owned_frames(world):
-    assert await customize.frame_autocomplete(interaction(), "") == []
-    world.cosmetics = {"frames": ["Golden Ring.png", "Jade Stone.gif"]}
-    assert choices(await customize.frame_autocomplete(interaction(), "")) == [
-        ("Golden Ring", "Golden Ring.png"),
-        ("Jade Stone (Animated)", "Jade Stone.gif"),
+# Opening
+
+
+async def test_the_panel_opens_privately_with_the_card_as_it_is(wire, cog, world):
+    key = await run(wire, cog)
+    assert wire.sent()[0] == ("POST", "callback", 5)
+    assert wire.requests[0][2]["data"]["flags"] == wires.EPHEMERAL
+    message = wire.messages[key]
+    assert message["flags"] == wires.V2 | wires.EPHEMERAL
+    assert wire.files == [["card.png"]]
+    gallery = [one for one in wires.flat(message["components"]) if one["type"] == 12]
+    assert gallery[0]["items"][0]["media"]["url"] == "attachment://card.png"
+    assert texts(wire, key) == FREE
+    assert labels(wire, key) == [
+        "Choose a font",
+        "Choose a title",
+        "Choose an item to pin",
+        "Save",
+        "Cancel",
     ]
-    assert choices(await customize.frame_autocomplete(interaction(), "animated")) == [
-        ("Jade Stone (Animated)", "Jade Stone.gif")
-    ]
-
-
-async def test_every_frame_file_is_offered_in_order(world):
-    for name in ("B.png", "a.GIF", ".hidden"):
-        open(path(world, "FRAMES_DIRECTORY", name), "wb").close()
-    os.mkdir(path(world, "FRAMES_DIRECTORY", "folder"))
-    assert choices(await customize.all_frames_autocomplete(interaction(), "")) == [
-        ("a (Animated)", "a.GIF"),
-        ("B", "B.png"),
-    ]
-    assert choices(await customize.all_frames_autocomplete(interaction(), "PNG")) == [
-        ("B", "B.png")
-    ]
-    os.rmdir(path(world, "FRAMES_DIRECTORY", "folder"))
-    for name in os.listdir(customize.FRAMES_DIRECTORY):
-        os.remove(path(world, "FRAMES_DIRECTORY", name))
-    os.rmdir(customize.FRAMES_DIRECTORY)
-    assert await customize.all_frames_autocomplete(interaction(), "") == []
-
-
-def test_an_animated_background_is_found_by_path_or_name(world):
-    find = customize.resolve_animated_background_path
-    stored = path(world, "ANIMATED_INVENTORY_BG_PATH", "Night.gif")
-    open(stored, "wb").close()
-    assert find(None) is None and find("") is None
-    assert find(stored) == stored
-    assert find("Night.gif") == stored
-    assert find("Night") == stored
-    assert find("Day") is None and find("Day.gif") is None
-
-
-async def test_nothing_chosen_and_both_backgrounds_are_refused(world):
-    it, _ = await run(world)
-    it.response.defer.assert_awaited_once_with(thinking=True)
-    assert sent(it) == [(f"{NO} Choose at least one option to customize.", False)]
-    it, _ = await run(
-        world, background=Upload("a.png", b""), animated_background=Upload("a.gif", b"")
-    )
-    assert sent(it) == [
-        (
-            f"{NO} You can't set a static and an animated background at the same time. Choose one.",
-            False,
-        )
-    ]
-    assert world.calls == []
-
-
-@pytest.mark.parametrize(
-    "font, elite, unlocked, text",
-    [
-        ("Nope", True, True, "That font isn't available. Pick one from the list."),
-        ("Arimo", False, True, "You haven't unlocked **custom font presets** on the Elite Track yet."),
-        ("Arimo", True, False, "You haven't unlocked **custom font presets** on the Elite Track yet."),
-    ],
-)  # fmt: skip
-async def test_a_font_needs_the_elite_track(world, font, elite, unlocked, text):
-    world.elite = elite
-    world.cosmetics = {"selected_font_unlocked": unlocked}
-    it, _ = await run(world, profile_font=font)
-    assert sent(it) == [(f"{NO} {text}", False)]
-    assert world.calls == [] and world.cards == []
-
-
-async def test_a_font_is_previewed_then_saved_on_confirm(world):
-    world.elite = True
-    world.cosmetics = {"selected_font_unlocked": True, "selected_font": "Cousine"}
-    it, room = await run(world, profile_font="Arimo")
+    assert wire.find(key, "Save")["disabled"] is True
     assert world.cards == [
         (
             SAMPLE,
             {
-                "bg": customize.DEFAULT_BG_PATH,
+                "bg": world.path("", "default.png").replace("//", "/"),
                 "profile_frame": None,
                 "accent_color_hex": None,
-                "font_name": "Arimo",
+                "font_name": None,
             },
         )
     ]
-    room.send.assert_awaited_once()
-    (call,) = it.followup.send.await_args_list
-    embed, view = call.kwargs["embed"], call.kwargs["view"]
-    assert embed.to_dict() == {
-        "title": "🎨 Customization Preview",
-        "description": f"<@{USER}>, this is how your card will look. Confirm to save it.",
-        "color": discord.Color.gold().value,
-        "image": {"url": "https://proxy/card.png"},
-        "type": "rich",
-        "flags": 0,
-    }
-    assert view.timeout == 600
-    assert [(b.label, b.style) for b in view.children] == [
-        ("Confirm", discord.ButtonStyle.green),
-        ("Cancel", discord.ButtonStyle.grey),
-    ]
-    assert world.calls == [("quest", USER, GUILD, CHANNEL, {"customize_profile": 1})]
-
-    world.calls.clear()
-    press = interaction()
-    await view.confirm_callback.callback(press)
-    assert world.calls == [
-        (
-            "cosmetics",
-            GUILD,
-            USER,
-            {
-                "selected_animated_background": None,
-                "selected_profile_frame": None,
-                "selected_font": "Arimo",
-            },
-        ),
-        ("quest", USER, GUILD, CHANNEL, {"customize_profile": 1}),
-    ]
-    done = press.response.edit_message.await_args.kwargs
-    assert done["view"] is None
-    assert done["embed"].title == f"{YES} Customization Saved"
-    assert done["embed"].description == (
-        f"<@{USER}>, your customization is saved."
-        "\n\nChanges applied:\n- Font set to **Arimo**"
-    )
-    assert done["embed"].color == discord.Color.green()
-
-
-async def test_the_default_font_needs_nothing(world):
-    it, _ = await run(world, profile_font="Default")
-    assert world.cards[0][1]["font_name"] == "Default"
-
-
-@pytest.mark.parametrize(
-    "given, unlocked, text",
-    [
-        ("#ff0000", False, "You haven't unlocked a **custom accent color** on the Elite Track yet."),
-        ("fff", True, "That isn't a hex color. Use a 6-digit code such as `#ff0000`."),
-        ("gggggg", True, "That isn't a hex color. Use only 0-9 and A-F, such as `#ff0000`."),
-    ],
-)  # fmt: skip
-async def test_a_bad_accent_colour_is_refused(world, given, unlocked, text):
-    world.cosmetics = {"embed_color": unlocked}
-    it, _ = await run(world, custom_accent_color=given)
-    assert sent(it) == [(f"{NO} {text}", False)]
     assert world.calls == []
 
 
-async def test_an_accent_colour_needs_stored_cosmetics(world):
-    it, _ = await run(world, custom_accent_color="#ff0000")
-    assert "custom accent color" in sent(it)[0][0]
+async def test_the_card_shows_the_looks_already_stored(wire, cog, world):
+    world.frames("Stars.png")
+    with open(world.path("ANIMATED_INVENTORY_BG_PATH", f"{USER}.gif"), "wb") as file:
+        file.write(b"gif")
+    with open(world.path("INVENTORY_BG_PATH", f"{USER}.png"), "wb") as file:
+        file.write(b"png")
+    world.elite = True
+    world.pinned = "123"
+    world.inventory = [("123", "", 5, GUILD, 1, True, None)]
+    world.cosmetics = {
+        **ELITE,
+        "frames": ["Stars.png"],
+        "titles": [["t1", "Hero <a:spin:1>"]],
+        "selected_profile_frame": "Stars.png",
+        "selected_font": "Tinos",
+        "selected_embed_color_hex": "00ff00",
+        "selected_animated_background": f"{USER}.gif",
+        "selected_title": "t1",
+    }
+    key = await run(wire, cog)
+    assert world.cards[0][1] == {
+        "bg": world.path("ANIMATED_INVENTORY_BG_PATH", f"{USER}.gif"),
+        "profile_frame": "Stars.png",
+        "accent_color_hex": "00ff00",
+        "font_name": "Tinos",
+    }
+    assert wire.files == [["card.gif"]]
+    assert texts(wire, key) == [
+        INTRO,
+        NOTE,
+        f"**Background**\nYour animated background.\n{UPLOAD_GIF}",
+        "**Profile Frame**\nStars",
+        "**Font**\nTinos",
+        "**Accent Color**\n`#00ff00`",
+        "**Title**\nHero <a:spin:1>",
+        f"**Pinned Item**\n<@&123>\n{PIN_NOTE}",
+    ]
+    assert wire.messages[key]["components"][0]["accent_color"] == 0x00FF00
+    assert options(wire, key, "Choose a title") == [
+        ("No title", None, False),
+        ("Hero (Animated)", None, True),
+    ]
+    assert options(wire, key, "Choose an item to pin") == [
+        ("Nothing pinned", None, False),
+        ("Role: 123", None, True),
+    ]
+    assert "Custom Title" in labels(wire, key) and "Change Color" in labels(wire, key)
 
 
-async def test_an_accent_colour_is_saved_at_once(world):
-    world.cosmetics = {"embed_color": True}
-    it, _ = await run(world, custom_accent_color=" ##12AbCd ")
-    ((embed, ephemeral),) = sent(it)
-    assert not ephemeral
-    assert embed.title == f"{YES} Custom Accent Color Updated"
-    assert embed.description == f"<@{USER}>, your accent color is now `#12AbCd`."
-    assert embed.color.value == 0x12ABCD
+async def test_without_the_elite_track_the_card_drops_the_elite_looks(wire, cog, world):
+    with open(world.path("INVENTORY_BG_PATH", f"{USER}.png"), "wb") as file:
+        file.write(b"png")
+    world.cosmetics = {
+        **ELITE,
+        "selected_font": "Tinos",
+        "selected_embed_color_hex": "00ff00",
+        "selected_animated_background": f"{USER}.gif",
+    }
+    key = await run(wire, cog)
+    assert world.cards[0][1] == {
+        "bg": world.path("INVENTORY_BG_PATH", f"{USER}.png"),
+        "profile_frame": None,
+        "accent_color_hex": None,
+        "font_name": None,
+    }
+    assert (
+        line(wire, key, "Background") == f"**Background**\nYour own picture.\n{UPLOAD}"
+    )
+    assert (
+        line(wire, key, "Font")
+        == "**Font**\nTinos\n-# More fonts unlock on the Elite Track."
+    )
+    assert line(wire, key, "Accent Color") == (
+        "**Accent Color**\n`#00ff00`\n-# It shows while your Elite Track is active."
+    )
+    assert (
+        line(wire, key, "Title")
+        == "**Title**\nNone\n-# Custom titles unlock on the Elite Track."
+    )
+    assert "Custom Title" not in labels(wire, key)
+    assert "Change Color" in labels(wire, key)
+
+
+async def test_a_lost_animated_background_shows_the_default(wire, cog, world):
+    world.elite = True
+    world.cosmetics = {"selected_animated_background": "gone.gif"}
+    key = await run(wire, cog)
+    assert world.cards[0][1]["bg"].endswith("default.png")
+    assert line(wire, key, "Background") == (
+        "**Background**\nYour animated background is missing, so the default one is"
+        f" shown.\n{UPLOAD}"
+    )
+
+
+async def test_another_member_cannot_use_the_panel(wire, cog, world):
+    world.frames("Stars.png")
+    key = await run(wire, cog)
+    mark = len(wire.requests)
+    await pick(wire, key, "Choose a frame", "Stars", who=wires.BEN)
+    await wire.press(key, "Cancel", who=wires.BEN)
+    assert said(wire, mark) == [replies.NOT_YOURS] * 2
+    assert len(world.cards) == 1 and texts(wire, key)[0] == INTRO
+
+
+# Frames
+
+
+async def test_an_owned_frame_is_previewed_then_saved(wire, cog, world):
+    world.frames("Stars.png", "Moon.png")
+    world.cosmetics = {"frames": ["Stars.png"]}
+    key = await run(wire, cog)
+    assert options(wire, key, "Choose a frame") == [
+        ("Stars", None, False),
+        ("Moon", "Not owned, preview only", False),
+    ]
+    mark = len(wire.requests)
+    await pick(wire, key, "Choose a frame", "Stars")
+    assert wire.sent(mark)[0] == ("POST", "callback", 6)
+    assert world.cards[-1][1]["profile_frame"] == "Stars.png" and len(world.cards) == 2
+    assert line(wire, key, "Profile Frame") == "**Profile Frame**\nStars"
+    assert wire.find(key, "Save").get("disabled", False) is False
+    assert world.calls == []
+    await wire.press(key, "Save")
     assert world.calls == [
-        ("cosmetics", GUILD, USER, {"selected_embed_color_hex": "12AbCd"}),
+        ("cosmetics", GUILD, USER, {"selected_profile_frame": "Stars.png"}),
         ("quest", USER, GUILD, CHANNEL, {"customize_profile": 1}),
     ]
-    assert world.cards == []
+    assert texts(wire, key) == [
+        f"{YES} Your profile is saved.\n- Profile frame **Stars**"
+    ]
+    assert labels(wire, key) == []
+    assert len(world.cards) == 2
+    assert wire.messages[key]["components"][0]["components"][1]["type"] == 12
 
 
-async def test_the_preview_uses_an_accent_colour_saved_a_moment_ago(world):
+async def test_a_frame_not_owned_is_previewed_and_never_saved(wire, cog, world):
+    world.frames("Stars.png", "Moon.png")
+    world.cosmetics = {"frames": ["Stars.png"], "selected_profile_frame": "Stars.png"}
+    key = await run(wire, cog)
+    await pick(wire, key, "Choose a frame", "Moon")
+    assert world.cards[-1][1]["profile_frame"] == "Moon.png"
+    assert line(wire, key, "Profile Frame") == (
+        "**Profile Frame**\nMoon, preview only. You don't own this frame, so it"
+        " won't be saved."
+    )
+    assert wire.find(key, "Save")["disabled"] is True
+    await pick(wire, key, "Choose a font", "Default")
+    await pick(wire, key, "Choose an item to pin", "Nothing pinned")
+    assert wire.find(key, "Save")["disabled"] is True
+    world.inventory = [("Cool", "", 5, GUILD, 1, False, None)]
+    await wire.press(key, "Cancel")
+    key = await run(wire, cog)
+    await pick(wire, key, "Choose a frame", "Moon")
+    await pick(wire, key, "Choose an item to pin", "Title: Cool")
+    await wire.press(key, "Save")
+    assert world.calls == [
+        ("pin", USER, GUILD, "Cool"),
+        ("quest", USER, GUILD, CHANNEL, {"customize_profile": 1}),
+    ]
+    assert world.cosmetics["selected_profile_frame"] == "Stars.png"
+    assert world.cards[-1][1]["profile_frame"] == "Stars.png"
+    assert wire.files[-1] == ["card.png"]
+    assert texts(wire, key) == [f"{YES} Your profile is saved.\n- Pinned item **Cool**"]
+
+
+async def test_a_frame_whose_file_is_gone_is_not_offered_or_saved(wire, cog, world):
+    world.frames("Stars.png")
+    world.cosmetics = {"frames": ["Stars.png", "Lost.png"]}
+    key = await run(wire, cog)
+    assert options(wire, key, "Choose a frame") == [("Stars", None, False)]
+    await pick(wire, key, "Choose a frame", "Stars")
+    os.remove(world.path("FRAMES_DIRECTORY", "Stars.png"))
+    mark = len(wire.requests)
+    await wire.press(key, "Save")
+    assert said(wire, mark) == [
+        f"{NO} The **Stars** profile frame isn't available right now."
+    ]
+    assert world.calls == []
+    assert "Save" in labels(wire, key)
+
+
+async def test_hidden_files_and_folders_are_no_frames(wire, cog, world):
+    world.frames(".hidden", "b.png", "A.png")
+    os.mkdir(world.path("FRAMES_DIRECTORY", "folder"))
+    key = await run(wire, cog)
+    assert [one[0] for one in options(wire, key, "Choose a frame")] == ["A", "b"]
+
+
+# Fonts
+
+
+async def test_fonts_other_than_the_default_need_the_elite_track(wire, cog, world):
+    world.cosmetics = {"selected_font_unlocked": True}
+    key = await run(wire, cog)
+    assert options(wire, key, "Choose a font") == [("Default", None, True)]
     world.elite = True
-    world.cosmetics = {"embed_color": True, "frames": []}
-    await run(world, custom_accent_color="00ff00", profile_font="Default")
-    assert world.cards[0][1]["accent_color_hex"] == "00ff00"
+    world.cosmetics = {"selected_font_unlocked": False}
+    key = await run(wire, cog)
+    assert options(wire, key, "Choose a font") == [("Default", None, True)]
 
 
-async def test_a_title_is_unset(world):
-    world.cosmetics = {"titles": [["t1", "Hero"]]}
-    it, _ = await run(world, profile_title="unset")
-    ((embed, ephemeral),) = sent(it)
-    assert ephemeral
-    assert embed.description == f"{YES} Your title was removed."
-    assert embed.color == discord.Color.green()
+async def test_a_font_is_previewed_then_saved(wire, cog, world):
+    world.elite = True
+    world.cosmetics = dict(ELITE)
+    key = await run(wire, cog)
+    assert [one[0] for one in options(wire, key, "Choose a font")] == list(
+        customize.FONT_PRESETS
+    )
+    await pick(wire, key, "Choose a font", "Tinos")
+    assert world.cards[-1][1]["font_name"] == "Tinos" and world.calls == []
+    assert line(wire, key, "Font") == "**Font**\nTinos"
+    await wire.press(key, "Save")
+    assert world.calls[0] == ("cosmetics", GUILD, USER, {"selected_font": "Tinos"})
+    assert texts(wire, key) == [f"{YES} Your profile is saved.\n- Font **Tinos**"]
+
+
+async def test_a_font_is_refused_when_the_elite_track_ended_before_save(
+    wire, cog, world
+):
+    world.elite = True
+    world.cosmetics = dict(ELITE)
+    key = await run(wire, cog)
+    await pick(wire, key, "Choose a font", "Tinos")
+    world.elite = False
+    mark = len(wire.requests)
+    await wire.press(key, "Save")
+    assert said(wire, mark) == [
+        f"{NO} You haven't unlocked **custom font presets** on the Elite Track yet."
+    ]
+    assert world.calls == []
+    assert (
+        line(wire, key, "Font")
+        == "**Font**\nDefault\n-# More fonts unlock on the Elite Track."
+    )
+    assert wire.find(key, "Save")["disabled"] is True
+
+
+# Accent color
+
+
+async def test_an_accent_color_needs_its_unlock(wire, cog, world):
+    key = await run(wire, cog)
+    assert "Change Color" not in labels(wire, key)
+    world.cosmetics = {"embed_color": False}
+    key = await run(wire, cog)
+    assert "Change Color" not in labels(wire, key)
+
+
+@pytest.mark.parametrize(
+    "given, text",
+    [
+        (
+            "#ff00",
+            f"{NO} That isn't a hex color. Use a 6-digit code such as `#ff0000`.",
+        ),
+        (
+            "ff00000",
+            f"{NO} That isn't a hex color. Use a 6-digit code such as `#ff0000`.",
+        ),
+        (
+            "gggggg",
+            f"{NO} That isn't a hex color. Use only 0-9 and A-F, such as `#ff0000`.",
+        ),
+        (
+            "+12345",
+            f"{NO} That isn't a hex color. Use only 0-9 and A-F, such as `#ff0000`.",
+        ),
+    ],
+)
+async def test_a_bad_accent_color_is_refused(wire, cog, world, given, text):
+    world.cosmetics = {"embed_color": True}
+    key = await run(wire, cog)
+    mark = len(wire.requests)
+    await typed(wire, key, "Change Color", given)
+    assert said(wire, mark) == [text]
+    assert (
+        line(wire, key, "Accent Color")
+        == "**Accent Color**\nNone\n-# It shows while your Elite Track is active."
+    )
+    assert wire.find(key, "Save")["disabled"] is True and world.calls == []
+
+
+async def test_an_accent_color_is_previewed_then_saved(wire, cog, world):
+    world.elite = True
+    world.cosmetics = {"embed_color": True}
+    key = await run(wire, cog)
+    await wire.press(key, "Change Color")
+    modal = wire.modal()
+    assert modal["title"] == "Accent Color"
+    (box,) = [one for one in wires.flat(modal["components"]) if one["type"] == 4]
+    assert (box["label"], box["max_length"], box["required"]) == ("Hex Code", 9, True)
+    assert not box.get("value") and not box.get("placeholder")
+    await wire.submit(key, " #FF0000 ")
+    assert world.cards[-1][1]["accent_color_hex"] == "FF0000" and world.calls == []
+    assert line(wire, key, "Accent Color") == "**Accent Color**\n`#FF0000`"
+    assert wire.messages[key]["components"][0]["accent_color"] == 0xFF0000
+    await wire.press(key, "Change Color")
+    (box,) = [one for one in wires.flat(wire.modal()["components"]) if one["type"] == 4]
+    assert box["value"] == "#FF0000"
+    await wire.press(key, "Save")
     assert world.calls[0] == (
+        "cosmetics",
+        GUILD,
+        USER,
+        {"selected_embed_color_hex": "FF0000"},
+    )
+    assert texts(wire, key) == [
+        f"{YES} Your profile is saved.\n- Accent color `#FF0000`"
+    ]
+
+
+async def test_an_accent_color_is_saved_without_the_elite_track_and_not_drawn(
+    wire, cog, world
+):
+    world.cosmetics = {"embed_color": True}
+    key = await run(wire, cog)
+    await typed(wire, key, "Change Color", "00ff00")
+    assert len(world.cards) == 1
+    await wire.press(key, "Save")
+    assert world.calls[0][3] == {"selected_embed_color_hex": "00ff00"}
+
+
+# Titles
+
+
+async def test_an_owned_title_is_chosen_and_removed(wire, cog, world):
+    world.cosmetics = {"titles": [["t1", "Hero"], ["t2", ""], ["t3"], ["t4", "Sage"]]}
+    key = await run(wire, cog)
+    assert [one[0] for one in options(wire, key, "Choose a title")] == [
+        "No title",
+        "Hero",
+        "Sage",
+    ]
+    await pick(wire, key, "Choose a title", "Sage")
+    assert len(world.cards) == 1 and world.calls == []
+    assert line(wire, key, "Title").startswith("**Title**\nSage\n")
+    await wire.press(key, "Save")
+    assert world.calls[0] == (
+        "cosmetics",
+        GUILD,
+        USER,
+        {"selected_title": "t4", "selected_custom_title": None},
+    )
+    assert texts(wire, key) == [f"{YES} Your profile is saved.\n- Title **Sage**"]
+    key = await run(wire, cog)
+    assert options(wire, key, "Choose a title")[2] == ("Sage", None, True)
+    await pick(wire, key, "Choose a title", "No title")
+    await wire.press(key, "Save")
+    assert world.calls[2] == (
         "cosmetics",
         GUILD,
         USER,
         {"selected_title": None, "selected_custom_title": None},
     )
-    assert world.calls[1][0] == "quest"
+    assert texts(wire, key) == [f"{YES} Your profile is saved.\n- Title removed"]
 
 
-async def test_an_owned_title_is_chosen(world):
-    world.cosmetics = {"titles": [["t1", "Hero"], ["t1", "Second"], ["t4"]]}
-    it, _ = await run(world, profile_title="t1")
-    assert sent(it)[0][0].description == f"{YES} Your title is now **Hero**."
-    assert world.calls[0][3] == {"selected_title": "t1", "selected_custom_title": None}
-
-
-async def test_a_custom_title_needs_the_elite_track(world):
-    refusal = (
-        f"{NO} You haven't unlocked custom titles on the Elite Track yet."
-        " You can still pick a title you own from the list.",
-        True,
-    )
-    for elite, unlocked in ((False, True), (True, False)):
-        world.elite = elite
-        world.cosmetics = {"titles": [], "selected_custom_title_unlocked": unlocked}
-        it, _ = await run(world, profile_title="Mine")
-        assert sent(it) == [refusal]
-    world.cosmetics = None
-    it, _ = await run(world, profile_title="Mine")
-    assert sent(it) == [refusal]
-    # The quest still counts a refused title.
-    assert [call[0] for call in world.calls] == ["quest"] * 3
-
-
-async def test_a_custom_title_is_set_without_its_outer_spaces(world):
+async def test_a_custom_title_needs_the_elite_track(wire, cog, world):
+    world.cosmetics = {"selected_custom_title_unlocked": True}
+    key = await run(wire, cog)
+    assert "Custom Title" not in labels(wire, key)
     world.elite = True
-    world.cosmetics = {"titles": [], "selected_custom_title_unlocked": True}
-    it, _ = await run(world, profile_title="  Mine  ")
-    assert sent(it)[0][0].description == f"{YES} Your custom title is now **Mine**."
-    assert world.calls[0][3] == {
-        "selected_title": None,
-        "selected_custom_title": "Mine",
-    }
-    world.calls.clear()
-    it, _ = await run(world, profile_title="   ")
-    assert sent(it) == [(f"{NO} A custom title can't be empty.", True)]
-    assert [call[0] for call in world.calls] == ["quest"]
+    world.cosmetics = {"selected_custom_title_unlocked": False}
+    key = await run(wire, cog)
+    assert "Custom Title" not in labels(wire, key)
 
 
-async def test_unpinning_with_nothing_pinned(world):
-    it, _ = await run(world, pin_inventory="unpin")
-    ((embed, ephemeral),) = sent(it)
-    assert not ephemeral
-    assert embed.title == f"{config.HMM_EMOTE} No Pinned Item"
-    assert embed.description == f"<@{USER}>, you don't have an item pinned."
-    assert embed.color == discord.Color.blue()
-    assert [call[0] for call in world.calls] == ["quest"]
-
-
-@pytest.mark.parametrize("pinned, shown", [("123", "<@&123>"), ("Cool", "Cool")])
-async def test_unpinning_names_the_item(world, pinned, shown):
-    world.pinned = pinned
-    it, _ = await run(world, pin_inventory="unpin")
-    embed = sent(it)[0][0]
-    assert embed.title == "📌 Item Unpinned"
-    assert embed.description == f"**{shown}** is now unpinned."
-    assert embed.color == discord.Color.green()
-    assert world.calls[0] == ("unpin", USER, GUILD)
-
-
-async def test_pinning_an_item_that_is_not_owned(world):
-    world.inventory = [("Cool", "d", 1, GUILD, 0, False)]
-    it, _ = await run(world, pin_inventory="456")
-    embed = sent(it)[0][0]
-    assert embed.title == f"{NO} Item Not Owned"
-    assert (
-        embed.description
-        == "**<@&456>** isn't in your inventory. Pick an item from the list."
-    )
-    assert embed.color == discord.Color.red()
-    assert [call[0] for call in world.calls] == ["quest"]
-
-
-async def test_pinning_an_owned_item(world):
-    world.inventory = [("Cool", "d", 1, GUILD, 0, False)]
-    it, _ = await run(world, pin_inventory="Cool")
-    embed = sent(it)[0][0]
-    assert embed.title == "📌 Item Pinned"
-    assert embed.description == (
-        "**Cool** is now pinned. It appears next to your name every time you win a minigame."
-    )
-    assert world.calls[0] == ("pin", USER, GUILD, "Cool")
-
-
-async def test_the_preview_notes_a_pin_already_made(world):
-    world.inventory = [("Cool", "d", 1, GUILD, 0, False)]
-    it, _ = await run(world, pin_inventory="Cool", profile_font="Default")
-    assert it.followup.send.await_args.kwargs["embed"].footer.text == (
-        "Your pinned item was already saved."
-    )
-    it, _ = await run(world, pin_inventory="Other", profile_font="Default")
-    assert it.followup.send.await_args.kwargs["embed"].footer.text is None
-
-
-async def test_a_frame_must_be_owned_and_on_disk(world):
-    world.cosmetics = {"frames": ["Ring.png"]}
-    it, _ = await run(world, profile_frame="Jade.gif")
-    assert sent(it) == [(f"{NO} You don't own the **Jade** profile frame.", True)]
-    it, _ = await run(world, profile_frame="Ring.png")
-    assert sent(it) == [
-        (f"{NO} The **Ring** profile frame isn't available right now.", True)
-    ]
-    assert world.calls == [] and world.cards == []
-
-
-async def test_a_frame_is_previewed_then_saved_on_confirm(world):
-    world.cosmetics = {"frames": ["Ring.png"], "selected_font": "Arimo"}
-    open(path(world, "FRAMES_DIRECTORY", "Ring.png"), "wb").close()
-    it, _ = await run(world, profile_frame="Ring.png")
-    assert world.cards[0][1]["profile_frame"] == "Ring.png"
-    assert world.cards[0][1]["font_name"] is None
-    assert world.calls == []
-    view = it.followup.send.await_args.kwargs["view"]
-    press = interaction()
-    await view.confirm_callback.callback(press)
-    assert world.calls[0][3] == {
-        "selected_animated_background": None,
-        "selected_profile_frame": "Ring.png",
-        "selected_font": "Arimo",
-    }
-    assert press.response.edit_message.await_args.kwargs["embed"].description.endswith(
-        "Changes applied:\n- Profile frame set to **Ring**"
-    )
-
-
-async def test_the_preview_shows_the_looks_already_chosen(world):
+async def test_a_custom_title_is_saved_without_its_outer_spaces(wire, cog, world):
     world.elite = True
-    world.cosmetics = {
-        "selected_profile_frame": "Old.png",
-        "selected_embed_color_hex": "abcdef",
-        "selected_font": "Arimo",
-        "selected_animated_background": "Night",
-    }
-    stored = path(world, "ANIMATED_INVENTORY_BG_PATH", "Night.gif")
-    open(stored, "wb").close()
-    open(path(world, "INVENTORY_BG_PATH", f"{USER}.png"), "wb").close()
-    it, _ = await run(world, profile_font="Default")
-    assert it.followup.send.await_args.kwargs["view"].animated_bg_path is None
-    assert world.cards[0][1] == {
-        "bg": stored,
-        "profile_frame": "Old.png",
-        "accent_color_hex": "abcdef",
-        "font_name": "Default",
-    }
+    world.cosmetics = {**ELITE, "selected_title": "t1", "titles": [["t1", "Hero"]]}
+    key = await run(wire, cog)
+    mark = len(wire.requests)
+    await typed(wire, key, "Custom Title", "   ")
+    assert said(wire, mark) == [f"{NO} A custom title can't be empty."]
+    await typed(wire, key, "Custom Title", "  The Best  ")
+    modal = wire.modal()
+    (box,) = [one for one in wires.flat(modal["components"]) if one["type"] == 4]
+    assert (modal["title"], box["label"], box["max_length"]) == (
+        "Custom Title",
+        "Title",
+        100,
+    )
+    assert line(wire, key, "Title") == "**Title**\nThe Best"
+    assert world.calls == [] and len(world.cards) == 1
+    await wire.press(key, "Save")
+    assert world.calls[0] == (
+        "cosmetics",
+        GUILD,
+        USER,
+        {"selected_title": None, "selected_custom_title": "The Best"},
+    )
+    assert texts(wire, key) == [f"{YES} Your profile is saved.\n- Title **The Best**"]
+
+
+async def test_a_custom_title_is_refused_when_the_elite_track_ended_before_save(
+    wire, cog, world
+):
+    world.elite = True
+    world.cosmetics = dict(ELITE)
+    key = await run(wire, cog)
+    await typed(wire, key, "Custom Title", "Mine")
     world.elite = False
-    await run(world, profile_font="Default")
-    assert world.cards[1][1] == {
-        "bg": path(world, "INVENTORY_BG_PATH", f"{USER}.png"),
-        "profile_frame": "Old.png",
-        "accent_color_hex": None,
-        "font_name": "Default",
-    }
-
-
-async def test_a_lost_animated_background_stops_the_preview(world):
-    world.elite = True
-    world.cosmetics = {"selected_animated_background": "Gone"}
-    it, _ = await run(world, profile_font="Default")
-    assert sent(it) == [
-        (
-            f"{NO} I couldn't find your animated background. Please upload it again.",
-            True,
-        )
+    mark = len(wire.requests)
+    await wire.press(key, "Save")
+    assert said(wire, mark) == [
+        f"{NO} You haven't unlocked custom titles on the Elite Track yet. You can still pick a title you own from the list."
     ]
-    assert world.cards == []
+    assert world.calls == []
 
 
-async def test_a_static_background_is_cut_dimmed_and_kept_on_confirm(world):
+# Pinned item
+
+
+async def test_pin_choices_skip_free_items_and_repeats(wire, cog, world):
+    world.inventory = [
+        ("Cool", "", 5, GUILD, 1, False, None),
+        ("Free", "", 0, GUILD, 2, False, None),
+        ("Cool", "", 5, GUILD, 3, False, None),
+        (str(wires.LOW_ROLE), "", 9, GUILD, 4, False, None),
+        ("999", "", 9, GUILD, 5, False, None),
+    ]
+    key = await run(wire, cog)
+    assert [one[0] for one in options(wire, key, "Choose an item to pin")] == [
+        "Nothing pinned",
+        "Title: Cool",
+        f"Role: r{wires.LOW_ROLE}",
+        "Role: 999",
+    ]
+
+
+async def test_an_item_is_pinned_and_unpinned_on_save(wire, cog, world):
+    world.inventory = [("Cool", "", 5, GUILD, 1, False, None)]
+    key = await run(wire, cog)
+    await pick(wire, key, "Choose an item to pin", "Title: Cool")
+    assert line(wire, key, "Pinned Item") == f"**Pinned Item**\nCool\n{PIN_NOTE}"
+    assert world.calls == [] and len(world.cards) == 1
+    await wire.press(key, "Save")
+    assert world.calls == [
+        ("pin", USER, GUILD, "Cool"),
+        ("quest", USER, GUILD, CHANNEL, {"customize_profile": 1}),
+    ]
+    key = await run(wire, cog)
+    assert options(wire, key, "Choose an item to pin")[1] == ("Title: Cool", None, True)
+    await pick(wire, key, "Choose an item to pin", "Nothing pinned")
+    await wire.press(key, "Save")
+    assert world.calls[2] == ("unpin", USER, GUILD)
+    assert texts(wire, key) == [f"{YES} Your profile is saved.\n- Pinned item removed"]
+
+
+async def test_an_item_no_longer_owned_is_not_pinned(wire, cog, world):
+    world.inventory = [("123", "", 5, GUILD, 1, False, None)]
+    key = await run(wire, cog)
+    await pick(wire, key, "Choose an item to pin", "Role: 123")
+    world.inventory = []
+    mark = len(wire.requests)
+    await wire.press(key, "Save")
+    assert said(wire, mark) == [
+        f"{NO} **<@&123>** isn't in your inventory. Pick an item from the list."
+    ]
+    assert world.calls == []
+
+
+# Backgrounds
+
+
+async def test_both_backgrounds_at_once_are_refused(wire, cog, world):
+    key = await run(
+        wire,
+        cog,
+        background=Upload("a.png", picture((720, 256))),
+        animated_background=Upload("a.gif", picture((720, 256), "GIF", 2)),
+    )
+    assert key is None and world.cards == []
+    assert said(wire) == [
+        f"{NO} You can't set a static and an animated background at the same time. Choose one."
+    ]
+    assert os.listdir(world.path("INVENTORY_BG_PATH", "")) == []
+
+
+async def test_a_static_background_waits_then_is_kept_on_save(wire, cog, world):
+    world.elite = True
     world.cosmetics = {"selected_animated_background": f"{USER}.gif"}
-    it, _ = await run(world, background=Upload("a.png", picture((1000, 200))))
-    temp = path(world, "INVENTORY_BG_PATH", f"{USER}-temp.png")
-    with Image.open(temp) as image:
+    with open(world.path("ANIMATED_INVENTORY_BG_PATH", f"{USER}.gif"), "wb") as file:
+        file.write(b"gif")
+    key = await run(wire, cog, background=Upload("a.png", picture((1440, 512))))
+    waiting = world.waiting("INVENTORY_BG_PATH")
+    kept = world.path("INVENTORY_BG_PATH", f"{USER}.png")
+    assert world.cards == [(SAMPLE, {**world.cards[0][1], "bg": waiting})]
+    assert (
+        line(wire, key, "Background")
+        == f"**Background**\nA new picture, not saved yet.\n{UPLOAD}"
+    )
+    assert os.path.exists(waiting) and not os.path.exists(kept) and world.calls == []
+    with Image.open(waiting) as image:
         assert image.size == (720, 256)
         assert image.convert("RGB").getpixel((5, 5)) == (80, 40, 20)
-    assert world.cards[0][1]["bg"] == temp
-    assert world.calls == []
-    view = it.followup.send.await_args.kwargs["view"]
-
-    other = interaction(user=99)
-    await view.confirm_callback.callback(other)
-    other.response.send_message.assert_awaited_once_with(
-        replies.NOT_YOURS, ephemeral=True
-    )
-    assert os.path.exists(temp)
-
-    press = interaction()
-    await view.confirm_callback.callback(press)
-    assert not os.path.exists(temp)
-    assert os.path.exists(path(world, "INVENTORY_BG_PATH", f"{USER}.png"))
-    assert world.calls[0][3]["selected_animated_background"] is None
-    assert press.response.edit_message.await_args.kwargs["embed"].description.endswith(
-        "Changes applied:\n- Static background"
-    )
+    await wire.press(key, "Save")
+    assert os.path.exists(kept) and not os.path.exists(waiting)
+    assert world.calls == [
+        ("cosmetics", GUILD, USER, {"selected_animated_background": None}),
+        ("quest", USER, GUILD, CHANNEL, {"customize_profile": 1}),
+    ]
+    assert texts(wire, key) == [f"{YES} Your profile is saved.\n- New background"]
+    assert len(world.cards) == 1
 
 
-async def test_a_tall_static_background_is_cut_too(world):
-    await run(world, background=Upload("a.png", picture((100, 900))))
-    with Image.open(path(world, "INVENTORY_BG_PATH", f"{USER}-temp.png")) as image:
+async def test_a_tall_static_background_is_cut_too(wire, cog, world):
+    await run(wire, cog, background=Upload("a.png", picture((100, 900))))
+    with Image.open(world.waiting("INVENTORY_BG_PATH")) as image:
         assert image.size == (720, 256)
 
 
 @pytest.mark.parametrize(
     "size, kept", [((900, 256), (90, 0, 810, 256)), ((720, 400), (0, 72, 720, 328))]
 )
-async def test_a_static_background_is_cut_from_its_middle(world, size, kept):
+async def test_a_static_background_is_cut_from_its_middle(wire, cog, world, size, kept):
     image = Image.new("RGB", size, (0, 0, 0))
     image.paste((250, 250, 250), kept)
     data = io.BytesIO()
     image.save(data, "PNG")
-    await run(world, background=Upload("a.png", data.getvalue()))
-    with Image.open(path(world, "INVENTORY_BG_PATH", f"{USER}-temp.png")) as cut:
+    await run(wire, cog, background=Upload("a.png", data.getvalue()))
+    with Image.open(world.waiting("INVENTORY_BG_PATH")) as cut:
         spots = [cut.convert("RGB").getpixel(spot)[0] for spot in ((3, 3), (716, 252))]
     assert spots == [100, 100]
 
 
-async def test_a_broken_static_background_is_reported(world):
-    it, _ = await run(world, background=Upload("a.png", b"not a picture"))
-    ((text, ephemeral),) = sent(it)
-    assert text == BAD_IMAGE
-    assert not ephemeral and world.cards == []
+@pytest.mark.parametrize("broken", ["bytes", "mode"])
+async def test_a_broken_static_background_is_refused_and_deleted(
+    wire, cog, world, caplog, broken
+):
+    data = b"not a picture"
+    if broken == "mode":
+        buffer = io.BytesIO()
+        Image.new("P", (300, 300)).save(buffer, "PNG")
+        data = buffer.getvalue()
+    key = await run(wire, cog, background=Upload("a.png", data))
+    assert said(wire) == [
+        f"{NO} I couldn't process that image. Please try another PNG or JPEG file."
+    ]
+    assert "Processing a background failed" in caplog.text
+    assert os.listdir(world.path("INVENTORY_BG_PATH", "")) == []
+    assert texts(wire, key) == FREE and wire.find(key, "Save")["disabled"] is True
 
 
-async def test_a_background_that_cannot_be_dimmed_is_left_cut(world, caplog):
-    buffer = io.BytesIO()
-    Image.new("P", (300, 300)).save(buffer, "PNG")
-    it, _ = await run(world, background=Upload("a.png", buffer.getvalue()))
-    ((text, _),) = sent(it)
-    assert text == BAD_IMAGE and "wrong mode" in caplog.text
-    with Image.open(path(world, "INVENTORY_BG_PATH", f"{USER}-temp.png")) as image:
-        assert image.size == (720, 256)
+async def test_an_animated_background_needs_the_elite_track_and_a_gif(wire, cog, world):
+    refusal = f"{NO} You haven't unlocked a **custom animated GIF background** on the Elite Track yet."
+    gif = Upload("a.gif", picture((720, 256), "GIF", 2))
+    for elite, cosmetics in (
+        (False, dict(ELITE)),
+        (True, {"selected_animated_background_unlocked": False}),
+        (True, None),
+    ):
+        world.elite, world.cosmetics = elite, cosmetics
+        mark = len(wire.requests)
+        assert await run(wire, cog, animated_background=gif) is None
+        assert said(wire, mark) == [refusal]
+    world.elite, world.cosmetics = True, dict(ELITE)
+    mark = len(wire.requests)
+    upload = Upload("a.png", picture((720, 256)))
+    assert await run(wire, cog, animated_background=upload) is None
+    assert said(wire, mark) == [f"{NO} An animated background must be a GIF file."]
+    assert world.cards == []
+    assert os.listdir(world.path("ANIMATED_INVENTORY_BG_PATH", "")) == []
 
 
-async def test_confirm_reports_a_background_that_is_gone(world, caplog):
-    it, _ = await run(world, background=Upload("a.png", picture((720, 256))))
-    view = it.followup.send.await_args.kwargs["view"]
-    os.remove(path(world, "INVENTORY_BG_PATH", f"{USER}-temp.png"))
-    press = interaction()
-    await view.confirm_callback.callback(press)
-    text = press.response.send_message.await_args.args[0]
+async def test_an_animated_background_waits_then_is_kept_on_save(wire, cog, world):
+    world.elite = True
+    world.cosmetics = dict(ELITE)
+    gif = Upload("A.GIF", picture((1440, 512), "GIF", 3))
+    key = await run(wire, cog, animated_background=gif)
+    waiting = world.waiting("ANIMATED_INVENTORY_BG_PATH")
+    kept = world.path("ANIMATED_INVENTORY_BG_PATH", f"{USER}.gif")
+    assert world.cards[0][1]["bg"] == waiting and wire.files == [["card.gif"]]
     assert (
-        text == f"{NO} I couldn't save your background. Please run `/customize` again."
+        line(wire, key, "Background")
+        == f"**Background**\nA new GIF, not saved yet.\n{UPLOAD_GIF}"
     )
-    assert "Saving a static background failed" in caplog.text
-    assert press.response.send_message.await_args.kwargs == {"ephemeral": True}
-    assert world.calls == []
-
-
-async def test_an_animated_background_needs_the_elite_track_and_a_gif(world):
-    refusal = (
-        f"{NO} You haven't unlocked a **custom animated GIF background** on the Elite Track yet.",
-        True,
+    assert os.path.exists(waiting) and not os.path.exists(kept) and world.calls == []
+    assert not os.path.exists(f"{waiting}.upload")
+    with Image.open(waiting) as image:
+        assert image.size == (720, 256) and image.n_frames == 3
+    await wire.press(key, "Save")
+    assert os.path.exists(kept) and not os.path.exists(waiting)
+    assert world.calls[0] == (
+        "cosmetics",
+        GUILD,
+        USER,
+        {"selected_animated_background": f"{USER}.gif"},
     )
-    upload = Upload("a.gif", picture((80, 40), "GIF", 2))
-    world.cosmetics = {"selected_animated_background_unlocked": True}
-    it, _ = await run(world, animated_background=upload)
-    assert sent(it) == [refusal]
-    world.elite = True
-    world.cosmetics = {"selected_animated_background_unlocked": False}
-    it, _ = await run(world, animated_background=upload)
-    assert sent(it) == [refusal]
-    world.cosmetics = {"selected_animated_background_unlocked": True}
-    it, _ = await run(
-        world, animated_background=Upload("a.png", picture((80, 40), "GIF", 2))
-    )
-    assert sent(it) == [(f"{NO} An animated background must be a GIF file.", True)]
-    assert world.cards == [] and world.calls == []
-
-
-async def test_an_animated_background_is_cut_dimmed_and_kept_on_confirm(world):
-    world.elite = True
-    world.cosmetics = {"selected_animated_background_unlocked": True}
-    it, _ = await run(
-        world, animated_background=Upload("a.GIF", picture((80, 40), "GIF", 3))
-    )
-    temp = path(world, "ANIMATED_INVENTORY_BG_PATH", f"{USER}-temp.gif")
-    assert not os.path.exists(f"{temp}.upload")
-    with Image.open(temp) as image:
-        assert (image.size, image.n_frames) == ((720, 256), 3)
-        assert image.info["duration"] == 70
-        red, green, blue = image.convert("RGB").getpixel((5, 5))
-        assert abs(red - 80) < 6 and abs(green - 40) < 6 and abs(blue - 20) < 6
-    assert world.cards[0][1]["bg"] == temp
-    view = it.followup.send.await_args.kwargs["view"]
-    assert view.animated_bg_path == temp
-    press = interaction()
-    await view.confirm_callback.callback(press)
-    assert not os.path.exists(temp)
-    assert os.path.exists(path(world, "ANIMATED_INVENTORY_BG_PATH", f"{USER}.gif"))
-    assert world.calls[0][3]["selected_animated_background"] == f"{USER}.gif"
-    assert press.response.edit_message.await_args.kwargs["embed"].description.endswith(
-        "Changes applied:\n- Animated background"
-    )
-
-
-async def test_confirm_reports_an_animated_background_that_is_gone(world, caplog):
-    world.elite = True
-    world.cosmetics = {"selected_animated_background_unlocked": True}
-    it, _ = await run(
-        world, animated_background=Upload("a.gif", picture((80, 40), "GIF", 2))
-    )
-    view = it.followup.send.await_args.kwargs["view"]
-    os.remove(view.animated_bg_path)
-    press = interaction()
-    await view.confirm_callback.callback(press)
-    assert press.response.send_message.await_args.args[0] == (
-        f"{NO} I couldn't save your animated background. Please run `/customize` again."
-    )
-    assert "Saving an animated background failed" in caplog.text
-    assert world.calls == []
-
-
-async def test_cancel_and_timeout_delete_the_waiting_uploads(world):
-    for end in ("cancel", "timeout"):
-        it, _ = await run(world, background=Upload("a.png", picture((720, 256))))
-        temp = path(world, "INVENTORY_BG_PATH", f"{USER}-temp.png")
-        view = it.followup.send.await_args.kwargs["view"]
-        if end == "timeout":
-            await view.on_timeout()
-        else:
-            other = interaction(user=99)
-            await view.cancel_callback.callback(other)
-            other.response.send_message.assert_awaited_once_with(
-                replies.NOT_YOURS, ephemeral=True
-            )
-            assert os.path.exists(temp)
-            press = interaction()
-            await view.cancel_callback.callback(press)
-            done = press.response.edit_message.await_args.kwargs
-            assert done["view"] is None
-            assert done["embed"].title == f"{NO} Customization Cancelled"
-            assert done["embed"].description == f"<@{USER}>, nothing was changed."
-            assert done["embed"].color == discord.Color.red()
-        assert not os.path.exists(temp)
-        assert world.calls == []
-
-
-async def test_cancel_deletes_a_waiting_animated_upload(world):
-    world.elite = True
-    world.cosmetics = {"selected_animated_background_unlocked": True}
-    it, _ = await run(
-        world, animated_background=Upload("a.gif", picture((80, 40), "GIF", 2))
-    )
-    view = it.followup.send.await_args.kwargs["view"]
-    await view.cancel_callback.callback(interaction())
-    assert not os.path.exists(view.animated_bg_path)
-
-
-async def test_confirm_with_nothing_to_apply(world):
-    view = customize.ConfirmCustomizationView(USER, GUILD)
-    press = interaction()
-    await view.confirm_callback.callback(press)
-    assert press.response.edit_message.await_args.kwargs["embed"].description == (
-        f"<@{USER}>, your customization is saved. No visual changes were made."
-    )
-
-
-async def preview(world, frame, channel=True, it=None):
-    it = it or interaction()
-    the_cog, room = cog(channel)
-    await customize.Customize.preview.callback(the_cog, it, frame)
-    return it, room
-
-
-async def test_previewing_a_frame_that_does_not_exist(world):
-    it, _ = await preview(world, "Ring.png")
-    it.response.defer.assert_awaited_once_with(thinking=True)
-    assert sent(it) == [
-        (
-            f"{NO} There is no profile frame called **Ring**. Pick one from the list.",
-            False,
-        )
+    assert texts(wire, key) == [
+        f"{YES} Your profile is saved.\n- New animated background"
     ]
 
 
-@pytest.mark.parametrize(
-    "frame, shown", [("Ring.png", "Ring (Static)"), ("Jade.GIF", "Jade (Animated)")]
-)
-async def test_previewing_a_frame(world, frame, shown):
-    open(path(world, "FRAMES_DIRECTORY", frame), "wb").close()
-    it, room = await preview(world, frame)
-    assert world.cards == [
-        (SAMPLE, {"bg": customize.DEFAULT_BG_PATH, "profile_frame": frame})
-    ]
-    room.send.assert_awaited_once()
-    ((embed, ephemeral),) = sent(it)
-    assert not ephemeral
-    assert embed.to_dict() == {
-        "title": "🖼️ Profile Frame Preview",
-        "description": f"Preview of **{shown}** on <@{USER}>'s profile card.",
-        "color": discord.Color.blue().value,
-        "image": {"url": "https://proxy/card.png"},
-        "footer": {"text": "This is a preview with placeholder values."},
-        "type": "rich",
-        "flags": 0,
-    }
-
-
-async def test_a_frame_preview_picks_the_members_background(world):
-    open(path(world, "FRAMES_DIRECTORY", "Ring.png"), "wb").close()
+async def test_a_broken_gif_is_refused_and_deleted(wire, cog, world, caplog):
     world.elite = True
-    world.cosmetics = {"selected_animated_background": "Night"}
-    stored = path(world, "ANIMATED_INVENTORY_BG_PATH", "Night.gif")
-    open(stored, "wb").close()
-    await preview(world, "Ring.png")
-    assert world.cards[-1][1]["bg"] == stored
+    world.cosmetics = dict(ELITE)
+    key = await run(wire, cog, animated_background=Upload("a.gif", b"not a gif"))
+    assert said(wire) == [
+        f"{NO} I couldn't process that GIF. Please try another GIF file."
+    ]
+    assert os.listdir(world.path("ANIMATED_INVENTORY_BG_PATH", "")) == []
+    assert wire.find(key, "Save")["disabled"] is True
+
+
+async def test_an_animated_upload_is_refused_when_the_elite_track_ended_before_save(
+    wire, cog, world
+):
+    world.elite = True
+    world.cosmetics = dict(ELITE)
+    gif = Upload("a.gif", picture((720, 256), "GIF", 2))
+    key = await run(wire, cog, animated_background=gif)
     world.elite = False
-    await preview(world, "Ring.png")
-    assert world.cards[-1][1]["bg"] == customize.DEFAULT_BG_PATH
+    mark = len(wire.requests)
+    await wire.press(key, "Save")
+    assert said(wire, mark) == [
+        f"{NO} You haven't unlocked a **custom animated GIF background** on the Elite Track yet."
+    ]
+    assert world.calls == []
+    assert os.listdir(world.path("ANIMATED_INVENTORY_BG_PATH", "")) == []
+
+
+async def test_save_reports_an_upload_that_is_gone(wire, cog, world):
+    key = await run(wire, cog, background=Upload("a.png", picture((720, 256))))
+    os.remove(world.waiting("INVENTORY_BG_PATH"))
+    mark = len(wire.requests)
+    await wire.press(key, "Save")
+    assert said(wire, mark) == [
+        f"{NO} I couldn't find your upload. Run `/customize` and attach it again."
+    ]
+    assert world.calls == []
+
+
+async def test_save_that_cannot_move_the_upload_stores_nothing(
+    wire, cog, world, monkeypatch, caplog
+):
+    world.frames("Stars.png")
+    world.cosmetics = {"frames": ["Stars.png"]}
+    key = await run(wire, cog, background=Upload("a.png", picture((720, 256))))
+    await pick(wire, key, "Choose a frame", "Stars")
+
+    def fail(*_):
+        raise OSError("disk")
+
+    monkeypatch.setattr(customize.os, "replace", fail)
+    mark = len(wire.requests)
+    await wire.press(key, "Save")
+    assert said(wire, mark) == [
+        f"{NO} I couldn't save your background. Run `/customize` and attach it again."
+    ]
+    assert world.calls == [] and "Saving a background failed" in caplog.text
+    assert os.listdir(world.path("INVENTORY_BG_PATH", "")) == []
+    assert line(wire, key, "Profile Frame") == "**Profile Frame**\nStars"
+
+
+async def test_an_upload_moved_before_a_failed_save_is_stored_by_the_next(
+    wire, cog, world, monkeypatch
+):
     world.elite = True
-    static = path(world, "INVENTORY_BG_PATH", f"{USER}.png")
-    open(static, "wb").close()
-    await preview(world, "Ring.png")
-    assert world.cards[-1][1]["bg"] == static
+    world.cosmetics = {"selected_animated_background": f"{USER}.gif"}
+    stored = world.upsert_cosmetics
+
+    async def fail(*_, **__):
+        raise RuntimeError("database")
+
+    monkeypatch.setattr(customize, "upsert_cosmetics", fail)
+    key = await run(wire, cog, background=Upload("a.png", picture((720, 256))))
+    mark = len(wire.requests)
+    await wire.press(key, "Save")
+    assert said(wire, mark) == [replies.WENT_WRONG] and world.calls == []
+    assert wire.find(key, "Save").get("disabled", False) is False
+    monkeypatch.setattr(customize, "upsert_cosmetics", stored)
+    await wire.press(key, "Save")
+    assert world.calls[0][3] == {"selected_animated_background": None}
+    assert os.listdir(world.path("INVENTORY_BG_PATH", "")) == [f"{USER}.png"]
 
 
-async def test_a_frame_preview_without_the_preview_channel_sends_the_file(world):
-    open(path(world, "FRAMES_DIRECTORY", "Ring.png"), "wb").close()
-    it, _ = await preview(world, "Ring.png", channel=False)
-    call = it.followup.send.await_args
-    assert call.args == ("Preview of the **Ring** frame.",)
-    assert isinstance(call.kwargs["file"], discord.File)
+async def test_a_command_overtaken_while_its_upload_is_read_opens_no_panel(
+    wire, cog, world
+):
+    upload = Upload("a.png", picture((720, 256)))
+    save = upload.save
 
+    async def overtaken(path):
+        await save(path)
+        await run(wire, cog)
 
-async def test_a_failed_frame_preview_is_reported(world, monkeypatch, caplog):
-    open(path(world, "FRAMES_DIRECTORY", "Ring.png"), "wb").close()
-    monkeypatch.setattr(
-        customize, "createProfileCard", AsyncMock(side_effect=RuntimeError("no font"))
+    upload.save = overtaken
+    await run(wire, cog, background=upload)
+    opened = [one for one in wire.messages.values() if one["flags"] & wires.V2]
+    assert len(opened) == 1 and wire.files == [["card.png"]]
+    assert said(wire)[-1] == (
+        "This panel closed because you opened a new one with `/customize`. Nothing"
+        " was saved."
     )
-    it, _ = await preview(world, "Ring.png")
-    assert sent(it) == [(replies.WENT_WRONG, False)]
-    assert "no font" in caplog.text
+    assert os.listdir(world.path("INVENTORY_BG_PATH", "")) == []
+    assert len(cog.panels) == 1 and len(world.cards) == 1
+
+
+def test_an_animated_background_is_found_by_path_or_name(world):
+    stored = world.path("ANIMATED_INVENTORY_BG_PATH", "20.gif")
+    with open(stored, "wb") as file:
+        file.write(b"gif")
+    find = customize.resolve_animated_background_path
+    assert find(None) is None and find("") is None
+    assert find(stored) == stored
+    assert find("20.gif") == stored
+    assert find("20") == stored
+    assert find("21") is None and find("21.gif") is None
 
 
 async def test_an_animated_background_is_cut_from_its_middle(world):
@@ -886,7 +1041,7 @@ async def test_an_animated_background_is_cut_from_its_middle(world):
     second = image.copy()
     second.paste((250, 250, 250), (290, 0, 310, 100))
     image.save(data, "GIF", save_all=True, append_images=[second])
-    output = path(world, "ANIMATED_INVENTORY_BG_PATH", "out.gif")
+    output = world.path("ANIMATED_INVENTORY_BG_PATH", "out.gif")
     await customize.process_animated_background_upload(
         Upload("a.gif", data.getvalue()), output
     )
@@ -895,10 +1050,572 @@ async def test_an_animated_background_is_cut_from_its_middle(world):
         assert max(saved.convert("RGB").getpixel((3, 100))) < 10
 
 
-async def test_a_gif_with_one_frame_is_not_accepted(world):
+async def test_a_gif_with_one_frame_is_not_accepted(wire, cog, world):
     # Pillow refuses the list of disposals for a single frame; kept as it was.
-    output = path(world, "ANIMATED_INVENTORY_BG_PATH", "out.gif")
+    output = world.path("ANIMATED_INVENTORY_BG_PATH", "out.gif")
     with pytest.raises(TypeError):
         await customize.process_animated_background_upload(
             Upload("a.gif", picture((80, 40), "GIF", 1)), output
         )
+    world.elite, world.cosmetics = True, dict(ELITE)
+    os.remove(output) if os.path.exists(output) else None
+    await run(
+        wire, cog, animated_background=Upload("a.gif", picture((80, 40), "GIF", 1))
+    )
+    assert said(wire) == [
+        f"{NO} I couldn't process that GIF. Please try another GIF file."
+    ]
+    assert os.listdir(world.path("ANIMATED_INVENTORY_BG_PATH", "")) == []
+
+
+# Save, Cancel, timeout
+
+
+async def test_every_part_is_saved_at_once(wire, cog, world):
+    world.frames("Stars.png")
+    world.elite = True
+    world.inventory = [("Cool", "", 5, GUILD, 1, False, None)]
+    world.cosmetics = {**ELITE, "frames": ["Stars.png"]}
+    gif = Upload("a.gif", picture((720, 256), "GIF", 2))
+    key = await run(wire, cog, animated_background=gif)
+    await pick(wire, key, "Choose a frame", "Stars")
+    await pick(wire, key, "Choose a font", "Tinos")
+    await typed(wire, key, "Change Color", "#0000ff")
+    await typed(wire, key, "Custom Title", "Mine")
+    await pick(wire, key, "Choose an item to pin", "Title: Cool")
+    assert world.calls == [] and len(world.cards) == 4
+    await wire.press(key, "Save")
+    assert world.calls == [
+        (
+            "cosmetics",
+            GUILD,
+            USER,
+            {
+                "selected_animated_background": f"{USER}.gif",
+                "selected_profile_frame": "Stars.png",
+                "selected_font": "Tinos",
+                "selected_embed_color_hex": "0000ff",
+                "selected_title": None,
+                "selected_custom_title": "Mine",
+            },
+        ),
+        ("pin", USER, GUILD, "Cool"),
+        ("quest", USER, GUILD, CHANNEL, {"customize_profile": 1}),
+    ]
+    assert texts(wire, key) == [
+        f"{YES} Your profile is saved.\n- New animated background\n- Profile frame"
+        " **Stars**\n- Font **Tinos**\n- Accent color `#0000ff`\n- Title **Mine**\n-"
+        " Pinned item **Cool**"
+    ]
+
+
+async def test_a_change_back_to_what_is_stored_is_no_change(wire, cog, world):
+    world.frames("Stars.png", "Moon.png")
+    world.cosmetics = {
+        "frames": ["Stars.png", "Moon.png"],
+        "selected_profile_frame": "Stars.png",
+    }
+    key = await run(wire, cog)
+    await pick(wire, key, "Choose a frame", "Stars")
+    assert len(world.cards) == 1 and wire.find(key, "Save")["disabled"] is True
+    await pick(wire, key, "Choose a frame", "Moon")
+    await pick(wire, key, "Choose a frame", "Stars")
+    assert len(world.cards) == 3 and wire.find(key, "Save")["disabled"] is True
+    assert world.calls == []
+
+
+async def test_cancel_stores_nothing_and_deletes_the_upload(wire, cog, world):
+    world.frames("Stars.png")
+    world.cosmetics = {"frames": ["Stars.png"]}
+    key = await run(wire, cog, background=Upload("a.png", picture((720, 256))))
+    await pick(wire, key, "Choose a frame", "Stars")
+    before = dict(world.cosmetics)
+    await wire.press(key, "Cancel")
+    assert texts(wire, key) == [replies.CANCELLED]
+    assert labels(wire, key) == [] and wire.messages[key]["attachments"] == []
+    assert world.calls == [] and world.cosmetics == before
+    assert os.listdir(world.path("INVENTORY_BG_PATH", "")) == []
+    assert cog.panels == {}
+
+
+async def test_a_timeout_stores_nothing_removes_the_controls_and_names_the_command(
+    wire, cog, world, monkeypatch
+):
+    monkeypatch.setattr(panels, "LIFETIME", 0.05)
+    world.frames("Stars.png")
+    world.cosmetics = {"frames": ["Stars.png"]}
+    gif = Upload("a.gif", picture((720, 256), "GIF", 2))
+    world.elite, world.cosmetics = True, {**ELITE, "frames": ["Stars.png"]}
+    key = await run(wire, cog, animated_background=gif)
+    await pick(wire, key, "Choose a frame", "Stars")
+    before = dict(world.cosmetics)
+    await asyncio.sleep(0.2)
+    assert texts(wire, key) == [
+        f"{NO} This panel closed because it wasn't used for a while. Nothing was"
+        " saved. Run `/customize` to open it again."
+    ]
+    assert labels(wire, key) == [] and wire.messages[key]["attachments"] == []
+    assert world.calls == [] and world.cosmetics == before
+    assert os.listdir(world.path("ANIMATED_INVENTORY_BG_PATH", "")) == []
+    assert cog.panels == {}
+
+
+async def test_two_presses_of_save_store_once(wire, cog, world):
+    world.frames("Stars.png")
+    world.cosmetics = {"frames": ["Stars.png"]}
+    key = await run(wire, cog)
+    await pick(wire, key, "Choose a frame", "Stars")
+    world.gate = asyncio.Event()
+    wire.patient = False
+    mark = len(wire.requests)
+    await wire.press(key, "Save")
+    await wire.press(key, "Save")
+    await wire.press(key, "Cancel")
+    assert said(wire, mark) == [panels.STILL_WORKING] * 2
+    world.gate.set()
+    wire.patient = True
+    await wire.settle()
+    assert [call[0] for call in world.calls] == ["cosmetics", "quest"]
+    assert texts(wire, key)[0].startswith(f"{YES} Your profile is saved.")
+
+
+async def test_a_press_while_the_card_is_drawn_is_held(wire, cog, world, monkeypatch):
+    world.frames("Stars.png", "Moon.png")
+    key = await run(wire, cog)
+    gate, draw = asyncio.Event(), world.createProfileCard
+
+    async def slow(*args, **looks):
+        await gate.wait()
+        return await draw(*args, **looks)
+
+    monkeypatch.setattr(customize, "createProfileCard", slow)
+    wire.patient = False
+    mark = len(wire.requests)
+    await pick(wire, key, "Choose a frame", "Stars")
+    assert wire.sent(mark) == [("POST", "callback", 6)]
+    await pick(wire, key, "Choose a frame", "Moon")
+    assert said(wire, mark) == [panels.STILL_WORKING]
+    gate.set()
+    wire.patient = True
+    await wire.settle()
+    assert [card[1]["profile_frame"] for card in world.cards] == [None, "Stars.png"]
+
+
+async def test_the_quest_failing_does_not_undo_the_save(wire, cog, world, monkeypatch):
+    world.cosmetics = {"titles": [["t1", "Hero"]]}
+
+    async def fail(*_):
+        raise RuntimeError("quests")
+
+    monkeypatch.setattr(customize, "update_quest", fail)
+    key = await run(wire, cog)
+    await pick(wire, key, "Choose a title", "Hero")
+    await wire.press(key, "Save")
+    assert texts(wire, key) == [f"{YES} Your profile is saved.\n- Title **Hero**"]
+
+
+async def test_a_failed_save_apologises_and_can_be_tried_again(
+    wire, cog, world, monkeypatch
+):
+    world.cosmetics = {"titles": [["t1", "Hero"]]}
+    stored = world.upsert_cosmetics
+
+    async def fail(*_, **__):
+        raise RuntimeError("database")
+
+    monkeypatch.setattr(customize, "upsert_cosmetics", fail)
+    key = await run(wire, cog)
+    await pick(wire, key, "Choose a title", "Hero")
+    mark = len(wire.requests)
+    await wire.press(key, "Save")
+    assert said(wire, mark) == [replies.WENT_WRONG]
+    monkeypatch.setattr(customize, "upsert_cosmetics", stored)
+    await wire.press(key, "Save")
+    assert [call[0] for call in world.calls] == ["cosmetics", "quest"]
+
+
+async def test_a_new_panel_closes_the_old_one_and_takes_its_changes(wire, cog, world):
+    world.frames("Stars.png")
+    world.cosmetics = {"frames": ["Stars.png"]}
+    first = await run(wire, cog, background=Upload("a.png", picture((720, 256))))
+    await pick(wire, first, "Choose a frame", "Stars")
+    second = await run(wire, cog)
+    assert texts(wire, first) == [
+        "This panel closed because you opened a new one with `/customize`. Your"
+        " changes moved there."
+    ]
+    assert labels(wire, first) == []
+    assert line(wire, second, "Background").startswith(
+        "**Background**\nA new picture, not saved yet."
+    )
+    assert line(wire, second, "Profile Frame") == "**Profile Frame**\nStars"
+    assert os.path.exists(world.waiting("INVENTORY_BG_PATH"))
+    third = await run(wire, cog, background=Upload("b.png", picture((720, 256))))
+    assert labels(wire, second) == []
+    await wire.press(third, "Save")
+    assert [call[0] for call in world.calls] == ["cosmetics", "quest"]
+    assert world.calls[0][3] == {
+        "selected_animated_background": None,
+        "selected_profile_frame": "Stars.png",
+    }
+    assert os.listdir(world.path("INVENTORY_BG_PATH", "")) == [f"{USER}.png"]
+
+
+async def test_two_members_have_their_own_panels(wire, cog, world):
+    first = await run(wire, cog)
+    second = await run(wire, cog, who=wires.BEN)
+    assert texts(wire, first) == FREE and texts(wire, second) == FREE
+    assert set(cog.panels) == {USER, wires.BEN}
+
+
+# Discord's limits
+
+
+async def test_the_fullest_panel_fits_discord(wire, cog, world):
+    long = "W" * 300
+    world.frames(*(f"{n:02d}{'F' * 120}.png" for n in range(60)))
+    world.elite = True
+    world.pinned = long
+    world.inventory = [(f"{n}{long}", "", 5, GUILD, n, False, None) for n in range(70)]
+    world.inventory.append((long, "", 5, GUILD, 99, True, None))
+    world.cosmetics = {
+        **ELITE,
+        "frames": [f"{n:02d}{'F' * 120}.png" for n in range(30)],
+        "titles": [[f"t{n}", f"<a:spin:1> {n}{long}"] for n in range(80)],
+        "selected_profile_frame": f"59{'F' * 120}.png",
+        "selected_font": "Tinos",
+        "selected_embed_color_hex": "00ff00",
+        "selected_custom_title": long,
+    }
+    key = await run(wire, cog)
+    message = wire.messages[key]
+    parts = wires.flat(message["components"])
+    wires.check(message)
+    size = sum(len(one["content"]) for one in parts if one["type"] == 10)
+    assert (len(parts), size) == (27, 688)
+    assert max(wire.sizes) < 16000
+    for placeholder in ("Choose a frame", "Choose a title", "Choose an item to pin"):
+        menu = wire.find(key, placeholder)["options"]
+        assert len(menu) == 25 and menu[-1]["label"] == "More Choices"
+        assert all(len(one["label"]) <= 100 for one in menu)
+    assert (
+        wire.find(key, "Choose a frame")["options"][-1]["description"] == "Page 1 of 3"
+    )
+    await choose(wire, key, "Choose a frame", "more")
+    await choose(wire, key, "Choose a frame", "more")
+    assert len(world.cards) == 1
+    last = wire.find(key, "Choose a frame")["options"]
+    assert len(last) == 13 and last[-1]["description"] == "Page 3 of 3"
+    assert last[-2]["default"] is True
+    await choose(wire, key, "Choose a frame", last[0]["value"])
+    assert world.cards[-1][1]["profile_frame"] == f"48{'F' * 120}.png"
+    await wire.press(key, "Custom Title")
+    wires.check_modal(wire.modal())
+    await wire.press(key, "Change Color")
+    wires.check_modal(wire.modal())
+    await typed(wire, key, "Custom Title", "T" * 100)
+    await pick(wire, key, "Choose an item to pin", "Nothing pinned")
+    await choose(wire, key, "Choose a frame", "0")
+    await wire.press(key, "Save")
+    wires.check(wire.messages[key])
+    assert len(texts(wire, key)[0]) < 400
+
+
+# The real tables
+
+
+async def test_only_save_touches_the_tables(wire, cog, world, pool, monkeypatch):
+    for name in (
+        "get_cosmetics",
+        "upsert_cosmetics",
+        "get_user_inventory",
+        "get_pinned_item",
+        "unpin_all_items",
+        "pin_item",
+    ):
+        monkeypatch.setattr(customize, name, getattr(helperFunctions, name))
+    await helperFunctions.create_tables(pool)
+    wire.client.pool = pool
+    world.frames("Stars.png", "Moon.png")
+    world.elite = True
+    await helperFunctions.upsert_cosmetics(
+        pool,
+        GUILD,
+        USER,
+        frames=["Stars.png"],
+        titles=[["t1", "Hero"]],
+        backgrounds=["bg"],
+        selected_title="t1",
+        **ELITE,
+    )
+    await pool.execute(
+        "INSERT INTO minigame_inventory (uid, gid, title, cost, timestamp, pinned)"
+        " VALUES ($1, $2, 'Cool', 5, 1, false), ($1, $2, 'Old', 5, 2, true),"
+        " ($3, $2, 'Cool', 5, 3, true)",
+        USER,
+        GUILD,
+        wires.BEN,
+    )
+
+    async def stored():
+        return (
+            [
+                tuple(row)
+                for row in await pool.fetch(
+                    "SELECT * FROM minigame_cosmetics ORDER BY uid"
+                )
+            ],
+            [
+                tuple(row)
+                for row in await pool.fetch(
+                    "SELECT * FROM minigame_inventory ORDER BY timestamp"
+                )
+            ],
+        )
+
+    before = await stored()
+
+    async def change():
+        key = await run(wire, cog)
+        await pick(wire, key, "Choose a frame", "Moon")
+        await pick(wire, key, "Choose a frame", "Stars")
+        await pick(wire, key, "Choose a font", "Tinos")
+        await typed(wire, key, "Change Color", "#0000ff")
+        await typed(wire, key, "Custom Title", "Mine")
+        await pick(wire, key, "Choose an item to pin", "Title: Cool")
+        return key
+
+    key = await change()
+    assert await stored() == before
+    await wire.press(key, "Cancel")
+    assert await stored() == before
+    monkeypatch.setattr(panels, "LIFETIME", 0.05)
+    await change()
+    await asyncio.sleep(0.3)
+    assert await stored() == before
+    monkeypatch.setattr(panels, "LIFETIME", 840)
+    key = await change()
+    await wire.press(key, "Save")
+    row = await helperFunctions.get_cosmetics(pool, GUILD, USER)
+    changed = {
+        "selected_profile_frame": "Stars.png",
+        "selected_font": "Tinos",
+        "selected_embed_color_hex": "0000ff",
+        "selected_title": None,
+        "selected_custom_title": "Mine",
+    }
+    old = dict(zip(row, before[0][0]))
+    assert row == {**old, **changed}
+    cosmetics, inventory = await stored()
+    assert len(cosmetics) == 1
+    assert [(item[0], item[2], item[6]) for item in inventory] == [
+        (USER, "Cool", True),
+        (USER, "Old", False),
+        (wires.BEN, "Cool", True),
+    ]
+    assert [call[0] for call in world.calls] == ["quest"]
+
+
+# ---------------------------------------------------------------------------
+# Two panels of one member never share a waiting upload
+# ---------------------------------------------------------------------------
+
+RED, BLUE = (250, 0, 0), (0, 0, 250)
+
+
+def plain(color):
+    """Gives an upload of one color, the card's size."""
+    data = io.BytesIO()
+    Image.new("RGB", (720, 256), color).save(data, "PNG")
+    return Upload("a.png", data.getvalue())
+
+
+def kept_color(world):
+    """Gives the color of the member's saved background, which is dimmed to 0.4."""
+    with Image.open(world.path("INVENTORY_BG_PATH", f"{USER}.png")) as image:
+        return image.convert("RGB").getpixel((5, 5))
+
+
+@pytest.mark.parametrize("elsewhere", [False, True])
+@pytest.mark.parametrize("ending", ["cancel", "timeout"])
+async def test_an_older_panel_ending_leaves_the_newer_panels_upload(
+    wire, cog, world, monkeypatch, elsewhere, ending
+):
+    monkeypatch.setattr(panels, "LIFETIME", 0.2)
+    first = await run(wire, cog, background=plain(RED))
+    if elsewhere:
+        cog.panels[USER].guild = discord.Object(GUILD + 1)
+    monkeypatch.setattr(panels, "LIFETIME", 840)
+    second = await run(wire, cog, background=plain(BLUE))
+    assert labels(wire, first) == []
+    if ending == "timeout":
+        await asyncio.sleep(0.4)
+    else:
+        with pytest.raises(AssertionError, match="no control"):
+            await wire.press(first, "Cancel")
+    await wire.press(second, "Save")
+    assert texts(wire, second) == [f"{YES} Your profile is saved.\n- New background"]
+    assert kept_color(world) == (0, 0, 100)
+    assert os.listdir(world.path("INVENTORY_BG_PATH", "")) == [f"{USER}.png"]
+
+
+async def test_a_command_overtaken_while_its_upload_is_read_leaves_the_newer_upload(
+    wire, cog, world
+):
+    older, opened = plain(RED), []
+    save = older.save
+
+    async def overtaken(path):
+        await save(path)
+        opened.append(await run(wire, cog, background=plain(BLUE)))
+
+    older.save = overtaken
+    await run(wire, cog, background=older)
+    await wire.press(opened[0], "Save")
+    assert texts(wire, opened[0]) == [f"{YES} Your profile is saved.\n- New background"]
+    assert kept_color(world) == (0, 0, 100)
+    assert os.listdir(world.path("INVENTORY_BG_PATH", "")) == [f"{USER}.png"]
+
+
+async def test_two_commands_reading_uploads_at_once_keep_them_apart(wire, cog, world):
+    gate = asyncio.Event()
+    older = plain(RED)
+    save = older.save
+
+    async def slow(path):
+        await gate.wait()
+        await save(path)
+
+    older.save = slow
+    wire.patient = False
+    first = asyncio.create_task(run(wire, cog, background=older))
+    await asyncio.sleep(0.05)
+    second = await run(wire, cog, background=plain(BLUE))
+    gate.set()
+    await first
+    wire.patient = True
+    await wire.press(second, "Save")
+    assert kept_color(world) == (0, 0, 100)
+    assert os.listdir(world.path("INVENTORY_BG_PATH", "")) == [f"{USER}.png"]
+
+
+async def test_waiting_uploads_a_restart_left_are_removed_by_the_next_upload(
+    wire, cog, world
+):
+    folders = ("INVENTORY_BG_PATH", "ANIMATED_INVENTORY_BG_PATH")
+    old = [
+        world.path(folders[0], f"{USER}-temp.png"),
+        world.path(folders[0], f"{USER}-temp-5.png"),
+        world.path(folders[1], f"{USER}-temp-5.gif"),
+        world.path(folders[1], f"{USER}-temp-5.gif.upload"),
+    ]
+    fresh = world.path(folders[0], f"{USER}-temp-6.png")
+    others = [
+        world.path(folders[0], f"1{USER}-temp-5.png"),
+        world.path(folders[0], f"{USER}.png"),
+        world.path(folders[1], f"{USER}.gif"),
+    ]
+    for path in old + others + [fresh]:
+        with open(path, "wb") as file:
+            file.write(b"left")
+    for path in old + others:
+        os.utime(path, (0, 0))
+    key = await run(wire, cog, background=plain(BLUE))
+    assert not any(os.path.exists(path) for path in old)
+    assert all(os.path.exists(path) for path in others + [fresh])
+    await wire.press(key, "Save")
+    assert kept_color(world) == (0, 0, 100)
+
+
+# ---------------------------------------------------------------------------
+# Any number of overlapping commands leave one panel
+# ---------------------------------------------------------------------------
+
+
+def live(wire):
+    """Gives the keys of the panels that still have controls."""
+    return [
+        key
+        for key, one in wire.messages.items()
+        if one["flags"] & wires.V2 and labels(wire, key)
+    ]
+
+
+async def test_a_third_command_while_the_second_waits_leaves_one_panel(
+    wire, cog, world
+):
+    """A is saving (busy); B waits for it in take_over, having popped A from the dict; C then finds no panel to close."""
+    first = await run(wire, cog, background=plain(RED))
+    world.gate = asyncio.Event()
+    wire.patient = False
+    await wire.press(first, "Save")
+    second = asyncio.create_task(run(wire, cog))
+    await asyncio.sleep(0.05)
+    third = asyncio.create_task(run(wire, cog))
+    await asyncio.sleep(0.3)
+    world.gate.set()
+    await asyncio.gather(second, third)
+    wire.patient = True
+    await wire.settle()
+    assert len(live(wire)) == 1
+
+
+async def test_many_commands_while_a_save_runs_leave_the_newest_panel(wire, cog, world):
+    world.frames("Stars.png")
+    world.cosmetics = {"frames": ["Stars.png"]}
+    first = await run(wire, cog)
+    await pick(wire, first, "Choose a frame", "Stars")
+    world.gate = asyncio.Event()
+    wire.patient = False
+    await wire.press(first, "Save")
+    waiting = []
+    for _ in range(5):
+        waiting.append(asyncio.create_task(run(wire, cog)))
+        await asyncio.sleep(0.02)
+    world.gate.set()
+    await asyncio.gather(*waiting)
+    wire.patient = True
+    await wire.settle()
+    assert len(live(wire)) == 1 and labels(wire, first) == []
+    assert list(cog.panels.values()) == [cog.panels[USER]]
+    assert [call[0] for call in world.calls] == ["cosmetics", "quest"]
+    closed = [key for key in wire.messages if texts(wire, key) == [customize.MOVED]]
+    assert len(closed) + len(said(wire)) == 4
+
+
+async def test_a_panel_replaced_while_it_is_sent_shows_no_controls(
+    wire, cog, world, monkeypatch
+):
+    opened, draw = [], world.createProfileCard
+
+    async def overtaken(*args, **looks):
+        if not opened:
+            opened.append(None)
+            opened[0] = await run(wire, cog)
+        return await draw(*args, **looks)
+
+    monkeypatch.setattr(customize, "createProfileCard", overtaken)
+    await run(wire, cog)
+    assert live(wire) == [opened[0]] and said(wire)[-1] == customize.REPLACED
+    assert cog.panels[USER].owner_id == USER and len(cog.panels) == 1
+
+
+async def test_a_panel_that_could_not_be_sent_does_not_stay_tracked(
+    wire, cog, world, monkeypatch
+):
+    """Discord refuses the panel message: the panel and its waiting upload are dropped."""
+    send = discord.Webhook.send
+
+    async def refused(self, *args, **kwargs):
+        if kwargs.get("view") is not None:
+            response = type("R", (), {"status": 500, "reason": "no"})()
+            raise discord.HTTPException(response, "no")
+        return await send(self, *args, **kwargs)
+
+    monkeypatch.setattr(discord.Webhook, "send", refused)
+    with pytest.raises(discord.HTTPException):
+        await run(wire, cog, background=plain(RED))
+    waiting = [
+        name for name in os.listdir(customize.INVENTORY_BG_PATH) if "temp" in name
+    ]
+    assert cog.panels == {} and waiting == []

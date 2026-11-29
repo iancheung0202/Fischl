@@ -1,5 +1,10 @@
+"""Buying from the server shop: the one purchase path that /buy and the Buy buttons of /shop both go through."""
+
 import asyncio
+import contextlib
+import dataclasses
 import datetime
+import logging
 import time
 
 import discord
@@ -8,11 +13,9 @@ from discord.ext import commands
 
 from commands.Events.config import (
     BALANCE_COMMAND,
-    CONFUSED_EMOTE,
     CURRENCY_INFO,
     HAPPY_EMOTE,
     HMM_EMOTE,
-    LOADING_EMOTE,
     MORA_TO_XP_RATIO,
     NO_STOCK_EMOTE,
     SHRUG_EMOTE,
@@ -20,33 +23,60 @@ from commands.Events.config import (
     THINK_EMOTE,
 )
 from commands.Events.helperFunctions import (
+    DRAFT,
     TierRewardsView,
-    add_inventory_item,
     apply_discount,
-    get_global_sigils_balance,
-    get_guild_mora,
+    balance,
     get_shop_discount,
     get_shop_item_by_name,
     get_shop_items,
-    get_sigils_balance,
-    get_total_mora,
     get_user_inventory,
     process_pending_stock_edits,
-    subtract_global_mora,
-    subtract_global_sigils,
-    subtract_guild_sigils,
-    subtractGuildMora,
-    update_shop_item_stock_by_name,
+    sell_shop_item,
 )
 from utils.commands import SlashCommand
-from utils.replies import NOT_YOURS, failed
+from utils.replies import CANCELLED, NO, SUPPORT, YES, Confirm, failed, say
 
 XIANYUN = 1344543366372655164
 REBUY_WAIT = 60 * 60 * 24 * 45
 LIMITED_WORDS = ("welkin", "pass", "voucher", "nitro")
 EXPIRES_AFTER = 15 * 60 - 30
+# How many seconds Discord gets to give a role before the sale is undone.
+ROLE_WAIT = 15
+ROLE_SALES = 4
+# The largest cost the inventory keeps.
+LARGEST = 2**31 - 1
+# What stands in the way of a purchase, in the order it is checked.
+HELD, BROKEN, SOLD, SHORT, OWNED = "held", "broken", "sold", "short", "owned"
 
-global_purchase_queue = asyncio.Queue()
+NOT_CHARGED = (
+    f"{NO} Something went wrong on our side, so your purchase didn't go through and "
+    f"you were not charged. Please try again; if it keeps happening, tell us in the [support server]({SUPPORT})."
+)
+UNPOSTED = f"{YES} Your purchase went through. I couldn't post the receipt in this channel, so here it is."
+log = logging.getLogger("fischl")
+
+
+@dataclasses.dataclass
+class Offer:
+    """A purchase that can go ahead: the item, what this member pays for it and what they have."""
+
+    item: list
+    cost: int
+    currency: str
+    funds: int
+    discount: int
+    role: discord.Role = None
+
+
+@dataclasses.dataclass
+class Outcome:
+    """How a purchase ended: the embed to show, and the Earned Tiers view when it went through."""
+
+    embed: discord.Embed
+    bought: bool = False
+    view: discord.ui.View = None
+    timestamp: int = None
 
 
 def get_currency_display(currency_type: str) -> str:
@@ -69,23 +99,64 @@ def format_discounted_price(
 
 def mention(name: str) -> str:
     """Writes an item as a role mention when its name is a role ID."""
-    return f"<@&{name}>" if name.isdigit() else name
+    return f"<@&{name}>" if str(name).isdigit() else str(name)
 
 
-async def purchase_worker():
-    """Handles queued purchases one at a time."""
-    while True:
-        interaction, future, process_func = await global_purchase_queue.get()
-        try:
-            await process_func(interaction)
-            if not future.done():
-                future.set_result(None)
-        except Exception as e:
-            print(f"Error in purchase worker: {e}")
-            if not future.done():
-                future.set_exception(e)
-        finally:
-            global_purchase_queue.task_done()
+def is_draft(item) -> bool:
+    """Says whether an item is an unnamed leftover of the old editor."""
+    return str(item[0]).startswith(DRAFT)
+
+
+def currency_of(item) -> str:
+    """Gives the currency an item is paid in."""
+    return item[5] if len(item) > 5 else "guild_mora"
+
+
+def role_of(guild, name):
+    """Gives the role an item stands for, or None when it is a title or the role is gone."""
+    return guild.get_role(int(name)) if str(name).isdigit() else None
+
+
+def cost_of(item):
+    """Gives an item's cost before any discount, or None when it is no number the inventory can keep."""
+    try:
+        cost = int(item[2])
+    except (TypeError, ValueError):
+        return None
+    return cost if 0 <= cost <= LARGEST else None
+
+
+def read_item(item):
+    """Gives a stored item with a missing stock read as unlimited; None stays None."""
+    if item is not None and len(item) > 4 and item[4] is None:
+        item[4] = -1
+    return item
+
+
+def purchase_lock(bot, guild_id: int) -> asyncio.Lock:
+    """Gives the lock every purchase in one server is made under; the locks are kept on the bot so every file sees the same ones."""
+    locks = vars(bot).setdefault("purchase_locks", {})
+    return locks.setdefault(guild_id, asyncio.Lock())
+
+
+def role_slots(bot) -> asyncio.Semaphore:
+    """Gives the limit on role sales made at once in the whole bot; each holds a database connection while Discord answers, and the rest of the pool stays free for everything else."""
+    return vars(bot).setdefault("role_slots", asyncio.Semaphore(ROLE_SALES))
+
+
+def blocker(item, role, member, owned, funds: int, cost):
+    """Gives what stops this member from buying the item (HELD, BROKEN, SOLD, SHORT or OWNED), or None; `cost` is None for a price that cannot be charged."""
+    if role is not None and role in member.roles:
+        return HELD
+    if cost is None or (role is None and str(item[0]).isdigit()):
+        return BROKEN
+    if len(item) > 4 and item[4] == 0:
+        return SOLD
+    if funds < cost:
+        return SHORT
+    if item[0] in owned and not (len(item) > 3 and item[3]):
+        return OWNED
+    return None
 
 
 async def purchase_autocomplete(
@@ -96,6 +167,8 @@ async def purchase_autocomplete(
     choices = []
     for reward in await get_shop_items(interaction.client.pool, interaction.guild.id):
         name = str(reward[0])
+        if is_draft(reward):
+            continue
         role = interaction.guild.get_role(int(name)) if name.isdigit() else None
         if name.isdigit():
             display_name = f"Role: {role.name}" if role else "Unknown Role"
@@ -113,38 +186,43 @@ async def purchase_autocomplete(
     return choices[:25]
 
 
-async def check_balance(pool, uid, gid, amount, currency_type):
-    """Says whether the member can pay `amount` in the given currency."""
-    if currency_type == "guild_mora":
-        return await get_guild_mora(pool, uid, gid) >= amount
-    if currency_type == "global_mora":
-        return await get_total_mora(pool, uid) >= amount
-    if currency_type == "guild_sigils":
-        return await get_sigils_balance(pool, uid, gid) >= amount
-    if currency_type == "global_sigils":
-        return await get_global_sigils_balance(pool, uid) >= amount
-    return False
+async def funds_of(pool, uid, gid, currency_type) -> int:
+    """Gives how much of a currency the member has; less than nothing for a currency that does not exist."""
+    if currency_type not in CURRENCY_INFO:
+        return -1
+    return await balance(pool, currency_type, uid, gid)
 
 
-async def deduct_balance(pool, uid, gid, channel_id, amount, currency_type):
-    """Takes `amount` of the given currency from the member."""
-    if currency_type == "guild_mora":
-        return await subtractGuildMora(pool, uid, amount, channel_id, gid) is not False
-    if currency_type == "global_mora":
-        return await subtract_global_mora(pool, uid, amount, channel_id, gid)
-    if currency_type == "guild_sigils":
-        return await subtract_guild_sigils(pool, uid, gid, amount)
-    if currency_type == "global_sigils":
-        return await subtract_global_sigils(pool, uid, gid, amount)
-    return False
-
-
-async def refuse(interaction, title, description):
-    """Replaces the purchase message with a red notice."""
-    embed = discord.Embed(
-        title=title, description=description, color=discord.Color.red()
+def refusal(title, description) -> Outcome:
+    """Gives the red notice that a purchase did not happen."""
+    return Outcome(
+        discord.Embed(title=title, description=description, color=discord.Color.red())
     )
-    await interaction.edit_original_response(embed=embed, view=None)
+
+
+def not_found(name) -> Outcome:
+    """Gives the notice that the shop has no such item."""
+    return refusal(
+        "Item Not Found",
+        f"**{mention(name)}** isn't in this server's shop. Open {SlashCommand('shop')} to see what is.",
+    )
+
+
+def sold_out(name) -> Outcome:
+    """Gives the notice that none is left."""
+    return refusal(
+        f"{NO_STOCK_EMOTE} Out of Stock",
+        f"**{mention(name)}** is out of stock. Ask an admin to restock it.",
+    )
+
+
+def short(name, currency_type) -> Outcome:
+    """Gives the notice that the member cannot pay."""
+    currency_display = get_currency_display(currency_type)
+    return refusal(
+        f"{SHRUG_EMOTE} Not Enough {currency_display}",
+        f"You don't have enough {currency_display} for **{mention(name)}**. Check your balance with {SlashCommand(BALANCE_COMMAND)}.",
+    )
 
 
 async def next_rebuy_time(interaction, name):
@@ -168,14 +246,90 @@ async def next_rebuy_time(interaction, name):
     return None
 
 
-async def lower_stock(interaction, name):
-    """Takes one off the item's stock when it has a limited stock left."""
-    items = await get_shop_items(interaction.client.pool, interaction.guild.id)
-    item = next((it for it in items if it[0] == name), None)
-    if item and len(item) > 4 and item[4] > 0:
-        await update_shop_item_stock_by_name(
-            interaction.client.pool, interaction.guild.id, name, item[4] - 1
+async def give_role(member, role) -> bool:
+    """Gives the member a role; False when Discord refuses."""
+    try:
+        await member.add_roles(role)
+    except discord.HTTPException:
+        return False
+    return True
+
+
+def no_role(role) -> Outcome:
+    """Gives the notice that the role could not be given, so nothing was charged."""
+    return refusal(
+        "Role Not Given",
+        f"I couldn't give you the {role.mention} role, so you were not charged. Ask an admin to move my role above it.",
+    )
+
+
+def unsold(problem, name, currency_type, role) -> Outcome:
+    """Gives the notice for a sale the database or Discord turned down; nothing was charged."""
+    if problem == "role":
+        return no_role(role)
+    if problem == "sold":
+        return sold_out(name)
+    if problem == "short":
+        return short(name, currency_type)
+    return not_found(name)
+
+
+async def review(interaction, name, buyer=None):
+    """Checks a purchase against the shop, the member's roles, items and balance; gives (Offer, None) or (None, the refusal). `buyer` is the member as Discord has them now, when their roles were read again."""
+    pool, guild = interaction.client.pool, interaction.guild
+    user = buyer or interaction.user
+    if guild.id == XIANYUN:
+        again = await next_rebuy_time(interaction, name)
+        if again is not None:
+            return None, refusal(
+                "<:keksweat:1381225834110652497> Miss Xianyun wants to give someone else a chance!",
+                f"You bought **{name}** recently. You can buy it again <t:{again}:R>.",
+            )
+
+    role = role_of(guild, name)
+    item = read_item(await get_shop_item_by_name(pool, guild.id, name))
+    held = role is not None and role in user.roles
+    if not held and (item is None or is_draft(item)):
+        return None, not_found(name)
+    if held:
+        return None, refusal(
+            f"{HMM_EMOTE} Already Owned",
+            f"You already have the {role.mention} role. Unlike some titles, a role can only be bought **once**.",
         )
+
+    if role is None and str(name).isdigit():
+        return None, refusal(
+            "Item Not Available",
+            f"The role this item gives no longer exists, so it can't be bought. Ask an admin to fix it in {SlashCommand('shop')}.",
+        )
+    if cost_of(item) is None:
+        return None, refusal(
+            "Item Not Available",
+            f"**{mention(name)}** has a price I can't charge, so it can't be bought. Ask an admin to change its cost in {SlashCommand('shop')}.",
+        )
+    currency_type = currency_of(item)
+    discount = await get_shop_discount(pool, guild.id, user.id)
+    cost = apply_discount(cost_of(item), discount)
+    funds = await funds_of(pool, user.id, guild.id, currency_type)
+    owned = {row[0] for row in await get_user_inventory(pool, user.id, guild.id)}
+    stopped = blocker(item, role, user, owned, funds, cost)
+    if stopped == SOLD:
+        return None, sold_out(name)
+    if stopped == SHORT:
+        return None, short(name, currency_type)
+    if stopped == OWNED and role is None:
+        return None, refusal(
+            f"{HMM_EMOTE} Already Owned",
+            f"You already own **{mention(name)}**, and this title can only be bought once. If you think this is a mistake, contact a server admin.",
+        )
+    if stopped == OWNED:
+        if not await give_role(user, role):
+            return None, no_role(role)
+        return None, refusal(
+            f"{HMM_EMOTE} Already Owned",
+            f"You already bought {role.mention}, so I gave you the role back at no cost.",
+        )
+    return Offer(item, cost, currency_type, funds, discount, role), None
 
 
 async def save_link(interaction, link, name, timestamp):
@@ -190,15 +344,12 @@ async def save_link(interaction, link, name, timestamp):
                 name,
                 timestamp,
             )
-        print(
-            f"Logged purchase link to minigame_inventory for user {interaction.user.id} in guild {interaction.guild.id}"
-        )
-    except Exception as e:
-        print(f"Error logging purchase link: {e}")
+    except Exception as error:
+        log.error("Could not save the link of a purchase", exc_info=error)
 
 
-async def reward_purchase(interaction, embed, xp):
-    """Counts the purchase for quests, pays its XP and shows the result."""
+async def reward_purchase(interaction, xp):
+    """Counts the purchase for quests and pays its XP; gives the view that shows the tiers it earned."""
     from commands.Events.games.common import add_xp
     from commands.Events.quests import update_quest
     from commands.Events.trackData import check_tier_rewards
@@ -213,7 +364,6 @@ async def reward_purchase(interaction, embed, xp):
     _, old_xp, new_xp = await add_xp(
         interaction.user.id, interaction.guild.id, xp, interaction.client
     )
-    print(f"Added {xp} XP from purchase.")
     free_embed, elite_embed = await check_tier_rewards(
         guild_id=interaction.guild.id,
         user_id=interaction.user.id,
@@ -223,233 +373,195 @@ async def reward_purchase(interaction, embed, xp):
         client=interaction.client,
         pool=interaction.client.pool,
     )
-    await interaction.edit_original_response(
-        embed=embed, view=TierRewardsView(free_embed, elite_embed)
+    return TierRewardsView(free_embed, elite_embed)
+
+
+def receipt(user, name, cost, currency_type, xp) -> discord.Embed:
+    """Gives the public notice of a finished purchase."""
+    embed = discord.Embed(
+        title=f"{HAPPY_EMOTE} Purchase Complete",
+        description=f"Bought **{mention(name)}** for {get_currency_display(currency_type)} **{cost:,}**.",
+        color=discord.Color.green(),
+    )
+    if xp is not None:
+        embed.description += f"\n-# Earned `{xp:,}` XP from this purchase."
+    embed.set_author(name=user.display_name, icon_url=user.display_avatar.url)
+    return embed
+
+
+async def take_back(user, role) -> None:
+    """Removes the role of a sale that was not paid; one that stays is logged so it can be removed by hand."""
+    try:
+        await asyncio.wait_for(user.remove_roles(role), ROLE_WAIT)
+    except BaseException as error:
+        log.exception("Unpaid role %s stayed with member %s", role.id, user.id)
+        if not isinstance(error, Exception):
+            raise
+
+
+async def purchase(interaction, name) -> Outcome:
+    """Checks the purchase again against the roles the member has now, then gives the role and writes the payment, the item and the stock in one transaction; a sale that fails takes the role back. Call it under `purchase_lock`."""
+    pool, user, guild = interaction.client.pool, interaction.user, interaction.guild
+    age = datetime.datetime.now(datetime.timezone.utc) - interaction.created_at
+    if age.total_seconds() > EXPIRES_AFTER:
+        return refusal(
+            "Purchase Expired",
+            "Your purchase request timed out, so you were not charged. Please try again.",
+        )
+    await process_pending_stock_edits(pool, guild.id)
+    if role_of(guild, name) is not None:
+        user = await asyncio.wait_for(guild.fetch_member(user.id), ROLE_WAIT)
+    offer, refused = await review(interaction, name, user)
+    if refused:
+        return refused
+    item, cost, role = offer.item, offer.cost, offer.role
+
+    given = []
+
+    async def grant():
+        given.append(role)
+        return await asyncio.wait_for(give_role(user, role), ROLE_WAIT)
+
+    timestamp = int(time.mktime(datetime.datetime.now().timetuple()))
+    slots = contextlib.nullcontext()
+    if role is not None:
+        slots = role_slots(interaction.client)
+    try:
+        async with slots:
+            timestamp, problem = await sell_shop_item(
+                pool,
+                user.id,
+                guild.id,
+                interaction.channel.id,
+                item[0],
+                item[1],
+                cost,
+                offer.currency,
+                timestamp,
+                grant if role is not None else None,
+            )
+    except BaseException:
+        if given:
+            await take_back(user, role)
+        raise
+    if problem:
+        if given and problem != "role":
+            await take_back(user, role)
+        return unsold(problem, name, offer.currency, role)
+
+    mora = offer.currency in ("guild_mora", "global_mora")
+    ratio = MORA_TO_XP_RATIO if mora else SIGILS_TO_XP_RATIO
+    xp, view = int(cost * ratio), None
+    try:
+        view = await reward_purchase(interaction, xp)
+    except Exception as error:
+        log.error("A purchase was paid but its XP was not", exc_info=error)
+        xp = None
+    return Outcome(receipt(user, name, cost, offer.currency, xp), True, view, timestamp)
+
+
+def question(offer: Offer) -> discord.Embed:
+    """Gives the one question asked before a purchase."""
+    name = offer.item[0]
+    price = format_discounted_price(
+        int(offer.item[2]), offer.cost, offer.discount, offer.currency
+    )
+    left = f"{get_currency_display(offer.currency)} **{offer.funds - offer.cost:,}**"
+    return discord.Embed(
+        title=f"{THINK_EMOTE} Confirm Purchase",
+        description=(
+            f"Do you want to buy **{mention(name)}** for {price}?\n"
+            f"You will have {left} left.\n"
+            "-# A purchase can't be undone."
+        ),
+        color=discord.Color.gold(),
     )
 
 
-class ConfirmPurchaseView(discord.ui.View):
-    def __init__(self, itemName="", allowed_user_id: int = None):
-        self.itemName = itemName
-        self.allowed_user_id = allowed_user_id
-        super().__init__(timeout=30)
-
-    async def on_timeout(self):
-        """Greys out the buttons if the purchase was never confirmed."""
-        try:
-            current_message = await self.message.channel.fetch_message(self.message.id)
-            current_embed = current_message.embeds[0]
-            if "Confirm Purchase" not in current_embed.title:
-                return
-            for item in self.children:
-                if isinstance(item, discord.ui.Button):
-                    item.disabled = True
-            embed = current_embed.copy()
-            embed.set_footer(text="Purchase cancelled, the buttons timed out.")
-            await current_message.edit(embed=embed, view=self)
-        except (discord.NotFound, IndexError, AttributeError):
-            pass
-
-    async def process_purchase(self, interaction):
-        """Checks the purchase, then gives the item and takes the payment."""
-        pool, user, guild = interaction.client.pool, interaction.user, interaction.guild
-        age = datetime.datetime.now(datetime.timezone.utc) - interaction.created_at
-        if age.total_seconds() > EXPIRES_AFTER:
-            embed = discord.Embed(
-                title="Purchase Expired",
-                description="Your purchase request timed out. Please try again.",
-                color=discord.Color.red(),
-            )
-            return await interaction.edit_original_response(embed=embed)
-
-        processed = await process_pending_stock_edits(pool, guild.id)
-        if processed > 0:
-            print(f"Processed {processed} scheduled stock updates for guild {guild.id}")
-            await asyncio.sleep(1)
-
-        name = self.itemName
-        if guild.id == XIANYUN:
-            again = await next_rebuy_time(interaction, name)
-            if again is not None:
-                return await refuse(
-                    interaction,
-                    "<:keksweat:1381225834110652497> Miss Xianyun wants to give someone else a chance!",
-                    f"You bought **{name}** recently. You can buy it again <t:{again}:R>.",
-                )
-
-        try:
-            role = guild.get_role(int(name))
-        except Exception:
-            role = None
-        if role is not None and role in user.roles:
-            return await refuse(
-                interaction,
-                f"{HMM_EMOTE} Already Owned",
-                f"You already have the {role.mention} role. Unlike some titles, a role can only be bought **once**.",
-            )
-
-        item = await get_shop_item_by_name(pool, guild.id, name)
-        if item is None:
-            return await refuse(
-                interaction,
-                "Item Not Found",
-                "This item is no longer in the shop.",
-            )
-
-        currency_type = item[5] if len(item) > 5 else "guild_mora"
-        cost = apply_discount(
-            int(item[2]), await get_shop_discount(pool, guild.id, user.id)
-        )
-        currency_display = get_currency_display(currency_type)
-
-        if len(item) > 4 and item[4] == 0:
-            return await refuse(
-                interaction,
-                f"{NO_STOCK_EMOTE} Out of Stock",
-                f"**{mention(name)}** is out of stock. Ask an admin to restock it.",
-            )
-
-        if not await check_balance(pool, user.id, guild.id, cost, currency_type):
-            return await refuse(
-                interaction,
-                f"{SHRUG_EMOTE} Not Enough {currency_display}",
-                f"You don't have enough {currency_display} for **{mention(name)}**. Check your balance with {SlashCommand(BALANCE_COMMAND)}.",
-            )
-
-        if role is not None:
-            await user.add_roles(role)
-
-        inventory = await get_user_inventory(pool, user.id, guild.id)
-        if any(owned[0] == name for owned in inventory) and not (
-            len(item) > 3 and item[3]
-        ):
-            return await refuse(
-                interaction,
-                f"{HMM_EMOTE} Already Owned",
-                f"You already own **{mention(name)}**, and this title can only be bought once. If you think this is a mistake, contact a server admin.",
-            )
-
-        timestamp = int(time.mktime(datetime.datetime.now().timetuple()))
-        timestamp = await add_inventory_item(
-            pool, user.id, guild.id, item[0], item[1], cost, timestamp, pinned=False
-        )
-        await deduct_balance(
-            pool, user.id, guild.id, interaction.channel.id, cost, currency_type
-        )
-
-        if currency_type in ("guild_mora", "global_mora"):
-            xp = int(cost * MORA_TO_XP_RATIO)
-        else:
-            xp = int(cost * SIGILS_TO_XP_RATIO)
-        embed = discord.Embed(
-            title=f"{HAPPY_EMOTE} Purchase Complete",
-            description=(
-                f"Congratulations! You paid {currency_display} **{cost:,}** and now own **{mention(name)}**."
-                f"\n> {CONFUSED_EMOTE} You also earned **`{xp:,}` XP** from this purchase!"
-            ),
-            color=discord.Color.green(),
-        )
-        await reward_purchase(interaction, embed, xp)
-        await lower_stock(interaction, name)
-        link = (await interaction.original_response()).jump_url
-        print(
-            f"{user.name} ({user.id}) have paid {cost:,} {currency_type} and now own {mention(name)} in {guild.name} ({guild.id}) → {link}"
-        )
-        await save_link(interaction, link, name, timestamp)
-
-    @discord.ui.button(label="Buy Item", style=discord.ButtonStyle.green)
-    async def purchaseItem(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ):
-        if interaction.user.id != self.allowed_user_id:
-            await interaction.response.send_message(NOT_YOURS, ephemeral=True)
-            return
-
-        try:
-            await interaction.response.defer()
-        except discord.NotFound:
-            return
-        await interaction.edit_original_response(view=None)
-
-        if global_purchase_queue.qsize() > 0:
-            embed = discord.Embed(
-                title="Purchase Queued",
-                description=f"Your purchase is in the queue. Please wait while I check it {LOADING_EMOTE}",
-                color=discord.Color.orange(),
-            )
-        else:
-            embed = discord.Embed(
-                title="Processing Purchase",
-                description=f"Checking your purchase {LOADING_EMOTE}",
-                color=discord.Color.gold(),
-            )
-        await interaction.edit_original_response(embed=embed)
-
-        future = asyncio.get_running_loop().create_future()
-        await global_purchase_queue.put((interaction, future, self.process_purchase))
-        await future
-
-    @discord.ui.button(
-        label="Cancel", style=discord.ButtonStyle.grey, custom_id="cancelbuy"
+async def ask(interaction, offer: Offer):
+    """Asks the member privately to confirm; gives the press on Buy Item, or None when they backed out."""
+    view = Confirm(interaction.user.id, "Buy Item")
+    view.yes.style = discord.ButtonStyle.success
+    asked = await interaction.followup.send(
+        embed=question(offer), view=view, ephemeral=True, wait=True
     )
-    async def cancelItem(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ):
-        if interaction.user.id != self.allowed_user_id:
-            await interaction.response.send_message(NOT_YOURS, ephemeral=True)
-            return
-        await interaction.message.delete()
+    await view.wait()
+    if view.confirmed:
+        return view.interaction
+    with contextlib.suppress(discord.HTTPException):
+        if view.interaction:
+            await view.interaction.response.edit_message(
+                content=CANCELLED, embed=None, view=None
+            )
+        else:
+            await asked.edit(content=CANCELLED, embed=None, view=None)
+    return None
+
+
+async def announce(press, name, outcome: Outcome) -> None:
+    """Posts the receipt where everyone sees it and keeps its link with the item, then removes the question; a receipt that cannot be posted is shown to the buyer alone."""
+    options = {} if outcome.view is None else {"view": outcome.view}
+    try:
+        sent = await press.followup.send(embed=outcome.embed, wait=True, **options)
+    except Exception as error:
+        log.error("Could not post the receipt of a purchase", exc_info=error)
+        with contextlib.suppress(discord.HTTPException):
+            await press.edit_original_response(
+                content=UNPOSTED, embed=outcome.embed, view=None
+            )
+        return
+    with contextlib.suppress(discord.HTTPException):
+        await press.delete_original_response()
+    user, guild = press.user, press.guild
+    print(
+        f"{user.name} ({user.id}) bought {mention(name)} in {guild.name} ({guild.id}) → {sent.jump_url}"
+    )
+    await save_link(press, sent.jump_url, name, outcome.timestamp)
+
+
+async def checkout(interaction, name) -> bool:
+    """Runs a whole purchase on an acknowledged interaction: one question, the purchase, one result; True when the item was bought."""
+    offer, refused = await review(interaction, name)
+    if refused:
+        await say(interaction, embed=refused.embed)
+        return False
+    press = await ask(interaction, offer)
+    if press is None:
+        return False
+    await press.response.edit_message(view=None)
+    try:
+        async with purchase_lock(interaction.client, interaction.guild.id):
+            outcome = await purchase(press, name)
+    except Exception as error:
+        log.error("A purchase failed", exc_info=error)
+        with contextlib.suppress(discord.HTTPException):
+            await press.edit_original_response(
+                content=NOT_CHARGED, embed=None, view=None
+            )
+        return False
+    if outcome.bought:
+        try:
+            await announce(press, name, outcome)
+        except Exception as error:
+            log.error("A purchase was made but not announced", exc_info=error)
+    else:
+        await press.edit_original_response(embed=outcome.embed, view=None)
+    return outcome.bought
 
 
 class Buy(commands.Cog):
+    """The /buy command."""
+
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
-        self.worker_task = None
-
-    async def cog_load(self):
-        self.worker_task = self.bot.loop.create_task(purchase_worker())
-
-    async def cog_unload(self):
-        if self.worker_task:
-            self.worker_task.cancel()
-            try:
-                await self.worker_task
-            except asyncio.CancelledError:
-                pass
 
     @app_commands.command(name="buy", description="Buy an item from the server shop")
     @app_commands.describe(item="The item you want to buy")
     @app_commands.autocomplete(item=purchase_autocomplete)
     @app_commands.checks.cooldown(1, 10.0, key=lambda interaction: interaction.user.id)
     async def buy(self, interaction: discord.Interaction, item: str) -> None:
-        await interaction.response.defer(thinking=True)
-
-        rewards = await get_shop_items(interaction.client.pool, interaction.guild.id)
-        found_item = next((reward for reward in rewards if reward[0] == item), None)
-        if found_item is None:
-            embed = discord.Embed(
-                title="Item Not Found",
-                description=f"**{item}** isn't in this server's shop. Pick an item from the list that appears as you type.",
-                color=discord.Color.red(),
-            )
-            await interaction.followup.send(embed=embed, ephemeral=True)
-            return
-
-        cost = int(found_item[2])
-        discount = await get_shop_discount(
-            interaction.client.pool, interaction.guild.id, interaction.user.id
-        )
-        price = format_discounted_price(
-            cost, apply_discount(cost, discount), discount, found_item[5]
-        )
-        embed = discord.Embed(
-            title=f"{THINK_EMOTE} Confirm Purchase",
-            description=f"Do you want to buy **{mention(item)}** for {price}?",
-            color=discord.Color.gold(),
-        )
-        embed.set_footer(text="These buttons time out in 30 seconds.")
-        view = ConfirmPurchaseView(item, interaction.user.id)
-        view.message = await interaction.followup.send(embed=embed, view=view)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await checkout(interaction, item)
 
     @buy.error
     async def buy_error(self, interaction: discord.Interaction, error):

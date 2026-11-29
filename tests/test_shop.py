@@ -1,33 +1,39 @@
+"""The /shop list with its Buy buttons, and the private panel admins edit the items in."""
+
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
+from discord.ui import Button, RoleSelect, Section, Select, TextDisplay
 
-from commands.Events import config, shop
+from commands.Events import buy, config, shop
+from shared.Utility import panels, pickers
+from shared.Utility import replies as shared_replies
+from shared.Utility import times
+from tests.pressing import AMY, BEN, GUILD, control, press, typed, use
 from utils import replies
+from utils.pagination import NEXT_EMOJI, PREV_EMOJI, SUPER_NEXT_EMOJI, SUPER_PREV_EMOJI
 
-GUILD = 10
 INFO = config.CURRENCY_INFO
 MORA = INFO["guild_mora"]["emoji"]
-NO = config.NO_EMOTE
-REPLY = config.REPLY_EMOTE
-HEAD = (
-    f"{REPLY} *To check your balances and inventory, use `/mora`.*\n"
-    f"{REPLY} *To buy an item, use `/buy`.*\n"
-    f"{REPLY} *A 🔄 means the item can be bought more than once.*\n"
-)
+SIGILS = INFO["guild_sigils"]["emoji"]
+NO, YES = replies.NO, replies.YES
 PLACES = {"name": 0, "description": 1, "multiple": 3, "currency_type": 5}
+KNIGHT = MagicMock(id=500, mention="<@&500>")
+KNIGHT.name = "Knight"
 
 
 class Store:
-    """Stands in for the stored rewards; `calls` lists every write that was asked for."""
+    """Stands in for the stored items and what a member has; `calls` lists every write that was asked for."""
 
     def __init__(self):
         self.rows = []
         self.calls = []
-        self.due = 0
-        self.reads = 0
+        self.balances = {"guild_mora": 1000}
+        self.inventory = []
+        self.discount = None
 
     def add(self, name, description="perk", cost=100, multiple=False, stock=-1, **more):
         currency = more.get("currency", "guild_mora")
@@ -39,7 +45,6 @@ class Store:
         return next((row for row in self.rows if str(row[0]) == name), None)
 
     async def get_shop_items(self, pool, gid):
-        self.reads += 1
         return [list(row) for row in self.rows]
 
     async def get_shop_item_by_name(self, pool, gid, name):
@@ -47,728 +52,975 @@ class Store:
         return list(row) if row else None
 
     async def add_shop_item(self, pool, gid, *values):
-        self.calls.append(("add", pool, gid, *values))
-        self.rows.append([*values, None, None])
+        self.calls.append(("add", gid, *values))
+        self.rows.append([*values, "guild_mora", None, None][:8])
 
     async def update_shop_item_field(self, pool, gid, name, field, value):
-        self.calls.append(("field", pool, gid, name, field, value))
-        if self.row(name):
-            self.row(name)[PLACES[field]] = value
+        self.calls.append(("field", gid, name, field, value))
+        self.row(name)[PLACES[field]] = value
 
     async def update_shop_item_cost(self, pool, gid, name, value):
-        self.calls.append(("cost", pool, gid, name, value))
+        self.calls.append(("cost", gid, name, value))
         self.row(name)[2] = value
 
     async def update_shop_item_stock_by_name(self, pool, gid, name, value):
-        self.calls.append(("stock", pool, gid, name, value))
+        self.calls.append(("stock", gid, name, value))
         self.row(name)[4] = value
 
     async def add_pending_edit(self, pool, gid, name, change, when):
-        self.calls.append(("pending", pool, gid, name, change, when))
+        self.calls.append(("pending", gid, name, change, when))
         self.row(name)[6:8] = [change, when]
 
     async def remove_shop_item_by_name(self, pool, gid, name):
-        self.calls.append(("remove", pool, gid, name))
+        self.calls.append(("remove", gid, name))
         self.rows = [row for row in self.rows if str(row[0]) != name]
 
     async def process_pending_stock_edits(self, pool, gid):
-        self.calls.append(("process", pool, gid))
-        return self.due
+        self.calls.append(("process", gid))
+        return 0
+
+    async def balance(self, pool, currency, uid, gid):
+        return self.balances.get(currency, 0)
+
+    async def get_user_inventory(self, pool, uid, gid):
+        return [(title, "", 0, gid, 1, False, None) for title in self.inventory]
+
+    async def progression(self, pool, gid, uid, columns):
+        assert columns == "shop_discount"
+        return None if self.discount is None else {"shop_discount": self.discount}
+
+    def wrote(self):
+        return [call for call in self.calls if call[0] != "process"]
 
 
 @pytest.fixture
-def store(monkeypatch):
+async def store(monkeypatch):
     store = Store()
     for name in dir(Store):
         if not name.startswith("_") and hasattr(shop, name):
             monkeypatch.setattr(shop, name, getattr(store, name))
-    monkeypatch.setattr(shop.time, "time", lambda: 1234.5)
-    return store
+    opened = []
+    original = panels.Panel.__init__
+
+    def remember(self, interaction):
+        original(self, interaction)
+        opened.append(self)
+
+    monkeypatch.setattr(panels.Panel, "__init__", remember)
+    yield store
+    for panel in opened:
+        panel.retire()
 
 
-AUTHOR = SimpleNamespace(id=20, guild_permissions=SimpleNamespace(administrator=True))
-ROLE = SimpleNamespace(id=500, name="Knight", mention="<@&500>")
+def member(user=AMY, admin=False, roles=()):
+    """A press or command by a member of a server that has the Knight role."""
+    it = press(user)
+    it.user = MagicMock(id=user, roles=list(roles), mention=f"<@{user}>")
+    it.user.guild_permissions.administrator = admin
+    it.guild.name = "Mondstadt"
+    it.guild.get_role = lambda role_id: KNIGHT if role_id == 500 else None
+    it.client = SimpleNamespace(pool="pool")
+    return it
 
 
-def press(user=AUTHOR, admin=True):
-    """Gives an interaction from a member of a server that has one role."""
-    interaction = MagicMock()
-    interaction.guild.id = GUILD
-    interaction.guild.name = "Mondstadt"
-    interaction.guild.get_role = lambda role_id: ROLE if role_id == 500 else None
-    interaction.client.pool = "pool"
-    interaction.user = user
-    user.guild_permissions.administrator = admin
-    interaction.response.send_message = AsyncMock()
-    interaction.response.edit_message = AsyncMock(return_value="message")
-    interaction.response.send_modal = AsyncMock()
-    interaction.response.defer = AsyncMock()
-    interaction.followup.send = AsyncMock(return_value="message")
-    interaction.message.edit = AsyncMock()
-    return interaction
-
-
-async def opened(store, admin=True):
-    """Runs /shop; gives the interaction, the embed and the view."""
-    interaction = press(admin=admin)
+async def opened(store, **who):
+    """Runs /shop; gives the view and the interaction."""
+    it = member(**who)
     cog = shop.Shop(MagicMock())
-    await cog.shop.callback(cog, interaction)
-    sent = interaction.followup.send.await_args.kwargs
-    return interaction, sent["embed"], sent["view"]
+    await cog.shop.callback(cog, it)
+    return it.followup.send.await_args.kwargs["view"], it
 
 
-def child(view, kind):
-    return next(item for item in view.children if isinstance(item, kind))
+def texts(view) -> list:
+    return [i.content for i in view.walk_children() if isinstance(i, TextDisplay)]
 
 
-def button(view, label):
-    return next(item for item in view.children if getattr(item, "label", "") == label)
+def controls(view) -> list:
+    return [i for i in view.walk_children() if hasattr(i, "disabled")]
 
 
-def labels(view):
+def labels(view) -> list:
+    """Gives the label of every button and the placeholder of every menu, top to bottom."""
     return [
-        getattr(item, "label", None) or getattr(item, "placeholder", None)
-        for item in view.children
+        getattr(one, "label", None) or getattr(one, "placeholder", None)
+        for one in controls(view)
     ]
 
 
-async def detail(store, name):
-    """Opens the screen of one reward; gives the interaction, the embed and the view."""
-    _, _, view = await opened(store)
-    select = child(view, shop.ShopItemSelect)
-    select._values = [name]
-    interaction = press()
-    await select.callback(interaction)
-    shown = interaction.response.edit_message.await_args.kwargs
-    return interaction, shown["embed"], shown["view"]
+def buttons(view) -> list:
+    """Gives the Buy buttons from top to bottom as (label, emoji, green, off)."""
+    return [
+        (
+            section.accessory.label,
+            section.accessory.emoji and str(section.accessory.emoji),
+            section.accessory.style is discord.ButtonStyle.success,
+            section.accessory.disabled,
+        )
+        for section in view.walk_children()
+        if isinstance(section, Section)
+    ]
 
 
-async def submit(store, name, field, text, when=None):
-    """Types `text` into the box of one field and sends it; gives the interaction."""
-    _, _, view = await detail(store, name)
-    opener = press()
-    await button(view, shop.FIELDS[field][0]).callback(opener)
-    modal = opener.response.send_modal.await_args.args[0]
-    modal.input._value = text
-    if when is not None:
-        modal.time_input._value = when
-    interaction = press()
-    await modal.on_submit(interaction)
-    return interaction
+def measured(view):
+    """Gives a drawn view's number of components and characters of text as Discord counts them."""
+    parts, text = 0, 0
+    waiting = list(view.to_components())
+    while waiting:
+        part = waiting.pop()
+        parts += 1
+        text += len(part.get("content", ""))
+        waiting += part.get("components", [])
+        waiting += [part["accessory"]] if "accessory" in part else []
+    return parts, text
 
 
-def refusal(interaction):
-    """Gives the text and title of the red embed the member was sent."""
-    call = interaction.response.send_message.await_args
-    embed = call.kwargs["embed"]
-    assert call.kwargs["ephemeral"] is True
-    assert embed.color == discord.Color.red()
-    return embed.description, embed.title
+def told(it) -> list:
+    """Gives the private sentences an interaction was answered with."""
+    return [call.args[0] for call in it.followup.send.await_args_list if call.args]
 
 
-# The small helpers
+async def pick(view, placeholder, value, it=None):
+    """Picks a value in a menu the way Discord sends it."""
+    it = it or member(view.owner_id)
+    menu = control(view, placeholder)
+    menu._values = [value]
+    await use(view, menu, it)
+    return it
+
+
+# Reading what admins type
 
 
 @pytest.mark.parametrize(
     "text, cost",
-    [("1500", 1500), ("1.5k", 1500), (" 2M ", 2_000_000), ("1b", 10**9), ("3t", 3 * 10**12), ("0.4", 0), ("-5", -5), ("1e3", 1000)],  # fmt: skip
+    [("1500", 1500), ("1.5k", 1500), (" 2M ", 2000000), ("1b", 10**9), ("0.5", 0)],
 )
 def test_a_cost_is_read_with_its_letter(text, cost):
     assert shop.parse_cost(text) == cost
 
 
-@pytest.mark.parametrize("text, error", [("", IndexError), (" ", IndexError), ("k", ValueError), ("abc", ValueError), ("inf", OverflowError)])  # fmt: skip
-def test_a_cost_that_cannot_be_read_raises(text, error):
-    with pytest.raises(error):
-        shop.parse_cost(text)
+@pytest.mark.parametrize(
+    "text", ["", "k", "abc", "0", "-5", "0.4", "nan", "1e999", "3b", "2147483648"]
+)
+def test_a_cost_that_cannot_be_kept_is_not_read(text):
+    assert shop.read_amount(text) is None
+
+
+def test_the_largest_cost_is_what_the_inventory_column_holds():
+    assert shop.read_amount("2147483647") == shop.LARGEST == 2**31 - 1
+    assert shop.read_amount("1t", 2**63 - 1) == 10**12
 
 
 def test_an_unknown_currency_shows_as_mora():
-    assert shop.get_currency_display("global_sigils") == INFO["global_sigils"]["emoji"]
     assert shop.get_currency_display("gems") == MORA
+    assert shop.get_currency_display("guild_sigils") == SIGILS
 
 
-def test_the_command_keeps_its_name_and_description():
+def test_long_text_is_cut_before_an_emoji_it_would_break():
+    assert shop.clip("short", 10) == "short"
+    assert shop.clip("x" * 20, 10) == "x" * 9 + "…"
+    assert shop.clip("abcdef <:MORA:1364030973611610205> tail", 12) == "abcdef…"
+
+
+def test_a_scheduled_change_is_put_in_words():
+    assert shop.change_words("+5") == "`5` more"
+    assert shop.change_words("- 1000") == "`1,000` fewer"
+    assert shop.change_words("20") == "set to `20`"
+    assert shop.change_words("soon") == "`soon`"
+
+
+def test_role_ids_are_told_from_titles():
+    assert shop.is_role(500) and shop.is_role("500") and not shop.is_role("Sword")
+
+
+# The command
+
+
+def test_the_command_keeps_its_name_and_has_no_options():
     command = shop.Shop.shop
     assert command.name == "shop"
-    assert command.description == "View the server shop (admins can edit it here too)"
+    assert command.description == "Browse the server shop and buy"
     assert command.parameters == []
 
 
-# The list
+async def test_the_shop_is_posted_for_everyone_and_pings_nobody(store):
+    store.add("Sword")
+    view, it = await opened(store)
+    it.response.defer.assert_awaited_once_with(ephemeral=False, thinking=True)
+    sent = it.followup.send.await_args.kwargs
+    assert sent["ephemeral"] is False
+    assert sent["allowed_mentions"].to_dict() == {"parse": []}
+    assert ("process", GUILD) in store.calls
+
+
+async def test_an_error_while_opening_is_answered(store, caplog):
+    it = member()
+    it.command = SimpleNamespace(qualified_name="shop")
+    await shop.Shop(MagicMock()).shop_error(it, RuntimeError("secret"))
+    assert it.response.send_message.await_args.args == (replies.WENT_WRONG,)
+
+
+# What members see
 
 
 async def test_an_empty_shop_says_so(store):
-    interaction, embed, view = await opened(store)
-    interaction.response.defer.assert_awaited_once_with(thinking=True)
-    assert embed.to_dict() == {
-        "title": "This Shop Is Empty",
-        "description": "An admin can add the first item with **Add Reward**.",
-        "footer": {"text": "Page 1 of 1"},
-        "type": "rich",
-        "flags": 0,
-    }
-    assert view.message == "message"
-    assert labels(view)[4:] == ["Add Reward", "Choose the Sorting", "Filter by currency..."]  # fmt: skip
+    view, it = await opened(store)
+    assert texts(view) == ["## Mondstadt's Shop", "There is nothing for sale yet."]
+    assert controls(view) == []
+    view, it = await opened(store, admin=True)
+    assert texts(view)[1] == (
+        "There is nothing for sale yet. Add the first item with **Edit Shop**."
+    )
+    assert [one.label for one in controls(view)] == ["Edit Shop"]
 
 
-async def test_the_list_shows_each_kind_of_reward(store):
-    store.add("Hero", "a title", 2500, True, 3)
-    store.add("500", "a role", "90", False, 0, currency="global_sigils")
-    store.add("999", "gone", 10)
-    _, embed, view = await opened(store)
-    sigil = INFO["global_sigils"]["emoji"]
-    assert embed.title == "Mondstadt's Server Shop"
-    assert embed.description == HEAD
-    assert embed.color == discord.Color.gold()
-    assert embed.footer.text == "Page 1 of 1 • Sorted by Cost in Descending order"
-    assert [(f.name, f.value, f.inline) for f in embed.fields] == [
-        (f"1ㅤ {MORA} 2,500 • Hero 🔄", "> **Description:** a title\n> **Remaining:** `3`", False),  # fmt: skip
-        (f"2ㅤ {sigil} 90 • Knight ", f"> **Role:** <@&500>\n> **Description:** a role\n> **Remaining:** {config.NO_STOCK_EMOTE} `0`", False),  # fmt: skip
-        (f"3ㅤ {MORA} 10 • Unknown Role ", "> **Role:** N/A\n> **Description:** gone", False),  # fmt: skip
+async def test_each_item_shows_its_name_perk_stock_and_price(store):
+    store.add("Sword", "A sharp title", 1500, stock=3)
+    store.add("500", "Knights only", 200, multiple=True)
+    store.add("404", "", 50, stock=0)
+    store.add("Gem", "Shiny", 7, currency="guild_sigils")
+    store.add("_new_1700000000", "", 0)
+    store.balances = {"guild_mora": 1000, "guild_sigils": 7}
+    view, it = await opened(store)
+    assert texts(view) == [
+        "## Mondstadt's Shop\n"
+        f"<@{AMY}>, you have {MORA} **1,000** and {SIGILS} **7**.\n"
+        "-# Sorted by cost, high to low. Page 1 of 1.",
+        "**Sword**\nA sharp title\n-# 3 left",
+        "**<@&500>**\nKnights only\n-# Can be bought more than once",
+        "**Unknown Role**\n-# Sold out",
+        "**Gem**\nShiny",
     ]
-    assert view.timeout == 300
-
-
-async def test_the_list_holds_five_rewards_a_page(store):
-    for number in range(11):
-        store.add(f"Item{number:02}", cost=number + 1)
-    _, embed, view = await opened(store)
-    assert [len(page.fields) for page in view.pages] == [5, 5, 1]
-    assert embed.fields[0].name == f"1ㅤ {MORA} 11 • Item10 "
-    assert view.pages[2].fields[0].name == f"11ㅤ {MORA} 1 • Item00 "
-    assert view.pages[1].footer.text == "Sorted by Cost in Descending order"
-
-
-async def test_the_menus_are_built_as_before(store):
-    store.add("Hero")
-    _, _, view = await opened(store)
-    sort = child(view, shop.SortSelection)
-    assert sort.custom_id == "sortselection"
-    assert sort.placeholder == "Choose the Sorting"
-    assert [(o.label, str(o.emoji), o.default) for o in sort.options] == [
-        (label, emoji, label == "sort by cost (high to low)")
-        for label, emoji in config.SHOP_SORT_OPTIONS
+    assert buttons(view) == [
+        ("1,500", MORA, False, True),
+        ("200", MORA, True, False),
+        ("Unavailable", None, False, True),
+        ("7", SIGILS, True, False),
     ]
-    currency = child(view, shop.CurrencyFilterSelect)
-    assert currency.custom_id == "currencyfilter"
-    assert currency.placeholder == "Filter by currency..."
-    assert [(o.label, str(o.emoji), o.default) for o in currency.options] == [
-        ("All currencies", config.SHOP_CURRENCY_FILTERS[0][1], True),
-        *[(info["filter_label"], info["emoji"], False) for info in INFO.values()],
+    assert [one.placeholder for one in controls(view) if isinstance(one, Select)] == [
+        "Sort the list",
+        "Filter by currency",
     ]
+
+
+async def test_owned_items_and_held_roles_cannot_be_bought_again(store):
+    store.add("Sword", cost=10)
+    store.add("Shield", cost=9, multiple=True)
+    store.add("500", cost=8)
+    store.inventory = ["Sword", "Shield"]
+    view, it = await opened(store, roles=[KNIGHT])
+    assert buttons(view) == [
+        ("Owned", None, False, True),
+        ("9", MORA, True, False),
+        ("Owned", None, False, True),
+    ]
+
+
+async def test_a_bought_role_that_was_lost_can_be_restored(store):
+    store.add("500", cost=8)
+    store.inventory = ["500"]
+    view, it = await opened(store)
+    assert buttons(view) == [("Restore Role", None, True, False)]
+
+
+async def test_a_discount_lowers_the_prices_shown(store):
+    store.add("Sword", cost=995)
+    store.discount = 10
+    view, it = await opened(store)
+    assert texts(view)[0].splitlines()[2] == (
+        "Your 10% discount is already in the prices."
+    )
+    assert texts(view)[1] == "**Sword**\nperk\n-# Was 995"
+    assert buttons(view) == [("896", MORA, True, False)]
+    store.discount = 90
+    view, it = await opened(store)
+    assert buttons(view) == [("498", MORA, True, False)]
+
+
+async def test_the_list_holds_eight_items_a_page(store):
+    for number in range(1, 20):
+        store.add(f"Item {number:02}", cost=number)
+    view, it = await opened(store)
+    assert len(buttons(view)) == 8
+    assert texts(view)[0].endswith("Page 1 of 3.")
+    pager = [one for one in controls(view) if isinstance(one, Button)][8:12]
+    assert [(str(one.emoji), one.disabled) for one in pager] == [
+        (SUPER_PREV_EMOJI, True),
+        (PREV_EMOJI, True),
+        (NEXT_EMOJI, False),
+        (SUPER_NEXT_EMOJI, False),
+    ]
+    await use(view, pager[3], member())
+    assert texts(view)[0].endswith("Page 3 of 3.")
+    assert [label for label, *_ in buttons(view)] == ["3", "2", "1"]
+    pager = [one for one in controls(view) if isinstance(one, Button)][3:7]
+    assert [one.disabled for one in pager] == [False, False, True, True]
+    await use(view, pager[1], member())
+    assert texts(view)[0].endswith("Page 2 of 3.")
+    await use(view, pager[0], member())
+    assert texts(view)[0].endswith("Page 1 of 3.")
+    pager = [one for one in controls(view) if isinstance(one, Button)][8:12]
+    await use(view, pager[2], member())
+    assert texts(view)[0].endswith("Page 2 of 3.")
 
 
 @pytest.mark.parametrize(
-    "choice, names, footer",
+    "choice, names",
     [
-        ("sort by cost (low to high)", ["beta", "Knight", "Cat"], "Cost in Ascending"),
-        ("sort by cost (high to low)", ["Cat", "Knight", "beta"], "Cost in Descending"),
-        ("sort by name (a-z)", ["beta", "Cat", "Knight"], "Name in Ascending"),
-        ("sort by name (z-a)", ["Knight", "Cat", "beta"], "Name in Descending"),
-        ("something else", ["Cat", "Knight", "beta"], "Cost in Descending"),
+        ("Cost, Low to High", ["**apple**", "**<@&500>**", "**Zebra**"]),
+        ("Cost, High to Low", ["**Zebra**", "**<@&500>**", "**apple**"]),
+        ("Name, A to Z", ["**apple**", "**<@&500>**", "**Zebra**"]),
+        ("Name, Z to A", ["**Zebra**", "**<@&500>**", "**apple**"]),
     ],
-)  # fmt: skip
-async def test_sorting_reorders_the_list(store, choice, names, footer):
-    store.add("Cat", cost=300)
-    store.add("beta", cost="20")
-    store.add("500", cost=100)
-    _, _, view = await opened(store)
-    view.currency_filter = "guild_mora"
-    interaction = press()
-    interaction.data = {"values": [choice]}
-    await child(view, shop.SortSelection).callback(interaction)
-    shown = interaction.response.edit_message.await_args.kwargs
-    assert [f.name.split("• ")[1].strip() for f in shown["embed"].fields] == names
-    assert shown["embed"].footer.text == f"Page 1 of 1 • Sorted by {footer} order"
-    assert shown["view"].message == "message"
-    assert shown["view"].currency_filter == "guild_mora"
-    picked = [o.label for o in child(shown["view"], shop.SortSelection).options if o.default]  # fmt: skip
-    assert picked == ([choice] if choice in shop.SORTS else [])
+)
+async def test_sorting_reorders_the_list(store, choice, names):
+    store.add("Zebra", cost=300)
+    store.add("apple", cost=100)
+    store.add("500", cost=200)
+    view, it = await opened(store)
+    menu = control(view, "Sort the list")
+    assert [(o.label, str(o.emoji), o.default) for o in menu.options] == [
+        ("Cost, Low to High", config.PRICE_UP_EMOTE, False),
+        ("Cost, High to Low", config.PRICE_DOWN_EMOTE, True),
+        ("Name, A to Z", config.NAME_UP_EMOTE, False),
+        ("Name, Z to A", config.NAME_DOWN_EMOTE, False),
+    ]
+    view.page = 5
+    await pick(view, "Sort the list", choice)
+    assert [text.split("\n")[0] for text in texts(view)[1:]] == names
+    assert f"Sorted by {choice.lower()}. Page 1 of 1." in texts(view)[0]
+    assert (
+        control(view, "Sort the list").options[list(shop.SORTS).index(choice)].default
+    )
 
 
-async def test_filtering_keeps_one_currency_and_resets_the_sort(store):
-    store.add("Hero", cost=5)
-    store.add("Gem", cost=7, currency="guild_sigils")
-    _, _, view = await opened(store)
-    select = child(view, shop.CurrencyFilterSelect)
-    select._values = [INFO["guild_sigils"]["filter_label"]]
-    interaction = press()
-    await select.callback(interaction)
-    shown = interaction.response.edit_message.await_args.kwargs
-    assert [f.name for f in shown["embed"].fields] == [f"1ㅤ {INFO['guild_sigils']['emoji']} 7 • Gem "]  # fmt: skip
-    assert shown["view"].currency_filter == "guild_sigils"
-    assert shown["view"].message == "message"
-    assert [o.default for o in child(shown["view"], shop.CurrencyFilterSelect).options] == [False, False, False, True, False]  # fmt: skip
-    assert [r[0] for r in shown["view"].items] == ["Gem"]
-
-    select._values = [INFO["global_mora"]["filter_label"]]
-    interaction = press()
-    await select.callback(interaction)
-    shown = interaction.response.edit_message.await_args.kwargs
-    assert shown["embed"].title == "No Items Found"
-    assert shown["embed"].description == f"Nothing in this shop costs {INFO['global_mora']['emoji']}. Pick another currency in the filter."  # fmt: skip
-    assert shown["view"].items == []
-
-    select._values = ["All currencies"]
-    interaction = press()
-    await select.callback(interaction)
-    assert interaction.response.edit_message.await_args.kwargs["view"].currency_filter == "all"  # fmt: skip
+async def test_filtering_keeps_one_currency(store):
+    store.add("Sword", cost=300)
+    store.add("Gem", cost=5, currency="guild_sigils")
+    view, it = await opened(store)
+    menu = control(view, "Filter by currency")
+    assert [(o.label, o.value, o.default) for o in menu.options] == [
+        ("All Currencies", "all", True),
+        ("Server Mora", "guild_mora", False),
+        ("Global Mora", "global_mora", False),
+        ("Server Sigils", "guild_sigils", False),
+        ("Global Sigils", "global_sigils", False),
+    ]
+    await pick(view, "Filter by currency", "guild_sigils")
+    assert texts(view)[1:] == ["**Gem**\nperk"]
+    assert "Showing Server Sigils only." in texts(view)[0]
+    await pick(view, "Filter by currency", "global_mora")
+    assert texts(view)[1] == (
+        "Nothing here is paid in Global Mora. Pick another currency in the filter."
+    )
+    assert control(view, "Filter by currency").options[2].default
+    await pick(view, "Filter by currency", "all")
+    assert len(buttons(view)) == 2
 
 
-async def test_due_stock_changes_are_applied_first_and_printed(store, capsys):
-    store.due = 2
-    await opened(store)
-    assert store.calls == [("process", "pool", GUILD)]
-    assert capsys.readouterr().out == "Processed 2 scheduled stock edits for guild 10\n"
-    store.due = 0
-    await opened(store)
-    assert capsys.readouterr().out == ""
+# Buying from the list
 
 
-async def test_members_get_no_edit_controls(store):
-    store.add("Hero")
-    _, _, view = await opened(store, admin=False)
-    assert labels(view)[4:] == ["Choose the Sorting", "Filter by currency..."]
-    assert view.is_admin is False
+async def test_a_buy_button_runs_the_same_checkout_as_buy(store, monkeypatch):
+    store.add("Sword", cost=100, stock=2)
+    view, it = await opened(store)
+    seen = []
+
+    async def checkout(interaction, name):
+        seen.append((interaction, name, view.busy))
+        store.row("Sword")[4] = 1
+        store.balances["guild_mora"] = 900
+        return True
+
+    monkeypatch.setattr(buy, "checkout", checkout)
+    pressed = member()
+    await use(view, control(view, "100"), pressed)
+    assert seen == [(pressed, "Sword", False)]
+    pressed.response.defer.assert_awaited_once_with()
+    assert f"you have {MORA} **900**." in texts(view)[0]
+    assert texts(view)[1] == "**Sword**\nperk\n-# 1 left"
+    pressed.edit_original_response.assert_awaited_once_with(view=view)
+    assert not view.busy
 
 
-async def test_admins_pick_from_the_rewards_on_the_page(store):
-    store.add("x" * 91, cost=9000, stock=4)
-    store.add("500", cost=800, currency="global_mora")
-    store.add("999", cost=70)
-    for number in range(4):
-        store.add(f"Item{number}", cost=number + 1)
-    _, _, view = await opened(store)
-    select = child(view, shop.ShopItemSelect)
-    assert (select.placeholder, select.row) == ("Select an item to edit (page 1)...", 3)
-    assert [(o.label, o.description, str(o.emoji), o.value) for o in select.options[:3]] == [
-        (f"9,000 • {'x' * 87}...", "Stock: 4", MORA, "x" * 91),
-        ("800 • Knight", "Stock: ∞", INFO["global_mora"]["emoji"], "500"),
-        ("70 • Unknown Role", "Stock: ∞", MORA, "999"),
-    ]  # fmt: skip
-    assert len(select.options) == 5
-    add = button(view, "Add Reward")
-    assert (add.style, add.row) == (discord.ButtonStyle.green, 0)
-
-    interaction = press()
-    await view.next_button.callback(interaction)
-    select = child(view, shop.ShopItemSelect)
-    assert select.placeholder == "Select an item to edit (page 2)..."
-    assert [o.value for o in select.options] == ["Item1", "Item0"]
-    assert labels(view).count("Add Reward") == 1
+async def test_a_checkout_that_breaks_is_apologised_for(store, monkeypatch):
+    store.add("Sword")
+    view, it = await opened(store)
+    monkeypatch.setattr(buy, "checkout", AsyncMock(side_effect=RuntimeError("secret")))
+    pressed = member()
+    await use(view, control(view, "100"), pressed)
+    assert told(pressed) == [replies.WENT_WRONG]
+    assert not view.busy
 
 
-async def test_someone_else_cannot_use_the_list(store):
-    _, _, view = await opened(store)
-    other = press(SimpleNamespace(id=21, guild_permissions=SimpleNamespace()))
-    assert await view.interaction_check(other) is False
+async def test_due_stock_changes_are_applied_under_the_purchase_lock(store, monkeypatch):  # fmt: skip
+    held = []
+
+    async def process(pool, gid):
+        held.append(buy.purchase_lock(it.client, GUILD).locked())
+        return 1
+
+    it = member()
+    monkeypatch.setattr(shop, "process_pending_stock_edits", process)
+    await shop.settle_stock(it)
+    assert held == [True]
+    assert not buy.purchase_lock(it.client, GUILD).locked()
+
+
+# Someone else's press, and the end of a shop
+
+
+async def test_someone_else_gets_their_own_copy_of_the_same_page(store):
+    for number in range(1, 20):
+        store.add(f"Item {number:02}", cost=number)
+    view, it = await opened(store)
+    view.page, view.sort = 1, "Name, A to Z"
+    view.draw()
+    other = member(BEN)
+    await use(view, controls(view)[0], other)
+    other.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+    sent = other.followup.send.await_args.kwargs
+    copy = sent["view"]
+    assert sent["ephemeral"] is True and copy is not view
+    assert (copy.owner_id, copy.page, copy.sort) == (BEN, 1, "Name, A to Z")
+    assert f"<@{BEN}>, you have" in texts(copy)[0]
+    assert texts(copy)[1:] == texts(view)[1:]
+    assert it.edit_original_response.await_count == 0
+
+
+async def test_admins_get_the_edit_button_and_members_do_not(store):
+    store.add("Sword")
+    view, it = await opened(store)
+    assert "Edit Shop" not in labels(view)
+    view, it = await opened(store, admin=True)
+    pressed = member(admin=True)
+    await use(view, control(view, "Edit Shop"), pressed)
+    panel = pressed.followup.send.await_args.kwargs
+    assert isinstance(panel["view"], shop.ShopAdmin) and panel["ephemeral"] is True
+
+
+async def test_someone_who_is_no_longer_admin_cannot_open_the_editor(store):
+    store.add("Sword")
+    view, it = await opened(store, admin=True)
+    pressed = member(admin=False)
+    await use(view, control(view, "Edit Shop"), pressed)
+    assert told(pressed) == [shop.ADMINS_ONLY]
+    assert "Edit Shop" not in labels(view)
+
+
+async def test_an_expired_shop_has_no_controls_and_names_the_command(store):
+    for number in range(1, 12):
+        store.add(f"Item {number:02}", cost=number)
+    view, it = await opened(store, admin=True)
+    view.retire()
+    view.draw()
+    assert controls(view) == []
+    assert texts(view)[1] == f"**Item 11**\nperk\n{MORA} **11**"
+    assert texts(view)[-1] == "-# These controls have timed out. Run `/shop` again."
+    assert shared_replies.EXPIRED not in texts(view)
+
+
+# What Discord takes
+
+
+async def test_the_fullest_shop_fits_one_message(store):
+    long = "W" * 5000
+    for number in range(40):
+        store.add(f"{number} {long}", long, 2**31 - 1, True, 2**31 - 1)
+    store.rows[0][0] = "500"
+    store.balances = {key: 10**15 for key in INFO}
+    for number, key in enumerate(INFO):
+        store.rows[number][5] = key
+    store.discount = 49
+    view, it = await opened(store, admin=True)
+    it.guild.name = long[:100]
+    KNIGHT.name = long[:100]
+    sizes = []
+    for page in range(view.pages):
+        view.page = page
+        await view.refresh()
+        json.dumps(view.to_components())
+        sizes.append(measured(view))
+    view.currency, view.page = "guild_sigils", 0
+    await view.refresh()
+    sizes.append(measured(view))
+    view.currency = "all"
+    view.retire()
+    view.draw()
+    sizes.append(measured(view))
+    KNIGHT.name = "Knight"
+    assert view.pages == 5
+    assert max(parts for parts, _ in sizes) == 38
+    assert max(text for _, text in sizes) < 3900
+    for one in view.walk_children():
+        assert len(getattr(one, "label", None) or "") <= 80
+
+
+async def test_a_shop_too_large_raises_when_drawn(store, monkeypatch):
+    store.add("Sword")
+    view, it = await opened(store)
+    monkeypatch.setattr(shop, "TEXT_LIMIT", 10)
+    with pytest.raises(ValueError, match="ShopView has 10 components and"):
+        view.draw()
+
+
+# The admin panel
+
+
+async def editing(store, name=None):
+    """Opens the admin panel, on one item when it is named; gives the panel and the interaction."""
+    it = member(admin=True)
+    panel = await shop.ShopAdmin.open(it)
+    if name:
+        await use(panel, entry(panel, name), member(admin=True))
+    return panel, it
+
+
+def entry(panel, name):
+    """Gives the Edit Item button of the item with this name in the list."""
+    found = [
+        section.accessory
+        for section in panel.walk_children()
+        if isinstance(section, Section)
+        and section.children[0].content.startswith(f"**{name}**")
+    ]
+    return found[0]
+
+
+async def fill(panel, label, *values, it=None):
+    """Opens the form behind a button, types the values and sends it; gives the interaction it was sent with."""
+    first = member(admin=True)
+    await use(panel, control(panel, label), first)
+    modal = first.response.send_modal.await_args.args[0]
+    sent = it or member(admin=True)
+    await typed(modal, *values).on_submit(sent)
+    return sent, modal
+
+
+def lines(panel) -> dict:
+    """Gives the panel's settings as {name: value}."""
+    found = {}
+    for text in texts(panel)[1:]:
+        name, _, value = text.partition("\n")
+        found[name.strip("*")] = value
+    return found
+
+
+async def test_the_panel_is_private_and_lists_every_item(store):
+    store.add("Sword", cost=1500, stock=3)
+    store.add("500", cost=200)
+    store.add("_new_1700000000", "", 0)
+    panel, it = await editing(store)
+    it.response.defer.assert_awaited_once_with(ephemeral=True)
+    assert it.followup.send.await_args.kwargs["ephemeral"] is True
+    assert texts(panel)[0] == (
+        "## Shop Items\nMembers buy these in `/shop` or with `/buy`."
+    )
+    assert lines(panel) == {
+        "Add Item": "A new item is a title paid in Server Mora and bought once per"
+        " member. Open it afterwards to sell a role or to change the rest.",
+        "Sword": f"{MORA} **1,500**, `3` left",
+        "@Knight": f"{MORA} **200**, unlimited",
+        "Unfinished": f"{MORA} **0**, unlimited, hidden from members until it has a name",
+    }
+    assert [one.label for one in controls(panel)] == ["Add Item"] + ["Edit Item"] * 3
+    assert ("process", GUILD) in store.calls
+
+
+async def test_only_its_admin_can_use_the_panel(store):
+    store.add("Sword")
+    panel, it = await editing(store)
+    other = member(BEN, admin=True)
+    await use(panel, control(panel, "Edit Item"), other)
     other.response.send_message.assert_awaited_once_with(
         replies.NOT_YOURS, ephemeral=True
     )
-    assert await view.interaction_check(press()) is True
+    assert panel.opened is None
 
 
-# One reward
+async def test_many_items_are_paged(store):
+    for number in range(30):
+        store.add(f"Item {number:02}")
+    panel, it = await editing(store)
+    assert panel.pages == 4
+    assert control(panel, "Page 1 of 4").disabled
 
 
-async def test_picking_a_reward_opens_its_screen(store):
-    store.add("Hero", "a title", "2500", True, 3, currency="global_sigils")
-    interaction, embed, view = await detail(store, "Hero")
-    assert embed.to_dict() == {
-        "title": "Reward: Hero",
-        "description": "> **Description:** a title",
-        "color": discord.Color.gold().value,
-        "fields": [
-            {"name": "Cost", "value": f"{INFO['global_sigils']['emoji']} `2,500`", "inline": True},
-            {"name": "Stock", "value": "`3`", "inline": True},
-            {"name": "Multiple Purchases", "value": "Yes 🔄", "inline": True},
-        ],
-        "type": "rich",
-        "flags": 0,
-    }  # fmt: skip
-    assert view.timeout == 300
-    assert view.parent_message is interaction.message
-    assert [(labels(view)[i], item.row) for i, item in enumerate(view.children)] == [
-        ("Edit Name", 0),
-        ("Edit Description", 0),
-        ("Edit Cost", 0),
-        ("Select a currency...", 1),
-        ("Toggle Allow Multiple", 2),
-        ("Edit Stock", 2),
-        ("Delete Reward", 2),
-        ("Back to Shop", 2),
+async def test_adding_an_item_stores_it_whole_and_opens_it(store):
+    panel, it = await editing(store)
+    sent, modal = await fill(panel, "Add Item", " Sword ", " Sharp ", "1.5k", "")
+    assert modal.title == "Add Item"
+    boxes = [(box.label, box.required, box.max_length) for box in modal.children]
+    assert boxes == [
+        ("Name", True, 50),
+        ("Description", True, 150),
+        ("Cost", True, 10),
+        ("Stock, empty for unlimited", False, 10),
     ]
-    styles = [item.style for item in view.children if isinstance(item, discord.ui.Button)]  # fmt: skip
-    grey, red, blue = discord.ButtonStyle.secondary, discord.ButtonStyle.danger, discord.ButtonStyle.blurple  # fmt: skip
-    assert styles == [grey, grey, grey, grey, grey, red, blue]
-    select = child(view, shop.ShopItemCurrencySelect)
-    assert [(o.label, o.value, str(o.emoji), o.default) for o in select.options] == [
-        (info["label"], key, info["emoji"], key == "global_sigils")
-        for key, info in INFO.items()
+    assert store.wrote() == [("add", GUILD, "Sword", "Sharp", "1500", False, -1)]
+    assert panel.opened == "Sword" and told(sent) == []
+    assert list(lines(panel)) == [
+        "Name",
+        "Role",
+        "Description",
+        "Cost",
+        "Currency",
+        "Stock",
+        "Repeat Purchases",
+        "Remove Item",
+        "All Items",
     ]
-
-
-async def test_a_reward_screen_shows_a_role_no_perk_and_a_scheduled_change(store):
-    store.add("500", "", 10)
-    store.rows[0][6:8] = ["25", 1700000000.9]
-    embed = shop.build_reward_detail_embed(store.rows[0], guild=press().guild)
-    assert embed.title == "Reward: Knight"
-    assert embed.description == "> **Role:** <@&500>\n> **Description:** > **Description:** No description provided."  # fmt: skip
-    assert embed.fields[1].value == "`Unlimited`\n⏰ Scheduled: `25` <t:1700000000:R>"
-    assert embed.fields[2].value == "No"
-    assert shop.build_reward_detail_embed(store.rows[0]).title == "Reward: 500"
-    short = shop.build_reward_detail_embed(["999", "x", 5, False, 0], guild=press().guild)  # fmt: skip
-    assert (short.title, short.fields[0].value, short.fields[1].value) == ("Reward: 999", f"{MORA} `5`", "`0`")  # fmt: skip
-    six = shop.build_reward_detail_embed(["Hero", "x", 5, False, 0, "global_sigils"])
-    assert six.fields[0].value == f"{INFO['global_sigils']['emoji']} `5`"
-    timeless = shop.build_reward_detail_embed(["Hero", "x", 5, False, 3, "guild_mora", "25", None])  # fmt: skip
-    assert timeless.fields[1].value == "`3`"
-
-
-async def test_a_reward_that_is_gone_cannot_be_opened(store):
-    store.add("Hero")
-    _, _, view = await opened(store)
-    store.rows.clear()
-    select = child(view, shop.ShopItemSelect)
-    select._values = ["Hero"]
-    interaction = press()
-    await select.callback(interaction)
-    interaction.response.send_message.assert_awaited_once_with(f"{NO} That item is no longer in the shop. Run `/shop` again.", ephemeral=True)  # fmt: skip
-
-
-async def test_add_reward_makes_an_empty_one_and_opens_it(store):
-    _, _, view = await opened(store)
-    interaction = press()
-    await button(view, "Add Reward").callback(interaction)
-    assert store.calls[-1] == ("add", "pool", GUILD, "_new_1234", "", "0", False, -1, "guild_mora")  # fmt: skip
-    shown = interaction.response.edit_message.await_args.kwargs
-    assert shown["embed"].title == "Reward: _new_1234"
-    assert shown["view"].parent_message is interaction.message
-
-
-async def test_add_reward_says_when_nothing_was_made(store, monkeypatch):
-    _, _, view = await opened(store)
-    monkeypatch.setattr(shop, "add_shop_item", AsyncMock())
-    interaction = press()
-    await button(view, "Add Reward").callback(interaction)
-    interaction.response.send_message.assert_awaited_once_with(f"{NO} I couldn't create the reward. Please try again.", ephemeral=True)  # fmt: skip
 
 
 @pytest.mark.parametrize(
-    "field, title, label, longest, required, default",
+    "values, reason",
     [
-        ("name", "Edit Name", "Role ID / Reward Title", 50, True, "Hero"),
-        ("description", "Edit Description", "Description / Perk", 150, True, "perk"),
-        ("cost", "Edit Cost", "Cost of Reward", 10, True, "100"),
-        ("stock", "Edit Stock", "Stock Value", 20, False, "7"),
+        (("  ", "d", "5", ""), shop.BAD_NAME),
+        (("_new_1", "d", "5", ""), shop.BAD_NAME),
+        (("Sword", "d", "5", ""), shop.TAKEN),
+        (("12345", "d", "5", ""), shop.NO_ROLE),
+        (("Axe", "  ", "5", ""), f"{NO} The description can't be empty."),
+        (("Axe", "d", "0", ""), shop.BAD_COST),
+        (("Axe", "d", "free", ""), shop.BAD_COST),
+        (("Axe", "d", "3b", ""), shop.BAD_COST),
+        (("Axe", "d", "5", "-2"), shop.BAD_STOCK),
+        (("Axe", "d", "5", "many"), shop.BAD_STOCK),
     ],
 )
-async def test_each_edit_button_opens_its_box(store, field, title, label, longest, required, default):  # fmt: skip
-    store.add("Hero", stock=7)
-    _, _, view = await detail(store, "Hero")
-    interaction = press()
-    await button(view, title).callback(interaction)
-    modal = interaction.response.send_modal.await_args.args[0]
-    box = modal.input
-    assert modal.title == title
-    assert (box.label, box.max_length, box.required) == (label, longest, required)
-    assert (box.default, box.placeholder, box.style) == (default, default, discord.TextStyle.short)  # fmt: skip
-    if field != "stock":
-        assert modal.children == [box]
-        return
-    when = modal.children[1]
-    assert (when.label, when.placeholder) == ("Apply at Unix Timestamp (optional)", "Leave blank to apply now")  # fmt: skip
-    assert (when.required, when.max_length, when.style) == (False, 15, discord.TextStyle.short)  # fmt: skip
+async def test_an_item_that_is_not_complete_is_not_added(store, values, reason):
+    store.add("Sword")
+    panel, it = await editing(store)
+    sent, modal = await fill(panel, "Add Item", *values)
+    assert told(sent) == [reason]
+    assert store.wrote() == [] and panel.opened is None
 
 
-async def test_an_empty_value_shows_a_hint_in_its_box(store):
-    store.add("Hero", "")
-    _, _, view = await detail(store, "Hero")
-    for label in ("Edit Description", "Edit Stock"):
-        interaction = press()
-        await button(view, label).callback(interaction)
-        box = interaction.response.send_modal.await_args.args[0].input
-        assert (box.default, box.placeholder) == ("", "Enter new value")
+async def test_a_role_id_typed_as_a_name_adds_a_role_item(store):
+    panel, it = await editing(store)
+    await fill(panel, "Add Item", "500", "Knights", "20", "4")
+    assert store.wrote() == [("add", GUILD, "500", "Knights", "20", False, 4)]
+    assert lines(panel)["Name"] == "**<@&500>**"
+    assert lines(panel)["Role"] == "Members who buy this get the role."
+    assert control(panel, "Select a role").default_values[0].id == 500
 
 
-async def test_renaming_a_reward_saves_and_shows_it(store):
-    store.add("Hero")
-    interaction = await submit(store, "Hero", "name", "  Champion ")
-    assert store.calls[-1] == ("field", "pool", GUILD, "Hero", "name", "Champion")
-    shown = interaction.response.edit_message.await_args.kwargs
-    assert shown["embed"].title == "Reward: Champion"
-    assert shown["view"].parent_message is None
-    assert shown["view"].initial_author is AUTHOR
+async def test_an_opened_item_shows_every_setting(store):
+    store.add("Sword", "Sharp", 1500, stock=3)
+    store.rows[0][6:8] = ["+5", 1767225600]
+    panel, it = await editing(store, "Sword")
+    assert lines(panel) == {
+        "Name": "**Sword**",
+        "Role": "Members get the name as a title. Pick a role to sell the role instead.",
+        "Description": "Sharp",
+        "Cost": f"{MORA} **1,500**",
+        "Currency": "Server Mora",
+        "Stock": "`3` left\nScheduled, `5` more <t:1767225600:F> (<t:1767225600:R>)\n"
+        "-# To change it later, also fill in a date such as `tomorrow 18:00` or"
+        " `in 3 days`. Dates are read in UTC.",
+        "Repeat Purchases": "A member can buy this once.",
+        "Remove Item": "Deletes this item from the shop. Members keep what they bought.",
+        "All Items": "Go back to the list of items.",
+    }
+    assert labels(panel) == [
+        "Change Name",
+        "Select a role",
+        "Change Description",
+        "Change Cost",
+        "Select a currency",
+        "Change Stock",
+        "Allow Repeats",
+        "Remove Item",
+        "Show Items",
+    ]
+    assert isinstance(control(panel, "Select a role"), RoleSelect)
+    await use(panel, control(panel, "Show Items"), member(admin=True))
+    assert panel.opened is None and "Add Item" in lines(panel)
 
 
-async def test_an_empty_name_is_turned_down(store):
-    store.add("Hero")
-    interaction = await submit(store, "Hero", "name", "   ")
-    assert refusal(interaction) == (f"{NO} The name can't be empty.", None)
-    assert [c for c in store.calls if c[0] != "process"] == []
+async def test_renaming_an_item(store):
+    store.add("Sword")
+    store.add("Axe")
+    panel, it = await editing(store, "Sword")
+    sent, modal = await fill(panel, "Change Name", " Blade ")
+    assert (modal.title, modal.children[0].default) == ("Name", "Sword")
+    assert store.wrote() == [("field", GUILD, "Sword", "name", "Blade")]
+    assert panel.opened == "Blade" and lines(panel)["Name"] == "**Blade**"
+    for bad, reason in (
+        ("Axe", shop.TAKEN),
+        ("_new_5", shop.BAD_NAME),
+        ("999", shop.NO_ROLE),
+    ):
+        sent, modal = await fill(panel, "Change Name", bad)
+        assert told(sent) == [reason]
+    sent, modal = await fill(panel, "Change Name", "Blade")
+    assert told(sent) == []
+    assert len(store.wrote()) == 2 and panel.opened == "Blade"
 
 
-async def test_a_description_may_be_emptied(store):
-    store.add("Hero")
-    interaction = await submit(store, "Hero", "description", " ")
-    assert store.calls[-1] == ("field", "pool", GUILD, "Hero", "description", "")
-    assert interaction.response.edit_message.await_count == 1
+async def test_picking_a_role_sells_the_role(store):
+    store.add("Sword")
+    panel, it = await editing(store, "Sword")
+    select = control(panel, "Select a role")
+    role = MagicMock(spec=discord.Role, id=500, guild=it.guild)
+    picked = member(admin=True)
+    select._values = [role]
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(pickers, "role_problem", lambda role, me: None)
+        await use(panel, select, picked)
+    assert store.wrote() == [("field", GUILD, "Sword", "name", "500")]
+    assert panel.opened == "500"
+    cleared = member(admin=True)
+    select = control(panel, "Select a role")
+    select._values = []
+    await use(panel, select, cleared)
+    assert told(cleared) == [shop.KEEP_ROLE]
+    assert len(store.wrote()) == 1
 
 
-async def test_a_cost_is_saved_as_text(store):
-    store.add("Hero")
-    interaction = await submit(store, "Hero", "cost", "2.5k")
-    assert store.calls[-1] == ("cost", "pool", GUILD, "Hero", "2500")
-    assert interaction.response.edit_message.await_args.kwargs["embed"].fields[0].value == f"{MORA} `2,500`"  # fmt: skip
+async def test_a_role_i_cannot_give_is_refused(store):
+    store.add("Sword")
+    panel, it = await editing(store, "Sword")
+    select = control(panel, "Select a role")
+    select._values = [MagicMock(spec=discord.Role, id=500)]
+    picked = member(admin=True)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(pickers, "role_problem", lambda role, me: "No.")
+        await use(panel, select, picked)
+    assert told(picked) == ["No."] and store.wrote() == []
 
 
-@pytest.mark.parametrize("text", ["0", "-5", "abc", "", "0.4", "k"])
-async def test_a_bad_cost_is_turned_down(store, text):
-    store.add("Hero")
-    interaction = await submit(store, "Hero", "cost", text)
-    assert refusal(interaction) == (f"{NO} The cost must be a whole number above zero.", None)  # fmt: skip
-    assert store.row("Hero")[2] == 100
-
-
-async def test_a_cost_too_large_to_read_raises(store):
-    store.add("Hero")
-    with pytest.raises(OverflowError):
-        await submit(store, "Hero", "cost", "inf")
-
-
-@pytest.mark.parametrize("text, stock", [("12", 12), ("0", 0), ("", -1), ("-1", -1), (" 4 ", 4)])  # fmt: skip
-async def test_stock_is_set_at_once_without_a_time(store, text, stock):
-    store.add("Hero", stock=7)
-    interaction = await submit(store, "Hero", "stock", text, "  ")
-    assert store.calls[-1] == ("stock", "pool", GUILD, "Hero", stock)
-    shown = interaction.response.edit_message.await_args.kwargs
-    assert shown["embed"].fields[1].value == ("`Unlimited`" if stock == -1 else f"`{stock}`")  # fmt: skip
-    assert shown["view"].parent_message is None
-
-
-@pytest.mark.parametrize("text", ["-2", "abc", "1.5"])
-async def test_a_bad_stock_is_turned_down(store, text):
-    store.add("Hero", stock=7)
-    interaction = await submit(store, "Hero", "stock", text, "1800000000")
-    assert refusal(interaction) == (f"{NO} Stock must be `-1` (unlimited), `0` or a positive whole number.", None)  # fmt: skip
-    assert [c for c in store.calls if c[0] != "process"] == []
-
-
-async def test_stock_with_a_time_is_scheduled_as_typed(store):
-    store.add("Hero", stock=7)
-    interaction = await submit(store, "Hero", "stock", "", " 1800000000 ")
-    assert store.calls[-1] == ("pending", "pool", GUILD, "Hero", "", 1800000000)
-    assert store.row("Hero")[4] == 7
-    interaction = await submit(store, "Hero", "stock", "25", "1800000000")
-    assert store.calls[-1] == ("pending", "pool", GUILD, "Hero", "25", 1800000000)
-    value = interaction.response.edit_message.await_args.kwargs["embed"].fields[1].value
-    assert value == "`7`\n⏰ Scheduled: `25` <t:1800000000:R>"
-
-
-@pytest.mark.parametrize("when", ["soon", "12.5"])
-async def test_a_bad_time_is_turned_down(store, when):
-    store.add("Hero", stock=7)
-    interaction = await submit(store, "Hero", "stock", "25", when)
-    assert refusal(interaction) == (f"{NO} That isn't a Unix timestamp. Enter one such as `1767225600`.", None)  # fmt: skip
-    assert [c for c in store.calls if c[0] != "process"] == []
-
-
-async def test_nothing_is_shown_when_the_reward_is_gone_after_an_edit(store):
-    store.add("Hero")
-    _, _, view = await detail(store, "Hero")
-    opener = press()
-    await button(view, "Edit Description").callback(opener)
-    modal = opener.response.send_modal.await_args.args[0]
-    modal.input._value = "new"
-    store.rows.clear()
-    interaction = press()
-    await modal.on_submit(interaction)
-    interaction.response.edit_message.assert_not_awaited()
-    interaction.response.send_message.assert_not_awaited()
+async def test_the_description_and_cost_are_saved(store):
+    store.add("Sword")
+    panel, it = await editing(store, "Sword")
+    sent, modal = await fill(panel, "Change Description", " Sharper ")
+    assert modal.children[0].max_length == 150
+    sent, modal = await fill(panel, "Change Cost", "2k")
+    assert (modal.children[0].default, modal.children[0].max_length) == ("100", 10)
+    assert store.wrote() == [
+        ("field", GUILD, "Sword", "description", "Sharper"),
+        ("cost", GUILD, "Sword", "2000"),
+    ]
+    for bad in ("0", "-1", "abc", "nan", "1e999", "2147483648"):
+        sent, modal = await fill(panel, "Change Cost", bad)
+        assert told(sent) == [shop.BAD_COST]
+    sent, modal = await fill(panel, "Change Description", "   ")
+    assert told(sent) == [f"{NO} The description can't be empty."]
+    assert len(store.wrote()) == 2
 
 
 async def test_the_currency_menu_saves_the_choice(store):
-    store.add("Hero")
-    _, _, view = await detail(store, "Hero")
-    select = child(view, shop.ShopItemCurrencySelect)
-    select._values = ["global_sigils"]
-    interaction = press()
-    await select.callback(interaction)
-    assert store.calls[-1] == ("field", "pool", GUILD, "Hero", "currency_type", "global_sigils")  # fmt: skip
-    shown = interaction.response.edit_message.await_args.kwargs
-    assert shown["embed"].fields[0].value == f"{INFO['global_sigils']['emoji']} `100`"
-    assert shown["view"].parent_message is None
+    store.add("Sword")
+    panel, it = await editing(store, "Sword")
+    menu = control(panel, "Select a currency")
+    assert [(o.label, o.value, str(o.emoji), o.default) for o in menu.options] == [
+        (info["label"], key, info["emoji"], key == "guild_mora")
+        for key, info in INFO.items()
+    ]
+    await pick(panel, "Select a currency", "global_sigils")
+    assert store.wrote() == [
+        ("field", GUILD, "Sword", "currency_type", "global_sigils")
+    ]
+    assert lines(panel)["Currency"] == "Global Sigils"
 
 
-async def test_toggle_switches_multiple_purchases(store):
-    store.add("Hero")
-    _, _, view = await detail(store, "Hero")
-    interaction = press()
-    await button(view, "Toggle Allow Multiple").callback(interaction)
-    assert store.calls[-1] == ("field", "pool", GUILD, "Hero", "multiple", True)
-    assert interaction.response.edit_message.await_args.kwargs["embed"].fields[2].value == "Yes 🔄"  # fmt: skip
-    await button(view, "Toggle Allow Multiple").callback(press())
-    assert store.calls[-1] == ("field", "pool", GUILD, "Hero", "multiple", False)
+@pytest.mark.parametrize("text, stock", [("", -1), ("-1", -1), ("0", 0), (" 25 ", 25)])
+async def test_stock_is_set_at_once_without_a_date(store, text, stock):
+    store.add("Sword", stock=7)
+    panel, it = await editing(store, "Sword")
+    sent, modal = await fill(panel, "Change Stock", text, "")
+    boxes = [(box.label, box.required, box.default) for box in modal.children]
+    assert boxes == [
+        ("Stock, empty for unlimited", False, "7"),
+        ("Change On, empty for now", False, None),
+    ]
+    assert store.wrote() == [("stock", GUILD, "Sword", stock)]
 
 
-async def test_toggle_reads_the_name_off_the_screen_when_it_has_none(store):
-    store.add("Hero")
-    _, _, view = await detail(store, "Hero")
-    toggle = button(view, "Toggle Allow Multiple")
-    toggle.item_name = None
-    interaction = press()
-    interaction.message.embeds = [SimpleNamespace(title="Reward: Hero")]
-    await toggle.callback(interaction)
-    assert store.calls[-1] == ("field", "pool", GUILD, "Hero", "multiple", True)
-
-    interaction = press()
-    interaction.message.embeds = [SimpleNamespace(title="Reward: Gone")]
-    await toggle.callback(interaction)
-    interaction.response.send_message.assert_awaited_once_with(f"{NO} That reward is no longer in the shop. Run `/shop` again.", ephemeral=True)  # fmt: skip
+@pytest.mark.parametrize("text", ["-2", "many", "1.5", "2147483648"])
+async def test_a_bad_stock_is_turned_down(store, text):
+    store.add("Sword")
+    panel, it = await editing(store, "Sword")
+    sent, modal = await fill(panel, "Change Stock", text, "")
+    assert told(sent) == [shop.BAD_STOCK] and store.wrote() == []
 
 
-async def test_delete_asks_first(store):
-    store.add("Hero")
-    _, _, view = await detail(store, "Hero")
-    interaction = press()
-    await button(view, "Delete Reward").callback(interaction)
-    asked = interaction.response.send_message.await_args.kwargs
-    assert refusal(interaction) == ("Delete **Hero** from the shop? This can't be undone.", None)  # fmt: skip
-    confirm = asked["view"]
-    assert confirm.timeout == 30
-    assert confirm.parent_message is interaction.message
-    (yes,) = confirm.children
-    assert (yes.label, yes.style) == ("Delete", discord.ButtonStyle.danger)
-    assert store.row("Hero")
+@pytest.mark.parametrize("change", ["+5", "-5", "20", "- 3"])
+async def test_stock_with_a_date_is_scheduled_as_typed(store, change):
+    store.add("Sword")
+    panel, it = await editing(store, "Sword")
+    sent, modal = await fill(panel, "Change Stock", f" {change} ", "in 3 days")
+    ((kind, gid, name, stored, when),) = store.wrote()
+    assert (kind, gid, name, stored) == ("pending", GUILD, "Sword", change)
+    assert isinstance(when, int)
+    assert abs(when - (discord.utils.utcnow().timestamp() + 3 * 86400)) < 5
+    assert "Scheduled, " in lines(panel)["Stock"]
+    from commands.Events.helperFunctions import changed_stock
 
-    delete = button(view, "Delete Reward")
-    delete.item_name = None
-    interaction = press()
-    interaction.message.embeds = [SimpleNamespace(title="Reward: Other")]
-    await delete.callback(interaction)
-    assert interaction.response.send_message.await_args.kwargs["view"].item_name == "Other"  # fmt: skip
+    assert changed_stock(10, stored) is not None
 
 
-async def confirming(store):
-    """Opens the Delete button for Hero; gives the confirm view and the reward's message."""
-    store.add("Hero")
-    store.add("Zed")
-    _, _, view = await detail(store, "Hero")
-    interaction = press()
-    await button(view, "Delete Reward").callback(interaction)
-    return interaction.response.send_message.await_args.kwargs["view"], interaction.message  # fmt: skip
-
-
-async def test_yes_deletes_and_puts_the_list_back(store):
-    confirm, parent = await confirming(store)
-    interaction = press()
-    await confirm.children[0].callback(interaction)
-    assert store.calls[-1] == ("remove", "pool", GUILD, "Hero")
-    interaction.response.edit_message.assert_awaited_once_with(
-        content=f"{config.YES_EMOTE} I deleted **Hero** from the shop.", embed=None, view=None  # fmt: skip
-    )
-    put = parent.edit.await_args.kwargs
-    assert [f.name for f in put["embed"].fields] == [f"1ㅤ {MORA} 100 • Zed "]
-    assert isinstance(put["view"], shop.ShopView)
-    assert put["view"].initial_author is AUTHOR
-    assert put["view"].is_admin is True
-    assert put["view"].message is None
-
-
-@pytest.mark.parametrize("error", [discord.NotFound, discord.HTTPException])
-async def test_yes_ignores_a_list_that_cannot_be_put_back(store, error):
-    confirm, parent = await confirming(store)
-    parent.edit.side_effect = error(MagicMock(status=404), "gone")
-    await confirm.children[0].callback(press())
-    assert store.row("Hero") is None
-    confirm.parent_message = None
-    await confirm.children[0].callback(press())
-
-
-async def test_back_returns_to_the_list(store, capsys):
-    store.add("Hero")
-    _, _, view = await detail(store, "Hero")
-    store.due = 1
-    interaction = press(admin=False)
-    await button(view, "Back to Shop").callback(interaction)
-    assert store.calls[-1] == ("process", "pool", GUILD)
-    assert capsys.readouterr().out == "Processed 1 scheduled stock edits for guild 10\n"
-    shown = interaction.response.edit_message.await_args.kwargs
-    assert shown["embed"].footer.text == "Page 1 of 1 • Sorted by Cost in Descending order"  # fmt: skip
-    assert shown["view"].message == "message"
-    assert shown["view"].is_admin is False
-    AUTHOR.guild_permissions.administrator = True
-
-
-async def test_back_is_refused_while_the_reward_is_unfinished(store):
-    _, _, view = await opened(store)
-    interaction = press()
-    await button(view, "Add Reward").callback(interaction)
-    view = interaction.response.edit_message.await_args.kwargs["view"]
-    store.row("_new_1234")[5] = "gems"
-    interaction = press()
-    await button(view, "Back to Shop").callback(interaction)
-    assert refusal(interaction) == (
-        f"{NO} Set a reward title or role ID.\n{NO} Add a description.\n"
-        f"{NO} Set a cost above zero.\n{NO} Choose a currency.",
-        "This Reward Isn't Finished Yet",
-    )
-    assert ("process", "pool", GUILD) not in store.calls[1:]
-    interaction.response.edit_message.assert_not_awaited()
+async def test_a_date_is_read_as_text_in_utc(store):
+    store.add("Sword")
+    panel, it = await editing(store, "Sword")
+    await fill(panel, "Change Stock", "20", "2099-12-24 18:00")
+    assert store.wrote() == [("pending", GUILD, "Sword", "20", 4101818400)]
+    await fill(panel, "Change Stock", "20", "<t:4101818400:F>")
+    assert store.wrote()[1] == store.wrote()[0]
 
 
 @pytest.mark.parametrize(
-    "row, errors",
+    "change, when, reason",
     [
-        (["Hero", "perk", "abc", False, -1, "guild_mora"], ["Set a cost above zero."]),
-        (["Hero", " ", None, False, -1], ["Add a description.", "Set a cost above zero."]),
-        ([" ", "perk", "5", False, -1, "global_sigils"], ["Set a reward title or role ID."]),
-        ([500, "perk", 5, False, -1, "global_mora"], []),
+        ("", "tomorrow", shop.BAD_CHANGE),
+        ("lots", "tomorrow", shop.BAD_CHANGE),
+        ("5", "1767225600", None),
+        ("5", "someday", None),
+        ("5", "2001-01-01", times.PASSED),
     ],
-)  # fmt: skip
-def test_what_a_reward_still_needs(row, errors):
-    assert shop.missing_parts(row) == errors
+)
+async def test_a_bad_scheduled_change_is_turned_down(store, change, when, reason):
+    store.add("Sword")
+    panel, it = await editing(store, "Sword")
+    sent, modal = await fill(panel, "Change Stock", change, when)
+    (said,) = told(sent)
+    assert said == reason if reason else "I can't read" in said
+    assert store.wrote() == []
 
 
-async def test_back_goes_through_when_the_reward_is_gone(store):
-    store.add("Hero")
-    _, _, view = await detail(store, "Hero")
-    store.rows.clear()
-    interaction = press()
-    await button(view, "Back to Shop").callback(interaction)
-    assert interaction.response.edit_message.await_args.kwargs["embed"].title == "This Shop Is Empty"  # fmt: skip
+async def test_repeat_purchases_are_switched(store):
+    store.add("Sword")
+    panel, it = await editing(store, "Sword")
+    await use(panel, control(panel, "Allow Repeats"), member(admin=True))
+    assert lines(panel)["Repeat Purchases"] == "A member can buy this more than once."
+    await use(panel, control(panel, "Allow Once"), member(admin=True))
+    assert store.wrote() == [
+        ("field", GUILD, "Sword", "multiple", True),
+        ("field", GUILD, "Sword", "multiple", False),
+    ]
 
 
-async def test_someone_else_cannot_use_a_reward_screen(store):
-    store.add("Hero")
-    _, _, view = await detail(store, "Hero")
-    other = press(SimpleNamespace(id=21, guild_permissions=SimpleNamespace()))
-    assert await view.interaction_check(other) is False
-    other.response.send_message.assert_awaited_once_with(
-        replies.NOT_YOURS, ephemeral=True
+async def removing(store, panel, yes=True):
+    """Presses Remove Item and answers the question; gives the press on the panel and the answer."""
+    import asyncio
+
+    pressed = member(admin=True)
+    task = asyncio.create_task(use(panel, control(panel, "Remove Item"), pressed))
+    for _ in range(50):
+        await asyncio.sleep(0)
+        if pressed.followup.send.await_count:
+            break
+    asked = pressed.followup.send.await_args
+    question = asked.kwargs["view"]
+    answer = member(admin=True)
+    await (question.yes if yes else question.no).callback(answer)
+    await task
+    return pressed, answer, asked
+
+
+async def test_removing_asks_first(store):
+    store.add("500")
+    panel, it = await editing(store, "@Knight")
+    pressed, answer, asked = await removing(store, panel, yes=False)
+    assert asked.args == (
+        "⚠️ Remove **@Knight** from the shop? Members keep what they already bought.",
     )
-    assert await view.interaction_check(press()) is True
+    assert asked.kwargs["view"].yes.label == "Remove Item"
+    assert store.wrote() == [] and panel.opened == "500"
+    pressed, answer, asked = await removing(store, panel)
+    assert store.wrote() == [("remove", GUILD, "500")]
+    answer.edit_original_response.assert_awaited_once_with(
+        content=f"{YES} Item removed.", view=None
+    )
+    assert panel.opened is None and list(lines(panel)) == ["Add Item"]
 
 
-async def test_a_reward_screen_expires_on_the_list_message(store):
-    store.add("Hero")
-    interaction, _, view = await detail(store, "Hero")
-    await view.on_timeout()
-    (expired,) = view.children
-    assert (expired.label, expired.style, expired.disabled) == ("Expired", discord.ButtonStyle.grey, True)  # fmt: skip
-    assert str(expired.emoji) == "<a:clock:1382887924273774754>"
-    interaction.message.edit.assert_awaited_once_with(view=view)
-
-    interaction.message.edit.side_effect = discord.NotFound(MagicMock(status=404), "x")
-    await view.on_timeout()
-    view.parent_message = None
-    await view.on_timeout()
+async def test_an_edit_to_an_item_that_is_gone_says_so(store):
+    store.add("Sword")
+    panel, it = await editing(store, "Sword")
+    store.rows.clear()
+    sent, modal = await fill(panel, "Change Cost", "5")
+    assert told(sent) == [shop.ITEM_GONE]
+    assert store.wrote() == [] and panel.opened is None
 
 
-async def test_the_shop_reads_its_rewards_once_per_screen(store):
-    store.add("Hero")
-    await detail(store, "Hero")
-    assert store.reads == 1
-    await submit(store, "Hero", "cost", "5")
-    assert store.reads == 2
+async def test_an_unfinished_item_of_the_old_editor_can_be_finished(store):
+    store.add("_new_1700000000", "", 0)
+    panel, it = await editing(store, "Unfinished")
+    assert lines(panel)["Name"] == "Not set"
+    assert lines(panel)["Description"] == "Not set"
+    sent, modal = await fill(panel, "Change Name", "Sword")
+    assert modal.children[0].default is None
+    assert store.wrote() == [("field", GUILD, "_new_1700000000", "name", "Sword")]
+
+
+async def test_the_fullest_admin_panel_fits_one_message(store):
+    long = "W" * 5000
+    for number in range(60):
+        store.add(f"{number} {long}", long, 2**31 - 1, True, 2**31 - 1)
+    store.rows[0][6:8] = [long, 4101818400]
+    panel, it = await editing(store)
+    sizes = []
+    for page in range(panel.pages):
+        panel.page = page
+        await panel.refresh()
+        json.dumps(panel.to_components())
+        sizes.append(measured(panel))
+    panel.opened = store.rows[0][0]
+    await panel.refresh()
+    sizes.append(measured(panel))
+    panel.expired = True
+    panel.draw()
+    sizes.append(measured(panel))
+    panel.expired = False
+    assert max(parts for parts, _ in sizes) <= 40
+    assert max(text for _, text in sizes) <= 4000
+
+
+@pytest.mark.parametrize(
+    "stored, shown, prefilled",
+    [
+        ("250", "**250**", "250"),
+        (2**31 - 1, "**2,147,483,647**", "2147483647"),
+        ("99999999999", "`99999999999`", None),
+        ("2147483648", "`2147483648`", None),
+        ("free", "`free`", None),
+    ],
+)
+async def test_the_cost_form_starts_empty_for_a_cost_that_cannot_be_charged(
+    store, stored, shown, prefilled
+):
+    store.add("Sword", cost=stored)
+    panel, it = await editing(store, "Sword")
+    assert f"{MORA} {shown}" in " ".join(texts(panel))
+    sent, modal = await fill(panel, "Change Cost", "5")
+    assert modal.children[0].default == prefilled
+    assert store.wrote() == [("cost", GUILD, "Sword", "5")]
+
+
+async def test_an_item_that_cannot_be_sold_is_shown_unavailable(store):
+    store.add("404", cost=300)
+    store.add("Sword", cost="99999999999")
+    store.add("Old", cost=100, stock=None)
+    store.balances = {"guild_mora": 1000}
+    view, it = await opened(store)
+    assert sorted(buttons(view), key=str) == [
+        ("100", MORA, True, False),
+        ("Unavailable", None, False, True),
+        ("Unavailable", None, False, True),
+    ]
+    assert json.dumps(view.to_components())
+
+
+async def test_an_expired_shop_shows_what_cannot_be_sold_as_unavailable(store):
+    store.add("404", cost=300)
+    store.add("Sword", cost="99999999999")
+    store.add("Gem", cost=100)
+    store.balances = {"guild_mora": 1000}
+    view, it = await opened(store)
+    view.retire()
+    view.draw()
+    shown = texts(view)
+    assert "**Unknown Role**\nperk\nUnavailable" in shown
+    assert "**Sword**\nperk\nUnavailable" in shown
+    assert f"**Gem**\nperk\n{MORA} **100**" in shown
+    assert not any("**0**" in text for text in shown)
