@@ -56,13 +56,12 @@ PLACEHOLDERS = {
 }
 # The most of a message's opening line the panel shows.
 SUMMARY_LENGTH = 100
-NO_CHANNEL = "Not set. New members get nothing until you pick one."
+NOTHING_SENT = "New members get nothing until the channel and the message are set."
 CHANNEL_GONE = "The channel set before no longer exists. Pick a new one."
-NO_MESSAGE = "Not written yet. New members get nothing until it has text or an embed."
-CARD_WITHOUT_BACKGROUND = "On, but no card is drawn until a background is uploaded."
-BACKGROUND_SET = "Uploaded. Replace it with `/welcome upload`."
-NO_BACKGROUND = "Not uploaded. Add one with `/welcome upload`."
-SAMPLE_HINT = "Sends the welcome message to the channel as if you had just joined."
+NO_MESSAGE = "Not written yet"
+CARD_WITHOUT_BACKGROUND = "No card is drawn until a background is uploaded."
+BACKGROUND_SET = "Uploaded, replace it with `/welcome upload`"
+NO_BACKGROUND = "Not uploaded, add one with `/welcome upload`"
 CARD_NEEDS_BACKGROUND = (
     f"{NO} This server has no background image yet. Add one with `/welcome upload`"
     " first."
@@ -549,9 +548,8 @@ def summary(editor: WelcomeEditor) -> str:
     texts = (editor.message_content, data["title"], data["description"])
     first = next((text.strip() for text in texts if text.strip()), "")
     if not first:
-        return "Opens with a preview."
-    opening = discord.utils.escape_markdown(first.splitlines()[0][:SUMMARY_LENGTH])
-    return f"{opening}\nOpens with a preview."
+        return "Written"
+    return discord.utils.escape_markdown(first.splitlines()[0][:SUMMARY_LENGTH])
 
 
 async def current(guild_id: int, fresh: bool = True):
@@ -575,6 +573,7 @@ class WelcomePanel(panels.Panel):
     """The /welcome settings panel."""
 
     title = "Welcome Messages"
+    emoji = "👋"
     intro = (
         "New members are greeted in a channel you choose, with your own message and"
         " a card that shows their avatar and name."
@@ -593,46 +592,50 @@ class WelcomePanel(panels.Panel):
         editor = self.editor
         if not editor:
             return []
-        card = "Turn Off Card" if editor.welcome_image_enabled else "Turn On Card"
+        card = editor.welcome_image_enabled
+        unset = summary(editor) == NO_MESSAGE or not editor.channel_id
+        undrawn = editor.welcome_image_enabled and not self.has_background
         return [
             panels.Setting(
                 "Channel",
                 self.channel_value(),
                 self.channel_select(
-                    self.set_channel, editor.channel_id, clearable=False
+                    self.set_channel,
+                    editor.channel_id,
+                    clearable=False,
+                    placeholder="Select the welcome channel",
                 ),
             ),
             panels.Setting(
                 "Message",
                 summary(editor),
-                self.button("Edit Message", self.edit_message),
+                [
+                    self.button("Edit Message", self.edit_message),
+                    self.button("Send Sample", self.send_sample),
+                ],
+            ),
+            *([panels.Note(NOTHING_SENT)] if unset else []),
+            panels.Heading("Welcome Card"),
+            panels.Setting(
+                "Card",
+                panels.state(card),
+                self.toggle(card, self.toggle_card, self.toggle_card, "Card"),
             ),
             panels.Setting(
-                "Welcome Card", self.card_value(), self.button(card, self.toggle_card)
-            ),
-            panels.Setting(
-                "Card Background",
+                "Background",
                 BACKGROUND_SET if self.has_background else NO_BACKGROUND,
             ),
-            panels.Setting(
-                "Sample", SAMPLE_HINT, self.button("Send Sample", self.send_sample)
-            ),
+            *([panels.Note(CARD_WITHOUT_BACKGROUND)] if undrawn else []),
         ]
 
     def channel_value(self) -> str:
-        """Gives the channel in words: its mention, or why nobody is welcomed."""
+        """Gives the channel in words: its mention, or that it is not set or gone."""
         channel_id = self.editor.channel_id
         if not channel_id:
-            return NO_CHANNEL
+            return "Not set"
         if not self.guild.get_channel(channel_id):
             return CHANNEL_GONE
         return f"<#{channel_id}>"
-
-    def card_value(self) -> str:
-        """Gives whether the card is on, and when it is on without a background."""
-        if not self.editor.welcome_image_enabled:
-            return "Off"
-        return "On" if self.has_background else CARD_WITHOUT_BACKGROUND
 
     def off_warning(self):
         """Names what turning off deletes."""
@@ -762,7 +765,8 @@ class OnWelcomeMemberJoin(commands.Cog):
 
     @commands.Cog.listener()
     async def on_member_join(self, member):
-        await greet(self.client, member)
+        with contextlib.suppress(discord.Forbidden):
+            await greet(self.client, member)
 
 
 async def setup(bot: commands.Bot) -> None:

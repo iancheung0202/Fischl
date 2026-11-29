@@ -9,7 +9,6 @@ from discord.ext import commands
 from discord.ui import (
     ActionRow,
     Button,
-    Container,
     Section,
     Select,
     Separator,
@@ -18,7 +17,10 @@ from discord.ui import (
 
 from commands.Events import buy
 from commands.Events.config import (
+    BALANCE_COMMAND,
     CURRENCY_INFO,
+    NO_STOCK_EMOTE,
+    REPLY_EMOTE,
     SHOP_CURRENCY_FILTERS,
     SHOP_SORT_OPTIONS,
 )
@@ -39,7 +41,6 @@ from commands.Events.helperFunctions import (
 )
 from shared.Utility import panels, times
 from utils.commands import SlashCommand
-from utils.pagination import NEXT_EMOJI, PREV_EMOJI, SUPER_NEXT_EMOJI, SUPER_PREV_EMOJI
 from utils.replies import NO, WENT_WRONG, YES, failed, listed, say
 
 # An item is [name, description, cost, multiple, stock, currency, pending stock, pending time];
@@ -55,11 +56,23 @@ SORTS = {
 DEFAULT_SORT = "Cost, High to Low"
 MULTIPLIERS = {"k": 10**3, "m": 10**6, "b": 10**9, "t": 10**12}
 # What one message holds, the entries a page shows, and how long a name and a description are shown.
-COMPONENT_LIMIT, TEXT_LIMIT, PER_PAGE = 40, 4000, 8
+PER_PAGE = 8
 NAME_SHOWN, TEXT_SHOWN = 100, 200
+# How much of a description and of a name the members' list shows, so eight of the longest fit one message.
+LIST_SHOWN, HEAD_SHOWN = 150, 60
 # The longest name, description and cost an admin can type, and the largest number the database keeps.
 NAME_LIMIT, DESCRIPTION_LIMIT, COST_LIMIT, LARGEST = 50, 150, 10, buy.LARGEST
 QUIET = discord.AllowedMentions.none()
+# What starts a line hanging under an entry, the mark of an item that can be bought again, and the heavy line the controls sit under.
+HANG = REPLY_EMOTE
+AGAIN = "🔄"
+HIDDEN = "*Hidden from members until it has a name.*"
+UNNAMED = "hidden until it has a name"
+TITLE_ONLY = "None, the name is the title"
+# The gap between an entry's number and its name, and the words for each order.
+GAP = "ㅤ"
+ORDERS = {False: "Ascending", True: "Descending"}
+WHEN_HINT = "tomorrow 18:00, in 3 days (UTC)"
 CHANGE = re.compile(r"([+-]?)\s*(\d{1,9})")
 BAD_COST = (
     f"{NO} The cost must be a whole number from 1 to {LARGEST:,}. You can write it"
@@ -158,12 +171,11 @@ def sort_name(guild, name) -> str:
 
 def wallet_line(funds: dict) -> str:
     """Gives a member's balances in words, or nothing when no currency is in use."""
-    held = [
+    return listed(
         f"{CURRENCY_INFO[currency]['emoji']} **{funds[currency]:,}**"
         for currency in CURRENCY_INFO
         if currency in funds
-    ]
-    return listed(held)
+    )
 
 
 async def read_funds(pool, uid: int, gid: int, currencies) -> dict:
@@ -216,6 +228,7 @@ class Listing(panels.Panel):
     command = ""
     color = discord.Color.gold()
     edit_label = ""
+    amount_word = "Cost"
     sorts = SORTS
     default_sort = DEFAULT_SORT
 
@@ -279,7 +292,7 @@ class Listing(panels.Panel):
         raise NotImplementedError
 
     def row(self, entry):
-        """Gives one entry as a component; without a control once the list has expired."""
+        """Gives one entry as a component."""
         raise NotImplementedError
 
     def shown(self) -> list:
@@ -298,86 +311,45 @@ class Listing(panels.Panel):
             reverse=largest_first,
         )
 
-    def where(self) -> str:
-        """Gives the small line saying the order, the filter and the page."""
-        parts = [f"Sorted by {self.sort.lower()}."]
-        if self.currency != "all":
-            only = CURRENCY_INFO[self.currency]["filter_label"]
-            parts.append(f"Showing {only} only.")
-        parts.append(f"Page {self.page + 1} of {self.pages}.")
-        return "-# " + " ".join(parts)
+    def accent(self) -> discord.Color:
+        """Gives the list's own color."""
+        return self.color
 
-    def draw(self) -> None:
-        """Builds the list from what `load` read; ValueError when Discord would refuse it."""
-        self.clear_items()
+    def parts(self) -> list:
+        """Gives the list from top to bottom: the heading, one page of entries, the pages, and the menus and the admins' button under the divider."""
         shown = self.shown()
         self.pages = max(1, -(-len(shown) // PER_PAGE))
         self.page = max(0, min(self.page, self.pages - 1))
-        frame = Container(accent_color=self.color)
-        top = self.heading()
-        if shown:
-            top += f"\n{self.where()}"
-        frame.add_item(TextDisplay(top))
-        for entry in shown[self.page * PER_PAGE : (self.page + 1) * PER_PAGE]:
-            frame.add_item(self.row(entry))
-        if not shown:
-            frame.add_item(TextDisplay(self.nothing()))
-        rows = [] if self.expired else self.controls()
-        if rows or self.expired:
-            frame.add_item(Separator())
-        if self.expired:
-            again = SlashCommand(self.command)
-            frame.add_item(
-                TextDisplay(f"-# These controls have timed out. Run {again} again.")
-            )
-        for one in rows:
-            frame.add_item(one)
-        self.add_item(frame)
-        self.measure()
+        first = self.page * PER_PAGE
+        parts = [TextDisplay(self.heading())]
+        parts += [
+            self.row(place, entry)
+            for place, entry in enumerate(shown[first : first + PER_PAGE], first + 1)
+        ]
+        parts.append(TextDisplay(self.footer() if shown else self.nothing()))
+        if self.pages > 1:
+            parts.append(self.pager())
+        rows = self.controls()
+        if rows:
+            parts.append(Separator(spacing=panels.LARGE))
+        return parts + rows
 
-    def measure(self) -> None:
-        """Raises ValueError when the list would not fit one message."""
-        parts = list(self.walk_children())
-        text = sum(len(one.content) for one in parts if isinstance(one, TextDisplay))
-        if len(parts) > COMPONENT_LIMIT or text > TEXT_LIMIT:
-            raise ValueError(
-                f"{type(self).__name__} has {len(parts)} components and {text}"
-                f" characters; Discord takes {COMPONENT_LIMIT} and {TEXT_LIMIT}."
-            )
+    def footer(self) -> str:
+        """Gives the line under the entries saying their order."""
+        by, largest_first, _ = self.sorts.get(self.sort, self.sorts[self.default_sort])
+        word = self.amount_word if by == "amount" else "Name"
+        return f"*Sorted by {word} in {ORDERS[largest_first]} order*"
 
     def controls(self) -> list:
-        """Gives the rows under the entries: the pages, the order, the currency, and the admins' button."""
+        """Gives the rows under the divider: the order, the currency when there is more than one, and the admins' button."""
         rows = []
-        if self.pages > 1:
-            rows.append(self.pager())
-        if self.entries:
+        if len(self.entries) > 1:
             rows.append(ActionRow(self.sort_menu()))
+        if self.currency != "all" or len(set(map(self.currency_of, self.entries))) > 1:
             rows.append(ActionRow(self.currency_filter()))
         if self.admin:
             rows.append(ActionRow(self.button(self.edit_label, self.edit)))
         return rows
-
-    def pager(self) -> ActionRow:
-        """Gives the row that goes to the first, previous, next and last page."""
-        last = self.pages - 1
-        steps = (
-            (SUPER_PREV_EMOJI, 0, self.page == 0),
-            (PREV_EMOJI, self.page - 1, self.page == 0),
-            (NEXT_EMOJI, self.page + 1, self.page == last),
-            (SUPER_NEXT_EMOJI, last, self.page == last),
-        )
-        return ActionRow(
-            *(
-                self.button(
-                    None, functools.partial(self.go, page), emoji=emoji, disabled=off
-                )
-                for emoji, page, off in steps
-            )
-        )
-
-    async def go(self, page: int, interaction: discord.Interaction) -> None:
-        """Shows another page."""
-        self.page = page
 
     def menu(self, placeholder, options, handler) -> Select:
         """Gives a menu that runs `handler(interaction, value)` and shows the list again."""
@@ -395,7 +367,7 @@ class Listing(panels.Panel):
             discord.SelectOption(label=label, emoji=emoji, default=label == self.sort)
             for label, (_, _, emoji) in self.sorts.items()
         ]
-        return self.menu("Sort the list", options, self.set_sort)
+        return self.menu("Sort by", options, self.set_sort)
 
     def currency_filter(self) -> Select:
         """Gives the menu that keeps the entries of one currency."""
@@ -468,61 +440,88 @@ class ShopView(Listing):
         return entry[0]
 
     def heading(self) -> str:
-        """Gives the shop's title, the member's balances and their discount."""
-        lines = [f"## {clip(self.guild.name, NAME_SHOWN)}'s Shop"]
+        """Gives the shop's title and the lines under it: the member's balances, how to buy, their discount and what the repeat mark means."""
+        lines = [f"## {clip(self.guild.name, NAME_SHOWN)}'s Server Shop"]
         if self.funds:
-            lines.append(f"{self.member.mention}, you have {wallet_line(self.funds)}.")
+            lines.append(
+                f"{HANG} *{self.member.mention}, you have {wallet_line(self.funds)}."
+                f" To check your inventory, use {SlashCommand(BALANCE_COMMAND)}.*"
+            )
+        if self.entries:
+            lines.append(
+                f"{HANG} *To buy an item, press its price or use"
+                f" {SlashCommand('buy')}.*"
+            )
         if self.discount > 0 and self.entries:
-            lines.append(f"Your {self.discount}% discount is already in the prices.")
+            lines.append(
+                f"{HANG} *Your `{self.discount}%` discount is already in the prices.*"
+            )
+        if any(item[3] for item in self.entries):
+            lines.append(
+                f"{HANG} *A {AGAIN} means the item can be bought more than once.*"
+            )
         return "\n".join(lines)
 
     def nothing(self) -> str:
         """Says the shop is empty, or that the filter left nothing."""
         if self.entries:
-            only = CURRENCY_INFO[self.currency]["filter_label"]
+            costs = get_currency_display(self.currency)
             return (
-                f"Nothing here is paid in {only}. Pick another currency in the filter."
+                f"### No Items Found\nNothing in this shop costs {costs}. Pick"
+                " another currency in the filter."
             )
-        if self.admin and not self.expired:
-            return (
-                "There is nothing for sale yet. Add the first item with **Edit Shop**."
-            )
-        return "There is nothing for sale yet."
+        if self.admin:
+            return "### This Shop Is Empty\nAdd the first item with **Edit Shop**."
+        return "### This Shop Is Empty\nAn admin can add the first item."
 
     def price(self, item) -> int:
         """Gives what this member pays for an item, or None for a price that cannot be charged."""
         cost = buy.cost_of(item)
         return None if cost is None else apply_discount(cost, self.discount)
 
+    def blocker(self, item):
+        """Gives what stops this member from buying an item, or None."""
+        role = buy.role_of(self.guild, item[0])
+        funds = self.funds.get(currency_of(item), -1)
+        return buy.blocker(item, role, self.member, self.owned, funds, self.price(item))
+
     def details(self, item) -> str:
-        """Gives the small line under an item: what is left, whether it can be bought again, the price before the discount."""
-        parts = []
-        if item[4] == 0:
-            parts.append("sold out")
-        elif item[4] > 0:
-            parts.append(f"{item[4]:,} left")
-        if item[3]:
-            parts.append("can be bought more than once")
-        if (self.price(item) or 0) < (buy.cost_of(item) or 0):
-            parts.append(f"was {buy.cost_of(item):,}")
-        text = ", ".join(parts)
-        return f"\n-# {text[0].upper()}{text[1:]}" if text else ""
+        """Gives the quoted lines under an item: its role, its description, what is left, its price before the discount and what the member is short of."""
+        lines = []
+        if is_role(item[0]):
+            lines.append(f"> **Role:** {shown_name(self.guild, item[0])}")
+        if f"{item[1]}".strip():
+            lines.append(f"> **Description:** {clip(item[1], LIST_SHOWN)}")
+        if item[4] > 0:
+            lines.append(f"> **Remaining:** `{item[4]:,}`")
+        elif item[4] == 0:
+            lines.append(f"> **Remaining:** {NO_STOCK_EMOTE} `0`")
+        cost, full = self.price(item), buy.cost_of(item)
+        if cost is not None and cost < full:
+            lines.append(f"> **Before Discount:** `{full:,}`")
+        if self.blocker(item) == buy.SHORT:
+            short = cost - self.funds.get(currency_of(item), 0)
+            lines.append(f"> **Missing:** `{short:,}`")
+        return "".join(f"\n{line}" for line in lines)
+
+    def title(self, place, item) -> str:
+        """Gives an item's place in the list, its name in plain words and its repeat mark, as the old shop headed each item."""
+        name = clip(plain_name(self.guild, item[0]).removeprefix("@"), HEAD_SHOWN)
+        return f"**{place}{GAP} {name}{f' {AGAIN}' if item[3] else ''}**"
 
     def buy_button(self, item) -> Button:
         """Gives the button showing an item's price: green when the member can buy it, grey and off when they cannot."""
         name, cost = item[0], self.price(item)
-        role = buy.role_of(self.guild, name)
-        funds = self.funds.get(currency_of(item), -1)
-        stopped = buy.blocker(item, role, self.member, self.owned, funds, cost)
+        role, stopped = buy.role_of(self.guild, name), self.blocker(item)
         emoji, label = get_currency_display(currency_of(item)), f"{cost or 0:,}"
         if stopped == buy.BROKEN:
-            emoji, label = None, "Unavailable"
+            emoji, label = NO, "Unavailable"
         elif stopped == buy.OWNED and role is not None:
             stopped, emoji, label = None, None, "Restore Role"
         elif stopped in (buy.HELD, buy.OWNED):
-            emoji, label = None, "Owned"
+            emoji, label = YES, "Owned"
         elif stopped == buy.SOLD:
-            emoji, label = None, "Sold Out"
+            emoji, label = NO_STOCK_EMOTE, "Sold Out"
         return self.button(
             label,
             functools.partial(self.buy_item, name),
@@ -531,20 +530,9 @@ class ShopView(Listing):
             disabled=bool(stopped),
         )
 
-    def row(self, item):
-        """Gives one item with its Buy button, or with its price in words once the shop has expired."""
-        text = f"**{shown_name(self.guild, item[0])}**"
-        if f"{item[1]}".strip():
-            text += f"\n{clip(item[1], TEXT_SHOWN)}"
-        text += self.details(item)
-        if self.expired:
-            cost = self.price(item)
-            price = f"{get_currency_display(currency_of(item))} **{cost or 0:,}**"
-            if cost is None or (
-                str(item[0]).isdigit() and buy.role_of(self.guild, item[0]) is None
-            ):
-                price = "Unavailable"
-            return TextDisplay(f"{text}\n{price}")
+    def row(self, place, item):
+        """Gives one item with its Buy button beside it."""
+        text = self.title(place, item) + self.details(item)
         return Section(text, accessory=self.buy_button(item))
 
     async def buy_item(self, name, interaction: discord.Interaction) -> None:
@@ -582,7 +570,18 @@ def cost_words(item) -> str:
 
 def stock_words(item) -> str:
     """Gives an item's stock in words."""
+    if item[4] == 0:
+        return "Sold out"
     return "Unlimited" if item[4] == -1 else f"`{item[4]:,}` left"
+
+
+def summary(item) -> str:
+    """Gives an item's price, stock and limit on one line, for the admins' list."""
+    price = f"{get_currency_display(currency_of(item))} {cost_words(item)}"
+    if buy.is_draft(item):
+        return f"{price}, {UNNAMED}"
+    marks = ([] if item[4] == -1 else [stock_words(item)]) + [AGAIN] * bool(item[3])
+    return ", ".join([price, *marks])
 
 
 def change_words(change: str) -> str:
@@ -598,15 +597,28 @@ def change_words(change: str) -> str:
     return f"set to `{amount:,}`"
 
 
-class ShopAdmin(panels.Panel):
-    """The private panel admins edit the shop in: the list of items, and one item's settings once it is opened."""
+class Editor(panels.Panel):
+    """A private panel admins edit entries in, one entry opened at a time."""
 
-    title = "Shop Items"
-    intro = (
-        f"Members buy these in {SlashCommand('shop')} or with {SlashCommand('buy')}."
-    )
     apology = WENT_WRONG
     status = False
+
+    def tabs(self) -> list:
+        """Gives the way back to the list from an opened entry."""
+        return [self.back(self.close)] if self.opened is not None else []
+
+    async def close(self, interaction) -> None:
+        """Shows the list of entries again."""
+        self.opened = None
+
+
+class ShopAdmin(Editor):
+    """The private panel admins edit the shop in: the list of items, and one item's settings once it is opened."""
+
+    listing = "🛒 Shop Items"
+    about = (
+        f"Members buy these in {SlashCommand('shop')} or with {SlashCommand('buy')}."
+    )
 
     def __init__(self, interaction: discord.Interaction):
         super().__init__(interaction)
@@ -629,6 +641,10 @@ class ShopAdmin(panels.Panel):
         self.item = next((one for one in self.items if one[0] == self.opened), None)
         if self.item is None:
             self.opened = None
+        self.title, self.intro = self.listing, self.about
+        if self.item:
+            self.title = f"🛒 {plain_name(self.guild, self.item[0])}"
+            self.intro = HIDDEN if buy.is_draft(self.item) else ""
 
     def settings(self) -> list:
         """Lists the items, or the settings of the opened one."""
@@ -643,23 +659,17 @@ class ShopAdmin(panels.Panel):
         rows = [
             panels.Setting(
                 "Add Item",
-                f"A new item is a title paid in {CURRENCY_INFO['guild_mora']['label']}"
-                " and bought once per member. Open it afterwards to sell a role or to"
-                " change the rest.",
+                f"A title for {CURRENCY_INFO['guild_mora']['label']}, once per member",
                 self.form("Add Item", "Add Item", boxes, self.create),
-            )
+            ),
+            panels.Note("Edit an item to sell a role or change the rest."),
         ]
         for item in self.items:
-            hidden = ", hidden from members until it has a name"
             rows.append(
                 panels.Setting(
                     plain_name(self.guild, item[0]),
-                    f"{get_currency_display(currency_of(item))} {cost_words(item)},"
-                    f" {stock_words(item).lower()}"
-                    f"{hidden if buy.is_draft(item) else ''}",
-                    self.button(
-                        "Edit Item", functools.partial(self.open_item, item[0])
-                    ),
+                    summary(item),
+                    self.button("Edit", functools.partial(self.open_item, item[0])),
                 )
             )
         return rows
@@ -676,14 +686,16 @@ class ShopAdmin(panels.Panel):
             panels.box(
                 "Stock, empty for unlimited", stock, required=False, max_length=10
             ),
-            panels.box("Change On, empty for now", required=False, max_length=40),
+            panels.box(
+                "Change On, empty for now",
+                required=False,
+                max_length=40,
+                placeholder=WHEN_HINT,
+            ),
         ]
         scheduled = ""
         if len(item) > 7 and item[6] is not None and item[7] is not None:
-            scheduled = (
-                f"\nScheduled, {change_words(item[6])} <t:{int(item[7])}:F>"
-                f" (<t:{int(item[7])}:R>)"
-            )
+            scheduled = f", {change_words(item[6])} on <t:{int(item[7])}:f>"
         return [
             panels.Setting(
                 "Name",
@@ -697,12 +709,7 @@ class ShopAdmin(panels.Panel):
             ),
             panels.Setting(
                 "Role",
-                (
-                    "Members who buy this get the role."
-                    if is_role(name)
-                    else "Members get the name as a title. Pick a role to sell the"
-                    " role instead."
-                ),
+                shown_name(self.guild, name) if is_role(name) else TITLE_ONLY,
                 self.role_select(self.set_role, role and role.id),
             ),
             panels.Setting(
@@ -738,41 +745,26 @@ class ShopAdmin(panels.Panel):
             ),
             panels.Setting(
                 "Stock",
-                f"{stock_words(item)}{scheduled}\n-# To change it later, also fill in"
-                " a date such as `tomorrow 18:00` or `in 3 days`. Dates are read in"
-                " UTC.",
+                f"{stock_words(item)}{scheduled}",
                 self.form("Change Stock", "Stock", when, self.set_stock),
             ),
             panels.Setting(
                 "Repeat Purchases",
-                (
-                    "A member can buy this more than once."
-                    if item[3]
-                    else "A member can buy this once."
-                ),
+                f"{AGAIN} Any number of times" if item[3] else "Once per member",
                 self.button(
                     "Allow Once" if item[3] else "Allow Repeats", self.toggle_repeat
                 ),
             ),
             panels.Setting(
                 "Remove Item",
-                "Deletes this item from the shop. Members keep what they bought.",
+                "Members keep what they bought",
                 self.button("Remove Item", self.remove, discord.ButtonStyle.danger),
-            ),
-            panels.Setting(
-                "All Items",
-                "Go back to the list of items.",
-                self.button("Show Items", self.close_item),
             ),
         ]
 
     async def open_item(self, name, interaction) -> None:
         """Shows one item's settings."""
         self.opened = name
-
-    async def close_item(self, interaction) -> None:
-        """Shows the list of items again."""
-        self.opened = None
 
     async def current(self, interaction):
         """Gives the opened item as stored now, or says it is gone and gives None."""

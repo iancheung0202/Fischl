@@ -25,24 +25,24 @@ async def test_maths_pays_the_first_right_answer_once(client):
     channel = Channel()
     await maths.simpleMathGame(channel, client)
     game = channel.last
-    assert game.embed.title == "Simple Math Game 🧮"
-    assert "One try per person!" in game.embed.description
+    assert game.embed.title == "Simple Math Game"
+    assert "You get one guess." in game.embed.description
     right = next(i for i, child in enumerate(game.view.children) if child.right)
     wrong = next(i for i, child in enumerate(game.view.children) if not child.right)
 
     missed = await press(client, game, 5, index=wrong)
-    assert missed.said == ["Wrong! <:no:1036810470860013639>"]
+    assert missed.said == ["<:no:1036810470860013639> Wrong answer."]
     again = await press(client, game, 5, index=right)
     assert again.said == [
-        "<:no:1036810470860013639> You've already guessed. You only get one try."
+        "<:no:1036810470860013639> You've already guessed. You only get one guess."
     ]
 
     await asyncio.gather(
         press(client, game, 6, index=right), press(client, game, 7, index=right)
     )
     assert await mora(client.pool) == {6: game.view.reward}
-    assert "<@6> solved it correctly" in game.embed.description
-    assert "First to answer" not in game.embed.description
+    assert "<@6> picked **" in game.embed.description
+    assert "First to pick" not in game.embed.description
     assert game.embed.color == discord.Color.green()
     assert game.view.children[right].style == discord.ButtonStyle.success
     assert all(child.disabled for child in game.view.children)
@@ -62,9 +62,14 @@ async def test_maths_question_has_five_different_answers():
 async def test_maths_greys_its_buttons_when_time_runs_out(client):
     channel = Channel()
     await maths.simpleMathGame(channel, client)
-    await channel.last.view.on_timeout()
+    view = channel.last.view
+    await view.on_timeout()
     assert all(child.disabled for child in channel.last.view.children)
     assert len(channel.last.view.children) == 5
+    right = next(child for child in view.children if child.right)
+    assert button_styles(view) == {right.label: discord.ButtonStyle.success}
+    assert channel.last.embed.color == common.OVER
+    assert f"> **Answer:** {right.label}" in channel.last.embed.description
 
 
 # --- Tic Tac Tok ---
@@ -73,14 +78,16 @@ async def test_maths_greys_its_buttons_when_time_runs_out(client):
 async def test_tictactoe_needs_two_recent_members(client):
     channel = Channel([member(5)])
     await tictactoe.ticTacTok(channel, client)
-    assert channel.sent == []
+    assert channel.texts() == [
+        f"{NO_EMOTE} Not enough members have chatted here recently for this game."
+    ]
 
 
 async def test_tictactoe_turns_win_and_payment(client):
     channel = Channel([member(5), member(1, bot=True), member(5), member(6)])
     await tictactoe.ticTacTok(channel, client)
     game = channel.last
-    assert game.content.endswith("<@5>'s turn!")
+    assert game.content.endswith("<@5>'s turn.")
     assert game.embed.title == "Tic Tac Tok"
 
     assert (await press(client, game, 6, index=0)).said == [
@@ -91,11 +98,11 @@ async def test_tictactoe_turns_win_and_payment(client):
     ]
     for player, square in ((5, 0), (6, 3), (5, 1), (6, 4)):
         await press(client, game, player, index=square)
-    assert game.content.endswith("<@5>'s turn!")
+    assert game.content.endswith("<@5>'s turn.")
     await asyncio.gather(
         press(client, game, 5, index=2), press(client, game, 5, index=8)
     )
-    assert game.content.startswith("🎉 <@5> won the Tic Tac Tok match")
+    assert game.content.startswith("<@5> got 3 in a line and won ")
     assert await mora(client.pool) == {5: game.view.reward}
     styles = [child.style for child in game.view.children]
     assert styles[:3] == [discord.ButtonStyle.success] * 3
@@ -111,7 +118,7 @@ async def test_tictactoe_draw_pays_nobody(client):
     order = [0, 1, 2, 4, 3, 5, 7, 6, 8]
     for turn, square in enumerate(order):
         await press(client, game, 5 if turn % 2 == 0 else 6, index=square)
-    assert game.content == "It's a draw!"
+    assert game.content == "It's a draw. Nobody wins Mora this time."
     assert await mora(client.pool) == {}
     assert all(child.disabled for child in game.view.children)
 
@@ -130,20 +137,20 @@ async def test_boss_pays_every_attacker_with_the_bonuses(client, monkeypatch):
     view = game.view
     assert view.max_hp == 3000
     for _ in range(40):
-        await press(client, game, 5, label="Attack!")
-    await asyncio.gather(*(press(client, game, 6, label="Attack!") for _ in range(30)))
+        await press(client, game, 5, label="Attack")
+    await asyncio.gather(*(press(client, game, 6, label="Attack") for _ in range(30)))
     assert view.current_hp == 0 and view.total_damage == 3000
-    late = await press(client, game, 7, label="Attack!")
+    late = await press(client, game, 7, label="Attack")
     assert late.said == ["<:no:1036810470860013639> The boss is already defeated."]
-    assert "BOSS DEFEATED" in game.embed.description
+    assert "The boss is defeated!" in game.embed.description
     assert view.attack.disabled
 
     await view.update_loop()
     result = channel.last.embed
-    assert result.title.startswith("Boss Defeated! - ")
+    assert result.title == "Boss Battle Blitz"
     assert await mora(client.pool) == {5: 3000 + 2000 + 2000, 6: 3000 + 1000 + 1500}
-    assert "🥇 **Best Damage Dealer!**" in result.description.split("\n")[2]
-    assert "🗡️ **Last Hit!**" in result.description.split("\n")[3]
+    assert "🥇 **Most Damage**" in result.description.split("\n")[2]
+    assert "🗡️ **Last Hit**" in result.description.split("\n")[3]
 
 
 async def test_boss_escapes_when_time_runs_out(client, monkeypatch):
@@ -151,11 +158,15 @@ async def test_boss_escapes_when_time_runs_out(client, monkeypatch):
     channel = Channel()
     await boss.defeatTheBoss(channel, client)
     view = channel.last.view
-    await press(client, channel.last, 5, label="Attack!")
+    game = channel.last
+    await press(client, game, 5, label="Attack")
     view.start_time -= 61
     await view.update_loop()
-    assert channel.last.embed.title == "Boss Escaped!"
+    assert "got away" in channel.last.embed.description
     assert await mora(client.pool) == {}
+    assert game.view is view and view.attack.disabled
+    late = await press(client, game, 7, label="Attack")
+    assert late.said == ["<:no:1036810470860013639> The boss already got away."]
 
 
 # --- Match the PFP, Know Your Members, Memory Game ---
@@ -165,7 +176,7 @@ async def test_pfp_needs_three_recent_members(client):
     channel = Channel([member(5), member(6), member(5)])
     await guess.matchThePFP(channel, client)
     assert channel.texts() == [
-        f"{guess.NO_EMOTE} Not enough members have chatted here recently for this game."
+        f"{NO_EMOTE} Not enough members have chatted here recently for this game."
     ]
 
 
@@ -180,26 +191,27 @@ async def test_pfp_tells_members_with_one_name_apart(client, monkeypatch):
     assert game.embed.image.url == "https://cdn/6.png"
 
     missed = await press(client, game, 8, index=0)
-    assert missed.said == [f"Wrong! {guess.NO_EMOTE}"]
-    assert (await press(client, game, 8, index=1)).said == [
-        f"{guess.NO_EMOTE} You've already guessed. You only get one try."
-    ]
+    assert missed.said == [common.WRONG]
+    assert (await press(client, game, 8, index=1)).said == [common.ALREADY_GUESSED]
     await press(client, game, 9, index=1)
     assert await mora(client.pool) == {9: game.view.reward}
     assert game.embed.description.startswith("<@9> ")
-    assert "guessed **Twin** correctly" in game.embed.description
-    assert (await press(client, game, 10, index=1)).said == [
-        f"{guess.NO_EMOTE} You've already guessed. You only get one try."
-    ]
+    assert "guessed **Twin** and won" in game.embed.description
+    assert (await press(client, game, 10, index=1)).said == [common.ALREADY_GUESSED]
     assert await mora(client.pool) == {9: game.view.reward}
 
 
 async def test_guess_view_times_out(client):
     channel = Channel([member(5), member(6), member(7)])
     await guess.matchThePFP(channel, client)
-    await channel.last.view.on_timeout()
-    assert channel.last.view is None
-    assert channel.last.embed.description == guess.TIMED_OUT
+    view = channel.last.view
+    await view.on_timeout()
+    assert channel.last.view is view
+    assert all(child.disabled for child in view.children)
+    assert channel.last.embed.description.startswith(
+        "⏳ Time's up. Nobody guessed right."
+    )
+    assert channel.last.embed.image.url
 
 
 async def test_know_your_members_asks_about_join_dates(client, monkeypatch):
@@ -215,7 +227,7 @@ async def test_know_your_members_asks_about_join_dates(client, monkeypatch):
     channel.guild.fetch_member = fetch
     await guess.knowYourMembers(channel, client)
     assert channel.texts() == [
-        f"{guess.NO_EMOTE} Not enough members have chatted here recently for this game."
+        f"{NO_EMOTE} Not enough members have chatted here recently for this game."
     ]
 
     def joined(uid):
@@ -230,12 +242,12 @@ async def test_know_your_members_asks_about_join_dates(client, monkeypatch):
     await guess.knowYourMembers(channel, client)
     game = channel.last
     assert game.embed.description.startswith(
-        "Which member has been in **Server** longer?"
+        "**Which member has been in **Server** longer?**"
     )
     right = next(child for child in game.view.children if child.right)
     assert right.label == "member5"
     await press(client, game, 9, label="member5")
-    assert "**Server Join Dates:**" in game.embed.description
+    assert "> **member5:** joined <t:" in game.embed.description
     assert await mora(client.pool) == {9: game.view.reward}
 
 
@@ -253,12 +265,12 @@ async def test_memory_game_hides_the_emotes_then_asks(client, monkeypatch):
     assert shown.deleted and len(shown.embed.fields) == 3
     assert [child.right for child in game.view.children].count(True) == 1
     right = next(i for i, child in enumerate(game.view.children) if child.right)
-    column = int(game.embed.description.split("**Column ")[1][0])
+    column = int(game.embed.description.split("Column ")[1][0])
     assert (
         shown.embed.fields[column - 1].value == f"`{game.view.children[right].emoji}`"
     )
     await press(client, game, 5, index=right)
-    assert f"Which emote was in Column {column}?" in game.embed.description
+    assert f"Which of these emotes was in Column {column}?" in game.embed.description
     assert await mora(client.pool) == {5: game.view.reward}
 
 
@@ -267,7 +279,7 @@ async def test_memory_game_hides_the_emotes_then_asks(client, monkeypatch):
 NAMES = {name: f"emoji-{name}" for name in ("Amber", "Bennett", "Chongyun", "Diluc", "Eula", "Fischl")}  # fmt: skip
 
 
-@pytest.mark.parametrize("kind, title", [("hsr", "Galaxy *Emojified* Riddles | HSR Character"), ("genshin", "Teyvat *Emojified* Riddles | Genshin Character")])  # fmt: skip
+@pytest.mark.parametrize("kind, title", [("hsr", "Galaxy Emoji Riddles"), ("genshin", "Teyvat Emoji Riddles")])  # fmt: skip
 async def test_riddle_pays_the_first_right_answer_once(
     client, monkeypatch, kind, title
 ):
@@ -279,17 +291,17 @@ async def test_riddle_pays_the_first_right_answer_once(
     game = channel.last
     view = game.view
     assert game.embed.title == title
-    assert game.embed.footer.text.endswith("• 5-minute time limit")
+    assert game.embed.footer.text.startswith("Credits: ")
     labels = [child.label for child in view.children]
     assert len(set(labels)) == 5 and view.answer in labels
     assert NAMES[view.answer] in game.embed.description
     wrong = next(label for label in labels if label != view.answer)
 
     assert (await press(client, game, 5, label=wrong)).said == [
-        "Wrong! <:no:1036810470860013639>"
+        "<:no:1036810470860013639> Wrong answer."
     ]
     assert (await press(client, game, 5, label=view.answer)).said == [
-        "<:no:1036810470860013639> You've already guessed. You only get one try."
+        "<:no:1036810470860013639> You've already guessed. You only get one guess."
     ]
     await asyncio.gather(
         press(client, game, 6, label=view.answer),
@@ -297,7 +309,7 @@ async def test_riddle_pays_the_first_right_answer_once(
     )
     await task
     assert await mora(client.pool) == {6: view.reward}
-    assert f"answered `{view.answer}` and won" in game.embed.description
+    assert f"picked **{view.answer}** and won" in game.embed.description
     assert button_styles(view) == {view.answer: discord.ButtonStyle.success}
     assert won(client, 5) == [{"participate_minigames": 1}]
     assert won(client, 7) == []
@@ -313,8 +325,8 @@ async def test_riddle_times_out_with_the_answer(client, monkeypatch):
     await view.on_timeout()
     view.stop()
     await task
-    assert channel.last.embed.title == "HSR Emoji Riddle - Time Out! ⌛"
-    assert f"**Correct Answer:** `{view.answer}`" in channel.last.embed.description
+    assert channel.last.embed.title == "Galaxy Emoji Riddles"
+    assert f"> **Answer:** {view.answer}" in channel.last.embed.description
     assert all(child.disabled for child in view.children)
 
 
@@ -325,7 +337,7 @@ async def test_riddle_reports_a_sheet_it_cannot_read(client, monkeypatch):
     client.fetch_user = AsyncMock()
     channel = Channel()
     await quiz.genshinEmojiRiddle(channel, client)
-    assert channel.texts() == ["<:no:1036810470860013639> This minigame ran into a problem and had to stop."]  # fmt: skip
+    assert channel.texts() == ["<:no:1036810470860013639> This minigame ran into a problem and had to stop. The developer has been told about it."]  # fmt: skip
     client.fetch_user.return_value.send.assert_awaited_once()
 
 
@@ -337,18 +349,18 @@ async def test_eggwalk_pays_each_number_when_ten_is_reached(client):
     lines = [(5 + n % 2, str(n)) for n in range(1, 11)]
     heard = typed(client, channel, (5, "hi"), *lines)
     await counting.eggWalk(channel, client)
-    reward = int(channel.sent[0].embed.description.split("`")[1])
+    reward = int(channel.sent[0].embed.description.split("`")[1].replace(",", ""))
     assert await mora(client.pool) == {5: 5 * reward, 6: 5 * reward}
-    assert channel.last.embed.title == "Eggwalk - Success!"
-    assert "5 numbers" in channel.last.embed.description
+    assert channel.last.embed.title == "Egg Walk"
+    assert "typed `5` and won" in channel.last.embed.description
     heard[0].add_reaction.assert_not_awaited()
     heard[1].add_reaction.assert_awaited_once_with(YES_EMOTE)
     assert won(client, 5)[0]["earn_mora"] == 5 * reward
 
 
 @pytest.mark.parametrize("lines, reason", [
-    ([(5, "1"), (6, "3")], "Wrong number. Next number should be `2`! Better luck next time!"),
-    ([(5, "1"), (5, "2")], "<@5> did not alternate! Good luck next time!"),
+    ([(5, "1"), (6, "3")], "Wrong number. The next number was `2`, so the count is over."),
+    ([(5, "1"), (5, "2")], "<@5> counted twice in a row, so the count is over."),
 ])  # fmt: skip
 async def test_eggwalk_ends_on_a_mistake_and_pays_nobody(client, lines, reason):
     channel = Channel()
@@ -364,7 +376,9 @@ async def test_eggwalk_times_out(client):
     channel = Channel()
     typed(client, channel, (5, "1"))
     await counting.eggWalk(channel, client)
-    assert channel.sent[0].embed.title == "Eggwalk - Time Out!"
+    assert (
+        channel.sent[0].embed.description == "⏳ Time's up. The count stopped at `1`."
+    )
     assert await mora(client.pool) == {}
 
 
@@ -384,7 +398,7 @@ async def test_guess_the_number_pays_one_winner(client):
     )
     await task
     assert await mora(client.pool) == {6: view.reward}
-    assert "🏆 <@6> " in game.embed.description
+    assert f"<@6> guessed `{view.target_number}` and won" in game.embed.description
     assert game.embed.color == discord.Color.green()
     assert all(child.disabled for child in view.children)
     assert won(client, 5) == [{"participate_minigames": 1}]
@@ -396,7 +410,9 @@ async def test_guess_the_number_times_out(client):
     task = await started(channel, counting.guessTheNumber(channel, client))
     channel.last.view.stop()
     await task
-    assert channel.last.embed.description.startswith("⏳ Was it really that hard")
+    assert channel.last.embed.description.startswith(
+        "⏳ Time's up. Nobody guessed the number."
+    )
     assert all(child.disabled for child in channel.last.view.children)
 
 
@@ -406,15 +422,16 @@ async def test_currency_counting_pays_the_right_count(client, monkeypatch):
     typed(client, channel)
     await counting.countingCurrency(channel, client)
     board = channel.sent[0].embed.description
-    number = int(board.split("**Correct Count:** `")[1].split("`")[0])
-    assert channel.sent[0].embed.title == "Currency Counting - Time Out! ⌛"
+    number = int(board.split("> **Answer:** `")[1].split("`")[0])
+    assert channel.sent[0].embed.title == "Currency Counting"
+    assert channel.sent[0].embed.color == common.OVER
 
     channel = Channel()
     monkeypatch.setattr(counting.random, "random", lambda: 0)
     monkeypatch.setattr(counting.random, "choice", lambda options: options[0])
     heard = typed(client, channel, (5, "words"), (5, "3"), (6, "225"), (7, "225"))
     await counting.countingCurrency(channel, client)
-    reward = int(channel.sent[0].embed.description.split("`")[-2])
+    reward = int(channel.sent[0].embed.description.split("`")[-2].replace(",", ""))
     heard[1].add_reaction.assert_awaited_once_with(NO_EMOTE)
     heard[2].add_reaction.assert_awaited_once_with(YES_EMOTE)
     heard[3].add_reaction.assert_not_awaited()
@@ -439,20 +456,21 @@ async def test_dice_pays_the_closest_and_doubles_an_exact_roll(client, monkeypat
     game = channel.sent[0]
     view = game.view
     first = await press(client, game, 5, label="Roll Dice")
-    assert "Click again to roll your second dice!" in first.said[0].description
+    assert "Press **Roll Dice** again" in first.said[0].description
     second = await press(client, game, 5, label="Roll Dice")
-    assert "Your total: **7**" in second.said[0].description
+    assert "> **Your Total:** `7`" in second.said[0].description
     third = await press(client, game, 5, label="Roll Dice")
-    assert third.said == [f"{NO_EMOTE} You've already rolled twice."]
+    assert third.said[0].startswith(f"{NO_EMOTE} You've already rolled twice.")
     await press(client, game, 6, label="Roll Dice")
     await press(client, game, 6, label="Roll Dice")
     await press(client, game, 7, label="Roll Dice")
 
     await view.on_timeout()
-    assert game.view is None
+    assert game.view is view and view.roll.disabled
     assert await mora(client.pool) == {5: view.reward * 2}
-    assert channel.last.embed.title == "Roll a Dice 🎲 - Results"
-    assert "(Exact match! Rolled: 7)" in channel.last.embed.description
+    assert channel.last.embed.title == "Roll A Dice"
+    assert "rolled `7` and won" in channel.last.embed.description
+    assert "(exact match, double prize)" in channel.last.embed.description
     assert won(client, 6) == [{"participate_minigames": 1}]
     assert won(client, 7) == []
 
@@ -463,8 +481,8 @@ async def test_dice_with_no_rolls_says_so(client):
     channel = Channel()
     await dice.rollADice(channel, client)
     await channel.last.view.on_timeout()
-    assert channel.last.embed.description == "No one rolled the dice in time!"
-    assert channel.last.view is None
+    assert channel.last.embed.description == "⏳ Time's up. Nobody rolled."
+    assert channel.last.view.roll.disabled
 
 
 # --- Hangman ---
@@ -494,11 +512,9 @@ async def test_hangman_pays_letters_and_the_finisher(client, monkeypatch):
     await asyncio.gather(press(client, game, 6, label="B"), press(client, game, 7, label="D"))  # fmt: skip
     await task
     assert await mora(client.pool) == {5: 3000, 6: 1500 + 3000}
-    assert (
-        "Everyone got" in game.embed.description
-        and "**`1500`**" in game.embed.description
-    )
-    assert "<@6> " in game.embed.description
+    assert "Each right letter won" in game.embed.description
+    assert "`1,500`" in game.embed.description
+    assert "<@6> won" in game.embed.description
     assert game.embed.fields[0].value == "`aba`"
     assert all(child.disabled for child in view.children)
     assert won(client, 6)[0]["win_minigames"] == 1
@@ -514,7 +530,8 @@ async def test_hangman_ends_when_the_tries_run_out(client, monkeypatch):
         await press(client, game, 6, label=letter)
     await press(client, game, 6, label="B")
     await task
-    assert game.embed.description == "Game over! The word was `aba`. Better luck next time!"  # fmt: skip
+    assert "Out of tries" in game.embed.description
+    assert "> **Answer:** `aba`" in game.embed.description
     assert game.embed.color == discord.Color.red()
     assert await mora(client.pool) == {5: 3000}
 
@@ -523,7 +540,8 @@ async def test_hangman_times_out(client, monkeypatch):
     channel, task = await hangman_game(client, monkeypatch)
     channel.last.view.stop()
     await task
-    assert channel.last.embed.title == "Hangman - Time Out! ⌛"
+    assert channel.last.embed.title == "Hangman"
+    assert channel.last.embed.description.startswith("⏳ Time's up.")
     assert all(child.disabled for child in channel.last.view.children)
 
 
@@ -582,8 +600,9 @@ async def test_reverse_quicktype_times_out_with_the_answer(client, uploads):
     typed(client, channel)
     await races.reverseQuicktype(channel, client)
     shown = channel.sent[0].embed
-    assert shown.title == "Reverse Quicktype - Time Out! ⌛"
-    assert f"**Reversed Answer:** `{uploads[0][::-1]}`" in shown.description
+    assert shown.title == "Reverse Number Quicktype"
+    assert f"> **Answer:** `{uploads[0][::-1]}`" in shown.description
+    assert shown.image.url == "https://cdn/picture.png"
 
 
 async def test_quicktype_wants_the_exact_phrase(client, uploads, monkeypatch):
@@ -611,11 +630,11 @@ async def test_unscramble_counts_a_wrong_order_as_taking_part(client, monkeypatc
     channel = Channel()
     heard = typed(client, channel, (5, "master"), (6, "nope"), (7, "STREAM"))
     await races.unscrambleWords(channel, client)
-    scrambled = channel.sent[0].embed.description.split("**Scrambled:** `")[1][:6]
+    scrambled = channel.sent[0].embed.description.split("> **Scrambled:** `")[1][:6]
     assert sorted(scrambled) == sorted("stream") and scrambled != "stream"
     heard[0].add_reaction.assert_awaited_once_with(NO_EMOTE)
     heard[1].add_reaction.assert_not_awaited()
-    assert "**Correct:** `stream`" in channel.sent[0].embed.description
+    assert "> **Answer:** `stream`" in channel.sent[0].embed.description
     assert list(await mora(client.pool)) == [7]
     assert won(client, 5) == [{"participate_minigames": 1}]
 
@@ -627,7 +646,7 @@ def test_draw_gives_the_picture_in_memory(tmp_path, monkeypatch):
 
     default = ImageFont.load_default()
     Image.new("RGB", (600, 200), "white").save(tmp_path / "background.png")
-    monkeypatch.setattr(races.ImageFont, "truetype", lambda *font: default)  # fmt: skip
+    monkeypatch.setattr(ImageFont, "truetype", lambda *font: default)
     picture = races.draw("12345678", str(tmp_path / "background.png"))
     assert list(tmp_path.iterdir()) == [tmp_path / "background.png"]
     assert picture.read(8) == b"\x89PNG\r\n\x1a\n"
@@ -645,14 +664,14 @@ async def test_watermelon_goes_to_one_member(client):
     assert str(game.view.pick.emoji) == "🍉"
     await asyncio.gather(press(client, game, 5, index=0), press(client, game, 6, index=0))  # fmt: skip
     assert await mora(client.pool) == {5: game.view.reward}
-    assert "<@5> " in game.embed.description and "picked up the `🍉`" in game.embed.description  # fmt: skip
+    assert game.embed.description.startswith("<@5> picked up the watermelon and won ")
     assert game.view.pick.disabled and game.content == ""
     assert won(client, 5)[0]["win_minigames"] == 1
 
 
 @pytest.mark.parametrize("toss, reason, text, sign", [
-    ("pos", None, "enjoyed the `🍦` while earning", 1),
-    ("neg", "melt", "The ice cream melted and", -1),
+    ("pos", None, "enjoyed the ice cream and won", 1),
+    ("neg", "melt", "The ice cream melted before <@5> could eat it", -1),
     ("neg", "catching a cold", "for catching a cold.", -1),
 ])  # fmt: skip
 async def test_ice_cream_pays_or_charges(client, monkeypatch, toss, reason, text, sign):
@@ -675,5 +694,8 @@ async def test_pickup_expires(client):
     channel = Channel()
     await pickup.pickUpIceCream(channel, client)
     await channel.last.view.on_timeout()
-    assert channel.last.embed.description == "⏳ The ice cream melted before anyone could eat it!"  # fmt: skip
+    assert (
+        channel.last.embed.description
+        == "⏳ Time's up. The ice cream melted before anyone ate it."
+    )
     assert channel.last.view.pick.disabled

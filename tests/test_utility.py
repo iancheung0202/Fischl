@@ -165,7 +165,7 @@ def font(monkeypatch):
     """Points the drawing code at the copy of the font kept in the repository."""
     real = ImageFont.truetype
     monkeypatch.setattr(
-        text.ImageFont,
+        ImageFont,
         "truetype",
         lambda path, size: real("web/static/world/ja-jp.ttf", size),
     )
@@ -271,7 +271,6 @@ async def test_emotes_pages_and_buttons():
     assert sent["embed"].to_dict() == {
         "title": "Emotes in Mondstadt",
         "description": pages[0],
-        "footer": {"text": "Page 1 of 3"},
         "type": "rich",
         "flags": 0,
     }
@@ -282,36 +281,40 @@ async def test_emotes_pages_and_buttons():
         (
             "super_prev",
             "<:fastbackward:1351972112696479824>",
-            discord.ButtonStyle.blurple,
+            discord.ButtonStyle.grey,
         ),
-        ("prev", "<:backarrow:1351972111010369618>", discord.ButtonStyle.blurple),
-        ("next", "<:rightarrow:1351972116819480616>", discord.ButtonStyle.blurple),
+        ("prev", "<:backarrow:1351972111010369618>", discord.ButtonStyle.grey),
+        ("here", "None", discord.ButtonStyle.grey),
+        ("next", "<:rightarrow:1351972116819480616>", discord.ButtonStyle.grey),
         (
             "super_next",
             "<:fastforward:1351972114433048719>",
-            discord.ButtonStyle.blurple,
+            discord.ButtonStyle.grey,
         ),
     ]
-    first, back, forward, last = view.children
+    first, back, here, forward, last = view.children
+    assert [one.label for one in view.children] == [
+        None,
+        "Previous",
+        "Page 1 of 3",
+        "Next",
+        None,
+    ]
     for button, page in [
-        (back, 3),
-        (forward, 1),
         (forward, 2),
-        (last, 3),
-        (forward, 1),
-        (last, 3),
+        (forward, 3),
         (first, 1),
-        (back, 3),
+        (last, 3),
         (back, 2),
+        (back, 1),
     ]:
         press = interaction()
         await button.callback(press)
         (), shown = press.response.edit_message.call_args
-        assert list(shown) == ["embed"]
+        assert list(shown) == ["embed", "view"]
         assert shown["embed"].to_dict() == {
             "title": "Emotes in Mondstadt",
             "description": pages[page - 1],
-            "footer": {"text": f"Page {page} of 3"},
             "type": "rich",
             "flags": 0,
         }
@@ -321,9 +324,8 @@ async def test_emotes_exactly_one_full_page():
     cog, found = cog_of(emotes), interaction()
     found.guild.emojis = [emoji(n) for n in range(1, 26)]
     await run(cog, "all", found)
-    assert (
-        found.response.send_message.call_args[1]["embed"].footer.text == "Page 1 of 1"
-    )
+    sent = found.response.send_message.call_args[1]
+    assert sent["embed"].footer.text is None and sent["view"].children == []
 
 
 async def test_emotes_in_a_server_with_none_says_so():
@@ -408,8 +410,7 @@ async def test_webevent_plain():
     await run(cog, "send-webevent", found, game(1), "https://e.vent")
     (said,), sent = found.channel.send.call_args
     assert (
-        said
-        == "<:blurplemic:1108805037230129302> **• New Honkai: Star Rail Web Event**"
+        said == "<:blurplemic:1108805037230129302> **New Honkai: Star Rail Web Event**"
     )
     assert no_stamp(sent["embed"]) == {
         "url": "https://e.vent",
@@ -419,7 +420,12 @@ async def test_webevent_plain():
         "flags": 0,
     }
     assert buttons(sent["view"]) == [
-        (None, "https://e.vent", "<:link:943068848058413106>", discord.ButtonStyle.link)
+        (
+            "Open Event",
+            "https://e.vent",
+            "<:link:943068848058413106>",
+            discord.ButtonStyle.link,
+        )
     ]
     found.response.send_message.assert_awaited_once_with(f"{YES} Sent.", ephemeral=True)
 
@@ -449,7 +455,7 @@ async def test_webevent_with_everything(monkeypatch, no_files):
     (said,), sent = found.channel.send.call_args
     assert (
         said
-        == "<:blurplemic:1108805037230129302> <@&9> **• New Genshin Impact Web Event**"
+        == "<:blurplemic:1108805037230129302> <@&9> **New Genshin Impact Web Event**"
     )
     assert no_stamp(sent["embed"]) == {
         "title": "Lantern Rite",
@@ -555,7 +561,7 @@ async def test_sendcodes_plain(index):
     cog, found = cog_of(sendcodes), interaction()
     await run(cog, "sendcodes", found, game(index), "AAA, BBB ,AAA")
     (said,), sent = found.channel.send.call_args
-    assert said == "<:blurplemic:1108805037230129302> **• Redeemable Codes**"
+    assert said == "<:blurplemic:1108805037230129302> **Redeemable Codes**"
     lines = "".join(
         f"{YES} `{code}` | **[Direct Link]({link.format(code)})**\n"
         for code in ("AAA", "BBB", "AAA")
@@ -599,9 +605,7 @@ async def test_sendcodes_with_everything(no_files, index):
     found.client.get_channel.assert_called_once_with(IMAGE_CHANNEL)
     assert channel.send.call_args == ((), {"file": (("./assets/sendcodes.png",), {})})
     first, *rest = found.channel.send.call_args_list
-    assert first[0] == (
-        "<:blurplemic:1108805037230129302> <@&9> **• Redeemable Codes**",
-    )
+    assert first[0] == ("<:blurplemic:1108805037230129302> <@&9> **Redeemable Codes**",)
     lines = (
         f"{YES} **60 gems:** `AAA` | **[Direct Link]({link.format('AAA')})**\n"
         f"{YES} `BBB` | **[Direct Link]({link.format('BBB')})**\n"
@@ -622,7 +626,7 @@ async def test_sendcodes_with_everything(no_files, index):
         ("again", link.format("AAA"), icon, discord.ButtonStyle.link),
     ]
     assert [call[0] for call in rest] == [
-        ("-# <:BunnyNerd:1224838490743767121> Copy the codes below ⬇️",),
+        ("<:BunnyNerd:1224838490743767121> *Copy the codes below* ⬇️",),
         ("AAA",),
         ("BBB",),
         ("AAA",),
@@ -680,7 +684,7 @@ RED = {
 def colour_card(name, note, clean, shown, opposite, contrast):
     return {
         "title": f"Information About {name}",
-        "description": f"-# *{note}: {name}*",
+        "description": f"*{note}: {name}*",
         "color": int(clean, 16),
         "fields": [
             {
@@ -1013,7 +1017,7 @@ async def test_database_errors(pool):
         "fields": [
             {
                 "name": "💡 Common Causes",
-                "value": "• Foreign key constraint violation\n• Unique constraint violation\n• NOT NULL constraint violation",
+                "value": "- Foreign key constraint violation\n- Unique constraint violation\n- NOT NULL constraint violation",
                 "inline": False,
             }
         ],
@@ -1045,8 +1049,8 @@ async def test_database_errors(pool):
         "name": "💡 Type Mismatch",
         "value": "The data type doesn't match the column type.\n"
         "Examples:\n"
-        "• `BIGINT` expects integers: `123` (not `'123'`)\n"
-        "• `VARCHAR` expects strings: `'text'` (with quotes)",
+        "- `BIGINT` expects integers: `123` (not `'123'`)\n"
+        "- `VARCHAR` expects strings: `'text'` (with quotes)",
         "inline": False,
     }
 
@@ -1144,6 +1148,23 @@ async def test_database_schema_change_waits_for_a_yes(pool):
     }
     assert view.is_finished()
     assert await pool.fetchval("SELECT to_regclass('pets')") is not None
+
+
+async def test_database_schema_question_times_out_with_its_buttons_off(pool):
+    found = await ask(pool, "DROP TABLE nothing")
+    (), sent = found.followup.send.call_args
+    view = sent["view"]
+    assert sent["wait"] is True
+    assert view.message is found.followup.send.return_value
+    await view.on_timeout()
+    view.message.edit.assert_awaited_once_with(
+        content="<:no:1036810470860013639> This has expired. Run the command again.",
+        view=view,
+    )
+    assert [(one.label, one.disabled) for one in view.children] == [
+        ("Execute", True),
+        ("Cancel", True),
+    ]
 
 
 async def test_database_schema_change_cancelled_or_failing(pool):

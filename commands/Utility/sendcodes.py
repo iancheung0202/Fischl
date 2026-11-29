@@ -113,12 +113,12 @@ class SendCodes(commands.Cog):
             embed.set_image(url=await posting.hosted(interaction, image, "sendcodes"))
         posting.sign(embed, interaction.guild)
 
-        headline = "**• Redeemable Codes**"
+        headline = "**Redeemable Codes**"
         if not await posting.post(interaction, headline, role, embed, view):
             return
         if separate_msg:
             await interaction.channel.send(
-                "-# <:BunnyNerd:1224838490743767121> Copy the codes below ⬇️"
+                "<:BunnyNerd:1224838490743767121> *Copy the codes below* ⬇️"
             )
             for code in codes:
                 await interaction.channel.send(code)

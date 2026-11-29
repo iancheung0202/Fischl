@@ -71,7 +71,7 @@ class Birthday(commands.GroupCog, name="birthday"):
         self, interaction: discord.Interaction, file: discord.Attachment
     ) -> None:
         """Adds the birthdays in the file that were not in the last file synced."""
-        await interaction.response.defer()
+        await interaction.response.defer(ephemeral=True)
 
         with open("./assets/BirthdayBotData.txt", "r") as old:
             known = [

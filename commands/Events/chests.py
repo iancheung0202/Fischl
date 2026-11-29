@@ -17,9 +17,11 @@ from commands.Events.config import (
     MORA_CHEST_TIMEOUT,
     MORA_EMOTE,
     NO_EMOTE,
+    REPLY_EMOTE,
     build_chest_description,
     profile_link_button,
 )
+from commands.Events.games.common import coins
 from commands.Events.helperFunctions import (
     addMora,
     get_channel_chest_config,
@@ -69,8 +71,8 @@ def explanation(settings: dict) -> discord.Embed:
     """Gives the embed explaining daily chests under a server's settings."""
     reset = get_next_reset_unix()
     return discord.Embed(
-        description=f"{build_chest_description(settings)}\n\n***Next reset at** <t:{reset}:f> (<t:{reset}:R>)*",
-        color=discord.Color.random(),
+        description=f"{build_chest_description(settings)}\n\n> **Next Reset:** <t:{reset}:f> (<t:{reset}:R>)",
+        color=discord.Color.gold(),
     )
 
 
@@ -89,7 +91,7 @@ def is_effortful(content: str, last_content: str) -> bool:
 
 class UpgradeButton(discord.ui.Button):
     def __init__(self):
-        super().__init__(label="Upgrade", style=discord.ButtonStyle.blurple, emoji="🔼")
+        super().__init__(label="Upgrade", emoji="🔼", style=discord.ButtonStyle.blurple)
 
     async def callback(self, interaction: discord.Interaction):
         view = self.view
@@ -102,14 +104,13 @@ class UpgradeButton(discord.ui.Button):
         view.clicks_remaining -= 1
         upgraded = view.upgrade()
         embed = interaction.message.embeds[0]
-        embed.title = f"{MORA_CHEST_NAME} 🎁 ({view.tier})"
-        embed.description = (
-            f"Upgrades left: `{view.clicks_remaining}`\n\n"
-            f"**Tier:** {view.tier} Chest ({MORA_EMOTE} `{view.base()}`)\n"
-            f"**Streak:** {flame(view.streak)} {days(view.streak)} (`+{view.streak_bonus()}` {MORA_EMOTE})\n"
-            f"**Total:** {MORA_EMOTE} `{view.base() + view.streak_bonus()}`"
-        )
-        embed.color = discord.Color.gold() if upgraded else discord.Color.random()
+        if upgraded:
+            result = f"Upgraded to a **{view.tier} Chest**!"
+        elif view.tier == view.tiers[-1]:
+            result = "This chest is already the best one."
+        else:
+            result = "No luck, the chest stayed the same."
+        embed.description = f"{view.lines()}\n{REPLY_EMOTE} *{result}*"
         embed.set_thumbnail(url=view.icon())
         view.update_buttons()
         await interaction.response.edit_message(embed=embed, view=view)
@@ -117,7 +118,7 @@ class UpgradeButton(discord.ui.Button):
 
 class ClaimButton(discord.ui.Button):
     def __init__(self):
-        super().__init__(label="Claim", style=discord.ButtonStyle.green, emoji="💰")
+        super().__init__(label="Claim", emoji="💰", style=discord.ButtonStyle.green)
 
     async def callback(self, interaction: discord.Interaction):
         view = self.view
@@ -134,7 +135,7 @@ class ClaimButton(discord.ui.Button):
 class WhatIsItButton(discord.ui.Button):
     def __init__(self):
         super().__init__(
-            label="What is this?", style=discord.ButtonStyle.secondary, emoji="❓"
+            label="What Is This?", style=discord.ButtonStyle.secondary, emoji="❓"
         )
 
     async def callback(self, interaction: discord.Interaction):
@@ -178,6 +179,18 @@ class MoraChestView(discord.ui.View):
             self.settings["chests_max_streak_bonus"],
         )
 
+    def lines(self) -> str:
+        """Gives the chest as it stands: its tier, the upgrades left, the streak and what it pays in all."""
+        return "\n".join(
+            [
+                f"> **Tier:** {self.tier} Chest ({coins(self.base())})",
+                f"> **Upgrades Left:** `{self.clicks_remaining}`",
+                f"> **Streak:** {days(self.streak)} {flame(self.streak)}".rstrip()
+                + f" ({MORA_EMOTE} `+{self.streak_bonus():,}`)",
+                f"> **Total:** {coins(self.base() + self.streak_bonus())}",
+            ]
+        )
+
     def upgrade(self) -> bool:
         """Moves the chest up one tier with that tier's chance; says whether it moved."""
         index = self.tiers.index(self.tier)
@@ -208,9 +221,9 @@ class MoraChestView(discord.ui.View):
         try:
             await self.message.edit(
                 content=f"<@{self.user_id}>",
-                view=PersistentChestInfoView(),
+                view=PersistentChestInfoView(wasted=True),
                 embed=discord.Embed(
-                    description=f"⏳ <@{self.user_id}> didn't claim their chest in time. A new chest can be earned tomorrow.",
+                    description=f"⏳ Time's up. <@{self.user_id}> didn't claim their chest. A new chest can be earned tomorrow.",
                     color=discord.Color.light_grey(),
                 ),
             )
@@ -263,21 +276,24 @@ class MoraChestView(discord.ui.View):
 
         embed = discord.Embed(
             title=f"{MONEYDANCE_EMOTE} {self.tier} {MORA_CHEST_NAME.split(' ')[-1]} Claimed! {MONEYDANCE_EMOTE}",
-            description=f"{MORA_EMOTE} `{text}` is **added** to your inventory!",
+            description=f"{coins(text)} was added to your inventory.",
             color=discord.Color.green(),
         )
-        breakdown = f"-# Base: {MORA_EMOTE} `{self.base()}` \n-# Streak Bonus: {MORA_EMOTE} `{self.streak_bonus()}` {flame(self.streak)}"
+        breakdown = (
+            f"> **Base:** {coins(self.base())}\n"
+            f"> **Streak Bonus:** {coins(self.streak_bonus())} {flame(self.streak)}"
+        )
         if bonus:
-            breakdown += "\n-# 🌹 **Realm Bonus:** +1 Summon!"
+            breakdown += "\n> **Realm Bonus:** 🌹 `+1` Summon"
         embed.add_field(name="Reward Breakdown", value=breakdown, inline=True)
         reset = get_next_reset_unix()
         embed.add_field(
-            name="Next Claim Available",
-            value=f"-# <t:{reset}:f> (<t:{reset}:R>)",
+            name="Next Chest",
+            value=f"<t:{reset}:f> (<t:{reset}:R>)",
             inline=True,
         )
         embed.add_field(
-            name="Your Inventory", value=self.inventory(counts, best), inline=False
+            name="Your Chests", value=self.inventory(counts, best), inline=False
         )
         embed.set_thumbnail(url=self.icon())
         await interaction.response.edit_message(
@@ -301,14 +317,19 @@ class MoraChestView(discord.ui.View):
 class PersistentChestInfoView(discord.ui.View):
     """The buttons left under a chest once it is claimed or wasted; they work after a restart."""
 
-    def __init__(self):
+    def __init__(self, wasted: bool = False):
         super().__init__(timeout=None)
         link = profile_link_button()
         link.row = 0
         self.add_item(link)
+        if wasted:
+            for button in (UpgradeButton(), ClaimButton()):
+                button.disabled = True
+                button.row = 1
+                self.add_item(button)
 
     @discord.ui.button(
-        label="What is this?",
+        label="What Is This?",
         style=discord.ButtonStyle.grey,
         custom_id="persistent_chest_info_view",
         emoji="❓",
@@ -321,17 +342,6 @@ class PersistentChestInfoView(discord.ui.View):
         await interaction.response.send_message(
             embed=explanation(settings), ephemeral=True
         )
-
-    @discord.ui.button(
-        style=discord.ButtonStyle.grey,
-        custom_id="persistent_chest_delete",
-        emoji="<a:delete:1372423674640207882>",
-        row=0,
-    )
-    async def persistent_chest_delete(self, interaction: discord.Interaction, button):
-        if str(interaction.user.id) in interaction.message.content:
-            return await interaction.message.delete()
-        await interaction.response.send_message(NOT_YOUR_CHEST, ephemeral=True)
 
 
 class DailyChestSystem:
@@ -429,20 +439,20 @@ class DailyChestSystem:
         embed = discord.Embed(
             title=f"{MORA_CHEST_NAME} Unlocked! <a:tada:1227425729654820885>",
             description=(
-                f"**{view.tier} Chest** - *{MORA_EMOTE} `{view.base():,}`*\n"
-                f"**Click to upgrade** (`{clicks}` chances left)\n"
-                f"**Messages counted:** `{state['message_count']}`\n"
-                f"**Streak:** {flame(streak)} {days(streak)} ({MORA_EMOTE} `+{view.streak_bonus()}`)"
+                f"{view.lines()}\n{REPLY_EMOTE} *Press **Upgrade** to try for a"
+                " better chest, then **Claim** it.*"
+                if clicks > 0
+                else f"{view.lines()}\n{REPLY_EMOTE} *Press **Claim** to take it.*"
             ),
-            color=discord.Color.random(),
+            color=discord.Color.gold(),
         )
         embed.set_thumbnail(url=view.icon())
         embed.set_footer(
-            text=f"This chest spawned after you sent {state['threshold']} effortful messages in minigame channels today"
+            text=f"You earned this chest with {state['threshold']} effortful message{'s' if state['threshold'] != 1 else ''} in minigame channels today."
         )
         try:
             view.message = await message.channel.send(
-                content=f"{message.author.mention}, claim this chest <t:{int(time.time()) + MORA_CHEST_TIMEOUT}:R>!",
+                content=f"{message.author.mention}, this chest expires <t:{int(time.time()) + MORA_CHEST_TIMEOUT}:R>. Claim it before then.",
                 embed=embed,
                 view=view,
             )

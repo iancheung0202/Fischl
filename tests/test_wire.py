@@ -103,7 +103,7 @@ async def test_the_panel_is_sent_as_private_components_v2(wire):
     assert sent["flags"] == V2 | EPHEMERAL and sent["content"] == ""
     frame = sent["components"][0]
     assert (frame["type"], len(sent["components"])) == (17, 1)
-    assert frame["components"][2]["accessory"]["label"] == "Turn On"
+    assert frame["components"][0]["accessory"]["label"] == "Turn On"
 
 
 async def test_every_press_is_acknowledged_then_the_panel_is_redrawn(wire):
@@ -184,11 +184,11 @@ async def test_the_designer_opens_beside_the_panel_and_returns_to_it(wire):
     assert wire.messages[draft]["content"] == "Thanks {mention}"
     assert [e["title"] for e in wire.messages[draft]["embeds"]] == ["Hello", "Message"]
 
-    sent = await step(wire, draft, "Choose a color", [0xED4245])
+    sent = await step(wire, draft, "Select a color", [0xED4245])
     assert sent == [("POST", "callback", 7)]
     assert wire.messages[draft]["embeds"][0]["color"] == 0xED4245
 
-    assert await step(wire, draft, "Choose a color", ["other"]) == [
+    assert await step(wire, draft, "Select a color", ["other"]) == [
         ("POST", "callback", 9)
     ]
     mark = len(wire.requests)
@@ -444,7 +444,7 @@ async def test_more_than_ten_settings_are_shown_in_pages(wire):
         for one in flat(wire.messages[key]["components"])
         if one["type"] == 10
     ]
-    assert shown[2:] == [f"**S{n}**\nx" for n in range(8)]
+    assert shown[2:] == [f"**S{n}:** x" for n in range(8)]
     assert wire.find(key, "Previous")["disabled"] is True
     assert wire.find(key, "Page 1 of 3")["disabled"] is True
     assert await step(wire, key, "Next") == [ACKNOWLEDGE, REDRAW]
@@ -454,7 +454,7 @@ async def test_more_than_ten_settings_are_shown_in_pages(wire):
         for one in flat(wire.messages[key]["components"])
         if one["type"] == 10
     ]
-    assert shown[2:] == ["**S16**\nx", "**S17**\nx", "**S18**\nx"]
+    assert shown[2:] == ["**S16:** x", "**S17:** x", "**S18:** x"]
     assert wire.find(key, "Next")["disabled"] is True and wire.find(key, "Page 3 of 3")
     STATE["count"] = 9
     await wire.press(key, "Flip")
@@ -614,7 +614,9 @@ async def test_the_designer_expires_while_the_answer_it_edits_with_still_works(
     await asyncio.sleep(0.12)
     await wire.settle()
     assert wire.messages[key]["content"] == panels.EXPIRED
-    assert wire.messages[key]["components"] == []
+    kept = flat(wire.messages[key]["components"])
+    buttons = [one for one in kept if one["type"] == 2]
+    assert len(buttons) > 3 and all(one["disabled"] for one in buttons)
     assert opening in wire.urls[-1].split("/")
     mark = len(wire.requests)
     await wire.submit(key, "", "Typed late", "", "", "")

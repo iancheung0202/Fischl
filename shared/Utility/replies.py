@@ -86,6 +86,13 @@ async def failed(
         pass
 
 
+def switch_off(view) -> None:
+    """Turns off every button and menu of a view that timed out; they stay where they were, and links keep working."""
+    for item in view.walk_children():
+        if hasattr(item, "disabled") and not getattr(item, "url", None):
+            item.disabled = True
+
+
 class Confirm(discord.ui.View):
     """Two buttons that ask the member to confirm; `confirmed` is True, False, or None on a timeout."""
 
@@ -95,6 +102,8 @@ class Confirm(discord.ui.View):
         self.confirmed = None
         self.interaction = None
         self.yes.label = label
+        if label.startswith("Turn Off"):
+            self.yes.emoji = NO
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         """Lets only the member who was asked answer."""
@@ -123,7 +132,7 @@ class Confirm(discord.ui.View):
 async def confirm(
     interaction: discord.Interaction, question: str, label: str = "Confirm"
 ):
-    """Asks before something is deleted; gives the button press to answer on, or None if they backed out."""
+    """Asks before something is deleted; gives the button press to answer on, or None if they backed out. A question nobody answered keeps its buttons, disabled."""
     view = Confirm(interaction.user.id, label)
     text = f"⚠️ {question}"
     if interaction.response.is_done():
@@ -141,7 +150,8 @@ async def confirm(
         if view.interaction:
             await view.interaction.response.edit_message(content=CANCELLED, view=None)
         else:
-            await edit(content=CANCELLED, view=None)
+            switch_off(view)
+            await edit(content=f"{text}\n\n{CANCELLED}", view=view)
     except discord.HTTPException:
         pass
     return None

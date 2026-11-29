@@ -18,6 +18,7 @@ from commands.Events.config import (
     HMM_EMOTE,
     MORA_TO_XP_RATIO,
     NO_STOCK_EMOTE,
+    REPLY_EMOTE,
     SHRUG_EMOTE,
     SIGILS_TO_XP_RATIO,
     THINK_EMOTE,
@@ -46,6 +47,8 @@ ROLE_WAIT = 15
 ROLE_SALES = 4
 # The largest cost the inventory keeps.
 LARGEST = 2**31 - 1
+# How much of an item's description the question shows.
+ABOUT_SHOWN = 200
 # What stands in the way of a purchase, in the order it is checked.
 HELD, BROKEN, SOLD, SHORT, OWNED = "held", "broken", "sold", "short", "owned"
 
@@ -54,6 +57,7 @@ NOT_CHARGED = (
     f"you were not charged. Please try again; if it keeps happening, tell us in the [support server]({SUPPORT})."
 )
 UNPOSTED = f"{YES} Your purchase went through. I couldn't post the receipt in this channel, so here it is."
+UNANSWERED = f"{NO} This timed out, so nothing was bought. Press the price again or run {SlashCommand('buy')} to try again."
 log = logging.getLogger("fischl")
 
 
@@ -380,11 +384,11 @@ def receipt(user, name, cost, currency_type, xp) -> discord.Embed:
     """Gives the public notice of a finished purchase."""
     embed = discord.Embed(
         title=f"{HAPPY_EMOTE} Purchase Complete",
-        description=f"Bought **{mention(name)}** for {get_currency_display(currency_type)} **{cost:,}**.",
+        description=f"**{mention(name)}** for {get_currency_display(currency_type)} **{cost:,}**",
         color=discord.Color.green(),
     )
     if xp is not None:
-        embed.description += f"\n-# Earned `{xp:,}` XP from this purchase."
+        embed.description += f"\n{REPLY_EMOTE} *Earned `{xp:,}` XP from this purchase.*"
     embed.set_author(name=user.display_name, icon_url=user.display_avatar.url)
     return embed
 
@@ -467,19 +471,21 @@ def question(offer: Offer) -> discord.Embed:
         int(offer.item[2]), offer.cost, offer.discount, offer.currency
     )
     left = f"{get_currency_display(offer.currency)} **{offer.funds - offer.cost:,}**"
-    return discord.Embed(
+    about = f"{offer.item[1]}".strip()
+    embed = discord.Embed(
         title=f"{THINK_EMOTE} Confirm Purchase",
-        description=(
-            f"Do you want to buy **{mention(name)}** for {price}?\n"
-            f"You will have {left} left.\n"
-            "-# A purchase can't be undone."
-        ),
+        description=f"**{mention(name)}**"
+        + (f"\n{about[:ABOUT_SHOWN]}" if about else ""),
         color=discord.Color.gold(),
     )
+    embed.add_field(name="Price", value=price)
+    embed.add_field(name="Balance After", value=left)
+    embed.set_footer(text="A purchase can't be undone.")
+    return embed
 
 
 async def ask(interaction, offer: Offer):
-    """Asks the member privately to confirm; gives the press on Buy Item, or None when they backed out."""
+    """Asks the member privately to confirm; gives the press on Buy Item, or None when they backed out. A question left unanswered keeps its buttons, turned off."""
     view = Confirm(interaction.user.id, "Buy Item")
     view.yes.style = discord.ButtonStyle.success
     asked = await interaction.followup.send(
@@ -494,7 +500,8 @@ async def ask(interaction, offer: Offer):
                 content=CANCELLED, embed=None, view=None
             )
         else:
-            await asked.edit(content=CANCELLED, embed=None, view=None)
+            view.yes.disabled = view.no.disabled = True
+            await asked.edit(content=UNANSWERED, view=view)
     return None
 
 

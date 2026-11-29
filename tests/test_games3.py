@@ -78,14 +78,13 @@ async def test_chest_spawns_once_after_enough_messages(client, cog, monkeypatch)
     await said(cog, channel, 5, LINES[5:])
     assert len(channel.sent) == 1 and cog.pending_chests == {(5, GUILD)}
     chest = channel.last
-    assert chest.content.startswith("<@5>, claim this chest <t:")
+    assert chest.content.startswith("<@5>, this chest expires <t:")
     assert (
         chest.embed.title == "Daily Mora Chest Unlocked! <a:tada:1227425729654820885>"
     )
-    assert "**Common Chest** - *" in chest.embed.description and "`2,500`" in chest.embed.description  # fmt: skip
-    assert "**Messages counted:** `6`" in chest.embed.description
-    assert chest.embed.footer.text == "This chest spawned after you sent 6 effortful messages in minigame channels today"  # fmt: skip
-    assert [child.label for child in chest.view.children] == ["Upgrade", "Claim", "What is this?"]  # fmt: skip
+    assert chest.embed.description.startswith("> **Tier:** Common Chest (<:MORA:1364030973611610205> `2,500`)\n> **Upgrades Left:** `4`\n> **Streak:** `1` day (")  # fmt: skip
+    assert chest.embed.footer.text == "You earned this chest with 6 effortful messages in minigame channels today."  # fmt: skip
+    assert [child.label for child in chest.view.children] == ["Upgrade", "Claim", "What Is This?"]  # fmt: skip
 
 
 async def test_chest_state_survives_a_restart(client, cog, monkeypatch):
@@ -157,7 +156,7 @@ async def test_claim_pays_base_and_streak_once(client, cog, monkeypatch):
     assert late.deferred and "Claimed!" in game.embed.title
     assert await mora(client.pool) == {5: 2900}
     assert game.content == "<@5>" and "Common Chest Claimed!" in game.embed.title
-    assert "-# Base: " in game.embed.fields[0].value and "Realm Bonus" not in game.embed.fields[0].value  # fmt: skip
+    assert "> **Base:** <:MORA:1364030973611610205> `2,500`" in game.embed.fields[0].value and "Realm Bonus" not in game.embed.fields[0].value  # fmt: skip
     assert "📦 **Total:** `1`" in game.embed.fields[2].value
     assert cog.pending_chests == set()
     assert won(client, 5) == [{"collect_chests": 1, "earn_mora": 2900}]
@@ -182,11 +181,11 @@ async def test_upgrades_move_the_tier_until_they_run_out(client, cog, monkeypatc
         await press(client, game, 5, label="Upgrade")
         tiers.append(view.tier)
     assert tiers == ["Exquisite", "Exquisite", "Precious", "Luxurious"]
-    assert game.embed.title == "Daily Mora Chest 🎁 (Luxurious)"
-    assert "Upgrades left: `0`" in game.embed.description
-    assert [child.label for child in view.children] == ["Claim", "What is this?"]
-    explained = await press(client, game, 5, label="What is this?")
-    assert "***Next reset at** <t:" in explained.said[0].description
+    assert "> **Tier:** Luxurious Chest (" in game.embed.description
+    assert "> **Upgrades Left:** `0`" in game.embed.description
+    assert [child.label for child in view.children] == ["Claim", "What Is This?"]
+    explained = await press(client, game, 5, label="What Is This?")
+    assert "> **Next Reset:** <t:" in explained.said[0].description
     monkeypatch.setattr(chests, "random", SimpleNamespace(random=lambda: 0.99))
     await press(client, game, 5, label="Claim")
     assert await mora(client.pool) == {5: 30100}
@@ -197,9 +196,10 @@ async def test_unclaimed_chest_times_out(client, cog, monkeypatch):
     game = await chest(client, cog, monkeypatch)
     await game.view.on_timeout()
     assert game.embed.description.startswith(
-        "⏳ <@5> didn't claim their chest in time."
+        "⏳ Time's up. <@5> didn't claim their chest."
     )
     assert isinstance(game.view, chests.PersistentChestInfoView)
+    assert [(child.label, child.disabled) for child in game.view.children[2:]] == [("Upgrade", True), ("Claim", True)]  # fmt: skip
     assert cog.pending_chests == set() and await mora(client.pool) == {}
 
 
@@ -207,12 +207,10 @@ async def test_buttons_left_under_a_chest(client):
     channel = Channel()
     game = await channel.send("<@5>", view=chests.PersistentChestInfoView())
     ids = [getattr(child, "custom_id", None) for child in game.view.children]
-    assert ids[:2] == ["persistent_chest_info_view", "persistent_chest_delete"]
+    assert ids == ["persistent_chest_info_view", None]
+    assert game.view.children[1].url
     explained = await press(client, game, 6, index=0)
-    assert "Next reset at" in explained.said[0].description
-    assert (await press(client, game, 6, index=1)).said == [f"{NO_EMOTE} This isn't your chest. Keep chatting to earn your own."]  # fmt: skip
-    await press(client, game, 5, index=1)
-    assert game.deleted
+    assert "> **Next Reset:** <t:" in explained.said[0].description
 
 
 # --- Sigils for chatting ---
@@ -247,9 +245,10 @@ async def test_sigils_paid_after_enough_messages_up_to_the_cap(client, monkeypat
     assert channel.sent == []
     await chatted(system, channel, member(5), LINES[1:2], settings, client)
     assert "<@5> earned" in channel.last.content
-    assert "**40 " in channel.last.content and "*(Daily Cap: `40/60`)*" in channel.last.content  # fmt: skip
+    assert "`40` Sigils" in channel.last.content and "*Today you have `40/60`" in channel.last.content  # fmt: skip
+    assert "Use `/mora` to see your Sigils.*" in channel.last.content
     await chatted(system, channel, member(5), LINES[2:4], settings, client)
-    assert "**20 " in channel.last.content and "`60/60`" in channel.last.content
+    assert "`20` Sigils" in channel.last.content and "`60/60`" in channel.last.content
     await chatted(system, channel, member(5), LINES[4:6], settings, client)
     assert len(channel.sent) == 2
     today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
@@ -340,18 +339,19 @@ def heard(
 
 def test_event_letters_and_names_are_unchanged():
     from commands.Events import event
-    from commands.Events.config import LETTER_LIST
+    from commands.Events.config import LETTER_LIST, MINIGAME_TITLES
 
     names = [game.__name__ for game in event.EVENTS]
     assert len(names) == 26 and names[0] == "defeatTheBoss" and names[-1] == "ticTacTok"
     assert event.LETTER_TO_EVENT[LETTER_LIST[4]].__name__ == "splitOrSteal"
     assert event.LETTER_TO_EVENT[LETTER_LIST[23]].__name__ == "bankHeist"
     shown = {game.__name__: event.display_name(game) for game in event.EVENTS}
-    assert shown["defeatTheBoss"] == "Defeat the Boss"
-    assert shown["matchThePFP"] == "Match the PFP"
-    assert shown["hsrEmojiRiddle"] == "HSR Emoji Riddle"
-    assert shown["pickUpTheWatermelon"] == "Pick Up the Watermelon"
-    assert shown["twoTruthsAndALie"] == "Two Truths And A Lie"
+    assert list(shown.values()) == MINIGAME_TITLES
+    assert shown["defeatTheBoss"] == "Boss Battle Blitz"
+    assert shown["matchThePFP"] == "Match The Profile Picture"
+    assert shown["hsrEmojiRiddle"] == "Galaxy Emoji Riddles"
+    assert shown["pickUpTheWatermelon"] == "Snatch The Watermelon"
+    assert shown["twoTruthsAndALie"] == "Two Truths, One Lie"
     assert shown["ticTacTok"] == "Tic Tac Tok"
 
 
@@ -369,7 +369,9 @@ async def test_minigame_drops_on_the_right_message_only(client, events):
     await events.on_message(heard(channel, number=101))
     assert channel.sent == [] and events.ran == []
     await events.on_message(heard(channel, number=100))
-    assert "dropping a random event in `3 seconds`" in channel.sent[0].embed.description
+    assert (
+        "a random minigame starts in `3` seconds." in channel.sent[0].embed.description
+    )
     assert events.ran == [30]
 
 
@@ -447,9 +449,8 @@ async def test_crashed_minigame_is_reported_and_frees_the_channel(client, events
     await events.on_message(heard(channel))
     assert (
         channel.last.embed.description
-        == "<:no:1036810470860013639> This minigame ran into a problem and had to stop."
+        == "<:no:1036810470860013639> This minigame ran into a problem and had to stop. The developer has been told about it."
     )
-    assert channel.last.embed.footer.text == "The developer has been told about it."  # fmt: skip
     owner.send.assert_awaited_once_with(f"Event crashed: {channel.last.jump_url}")
     assert event.active_channels == set()
 
@@ -584,14 +585,18 @@ async def test_summon_uses_one_summon_and_starts_the_minigame(client, summon):
     done = await summoned(client, summon, 5, "defeatTheBoss")
     embed = done.said[0]
     assert embed.title == ":magnet: Minigame Summoned"
-    assert embed.description == "<@5> started the **Defeat the Boss** minigame."
-    assert embed.footer.text == "You have 1 summon left."
+    assert (
+        embed.description
+        == "<@5> started **Boss Battle Blitz**.\n> **Summons Left:** `1`"
+    )
     assert summon.ran == [30] and await summons(client.pool, 5) == 1
 
 
 async def test_summon_refuses_unknown_minigames_and_empty_pockets(client, summon):
     assert (await summoned(client, summon, 5, "nope")).said == [f"{NO_EMOTE} That isn't a minigame. Pick one from the list."]  # fmt: skip
-    assert (await summoned(client, summon, 5, "defeatTheBoss")).said == [f"{NO_EMOTE} You don't have any minigame summons left. Earn more on the Progression Track."]  # fmt: skip
+    empty = await summoned(client, summon, 5, "defeatTheBoss")
+    assert empty.said == [f"{NO_EMOTE} You don't have any minigame summons left. You earn more on the Progression Track, which `/mora` shows."]  # fmt: skip
+    assert empty.deleted and empty.reply is not None
     assert summon.ran == []
 
 
@@ -612,7 +617,7 @@ async def test_encore_keeps_the_summon(client, summon, monkeypatch):
     monkeypatch.setattr(event.random, "random", lambda: 0.49)
     await summons(client.pool, 5, 1)
     done = await summoned(client, summon, 5, "defeatTheBoss")
-    assert done.said[0].footer.text == "You have 1 summon left. | 🎭 Encore! This summon was not used up."  # fmt: skip
+    assert done.said[0].description.endswith("> **Summons Left:** `1`\n<:reply:1036792837821435976> *🎭 Encore! This summon was not used up.*")  # fmt: skip
     assert await summons(client.pool, 5) == 1
     monkeypatch.setattr(event.random, "random", lambda: 0.5)
     await summoned(client, summon, 5, "defeatTheBoss")
@@ -620,6 +625,6 @@ async def test_encore_keeps_the_summon(client, summon, monkeypatch):
 
 
 async def test_summon_autocomplete_matches_the_shown_names(client, summon):
-    choices = await summon.minigame_autocomplete(None, "pfp")
-    assert [(choice.name, choice.value) for choice in choices] == [("Match the PFP", "matchThePFP")]  # fmt: skip
+    choices = await summon.minigame_autocomplete(None, "profile")
+    assert [(choice.name, choice.value) for choice in choices] == [("Match The Profile Picture", "matchThePFP")]  # fmt: skip
     assert len(await summon.minigame_autocomplete(None, "")) == 25

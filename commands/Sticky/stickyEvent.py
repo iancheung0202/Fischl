@@ -4,6 +4,7 @@ import discord
 from discord.ext import commands
 
 from commands.Sticky import stickyStore as store
+from utils.replies import log
 
 DELAY = 10  # seconds a channel stays quiet before its message is sent again
 
@@ -58,7 +59,11 @@ class StickyHandler(commands.Cog):
             await old.delete()
         except Exception:
             pass
-        msg = await channel.send(row["content"])
+        try:
+            msg = await channel.send(row["content"])
+        except discord.HTTPException:
+            log.warning("Sticky message not sent in channel %s", channel.id)
+            return
         await asyncio.shield(self.keep(row, msg))
 
     async def keep(self, row, msg):

@@ -6,17 +6,23 @@ from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
-from discord.ui import Button, RoleSelect, Section, Select, TextDisplay
+from discord.ui import (
+    ActionRow,
+    Button,
+    RoleSelect,
+    Section,
+    Select,
+    Separator,
+    TextDisplay,
+)
 
 from commands.Events import buy, config, shop
-from shared.Utility import panels, pickers
-from shared.Utility import replies as shared_replies
-from shared.Utility import times
+from shared.Utility import panels, pickers, times
 from tests.pressing import AMY, BEN, GUILD, control, press, typed, use
 from utils import replies
-from utils.pagination import NEXT_EMOJI, PREV_EMOJI, SUPER_NEXT_EMOJI, SUPER_PREV_EMOJI
 
 INFO = config.CURRENCY_INFO
+REPLY, OUT = config.REPLY_EMOTE, config.NO_STOCK_EMOTE
 MORA = INFO["guild_mora"]["emoji"]
 SIGILS = INFO["guild_sigils"]["emoji"]
 NO, YES = replies.NO, replies.YES
@@ -265,11 +271,14 @@ async def test_an_error_while_opening_is_answered(store, caplog):
 
 async def test_an_empty_shop_says_so(store):
     view, it = await opened(store)
-    assert texts(view) == ["## Mondstadt's Shop", "There is nothing for sale yet."]
+    assert texts(view) == [
+        "## Mondstadt's Server Shop",
+        "### This Shop Is Empty\nAn admin can add the first item.",
+    ]
     assert controls(view) == []
     view, it = await opened(store, admin=True)
     assert texts(view)[1] == (
-        "There is nothing for sale yet. Add the first item with **Edit Shop**."
+        "### This Shop Is Empty\nAdd the first item with **Edit Shop**."
     )
     assert [one.label for one in controls(view)] == ["Edit Shop"]
 
@@ -283,22 +292,26 @@ async def test_each_item_shows_its_name_perk_stock_and_price(store):
     store.balances = {"guild_mora": 1000, "guild_sigils": 7}
     view, it = await opened(store)
     assert texts(view) == [
-        "## Mondstadt's Shop\n"
-        f"<@{AMY}>, you have {MORA} **1,000** and {SIGILS} **7**.\n"
-        "-# Sorted by cost, high to low. Page 1 of 1.",
-        "**Sword**\nA sharp title\n-# 3 left",
-        "**<@&500>**\nKnights only\n-# Can be bought more than once",
-        "**Unknown Role**\n-# Sold out",
-        "**Gem**\nShiny",
+        "## Mondstadt's Server Shop\n"
+        f"{REPLY} *<@{AMY}>, you have {MORA} **1,000** and {SIGILS} **7**. To check"
+        " your inventory, use `/mora`.*\n"
+        f"{REPLY} *To buy an item, press its price or use `/buy`.*\n"
+        f"{REPLY} *A 🔄 means the item can be bought more than once.*",
+        "**1ㅤ Sword**\n> **Description:** A sharp title\n> **Remaining:** `3`\n"
+        "> **Missing:** `500`",
+        "**2ㅤ Knight 🔄**\n> **Role:** <@&500>\n> **Description:** Knights only",
+        f"**3ㅤ Unknown Role**\n> **Role:** Unknown Role\n> **Remaining:** {OUT} `0`",
+        "**4ㅤ Gem**\n> **Description:** Shiny",
+        "*Sorted by Cost in Descending order*",
     ]
     assert buttons(view) == [
         ("1,500", MORA, False, True),
         ("200", MORA, True, False),
-        ("Unavailable", None, False, True),
+        ("Unavailable", NO, False, True),
         ("7", SIGILS, True, False),
     ]
     assert [one.placeholder for one in controls(view) if isinstance(one, Select)] == [
-        "Sort the list",
+        "Sort by",
         "Filter by currency",
     ]
 
@@ -310,9 +323,9 @@ async def test_owned_items_and_held_roles_cannot_be_bought_again(store):
     store.inventory = ["Sword", "Shield"]
     view, it = await opened(store, roles=[KNIGHT])
     assert buttons(view) == [
-        ("Owned", None, False, True),
+        ("Owned", YES, False, True),
         ("9", MORA, True, False),
-        ("Owned", None, False, True),
+        ("Owned", YES, False, True),
     ]
 
 
@@ -327,10 +340,13 @@ async def test_a_discount_lowers_the_prices_shown(store):
     store.add("Sword", cost=995)
     store.discount = 10
     view, it = await opened(store)
-    assert texts(view)[0].splitlines()[2] == (
-        "Your 10% discount is already in the prices."
+    assert texts(view)[0].splitlines()[3] == (
+        f"{REPLY} *Your `10%` discount is already in the prices.*"
     )
-    assert texts(view)[1] == "**Sword**\nperk\n-# Was 995"
+    assert (
+        texts(view)[1]
+        == "**1ㅤ Sword**\n> **Description:** perk\n> **Before Discount:** `995`"
+    )
     assert buttons(view) == [("896", MORA, True, False)]
     store.discount = 90
     view, it = await opened(store)
@@ -342,35 +358,35 @@ async def test_the_list_holds_eight_items_a_page(store):
         store.add(f"Item {number:02}", cost=number)
     view, it = await opened(store)
     assert len(buttons(view)) == 8
-    assert texts(view)[0].endswith("Page 1 of 3.")
-    pager = [one for one in controls(view) if isinstance(one, Button)][8:12]
-    assert [(str(one.emoji), one.disabled) for one in pager] == [
-        (SUPER_PREV_EMOJI, True),
-        (PREV_EMOJI, True),
-        (NEXT_EMOJI, False),
-        (SUPER_NEXT_EMOJI, False),
+    pager = [one for one in controls(view) if isinstance(one, Button)][8:]
+    assert [(one.label, str(one.emoji), one.disabled) for one in pager] == [
+        (None, panels.FIRST_EMOJI, True),
+        ("Previous", panels.PREVIOUS_EMOJI, True),
+        ("Page 1 of 3", "None", True),
+        ("Next", panels.NEXT_EMOJI, False),
+        (None, panels.LAST_EMOJI, False),
     ]
-    await use(view, pager[3], member())
-    assert texts(view)[0].endswith("Page 3 of 3.")
-    assert [label for label, *_ in buttons(view)] == ["3", "2", "1"]
-    pager = [one for one in controls(view) if isinstance(one, Button)][3:7]
-    assert [one.disabled for one in pager] == [False, False, True, True]
-    await use(view, pager[1], member())
-    assert texts(view)[0].endswith("Page 2 of 3.")
+    await use(view, pager[4], member())
+    assert control(view, "Page 3 of 3").disabled
+    pager = [one for one in controls(view) if isinstance(one, Button)][3:]
     await use(view, pager[0], member())
-    assert texts(view)[0].endswith("Page 1 of 3.")
-    pager = [one for one in controls(view) if isinstance(one, Button)][8:12]
-    await use(view, pager[2], member())
-    assert texts(view)[0].endswith("Page 2 of 3.")
+    assert control(view, "Page 1 of 3").disabled
+    await use(view, control(view, "Next"), member())
+    await use(view, control(view, "Next"), member())
+    assert control(view, "Page 3 of 3").disabled and control(view, "Next").disabled
+    assert [label for label, *_ in buttons(view)] == ["3", "2", "1"]
+    await use(view, control(view, "Previous"), member())
+    assert control(view, "Page 2 of 3").disabled
+    assert not control(view, "Previous").disabled and not control(view, "Next").disabled
 
 
 @pytest.mark.parametrize(
     "choice, names",
     [
-        ("Cost, Low to High", ["**apple**", "**<@&500>**", "**Zebra**"]),
-        ("Cost, High to Low", ["**Zebra**", "**<@&500>**", "**apple**"]),
-        ("Name, A to Z", ["**apple**", "**<@&500>**", "**Zebra**"]),
-        ("Name, Z to A", ["**Zebra**", "**<@&500>**", "**apple**"]),
+        ("Cost, Low to High", ["apple**", "Knight**", "Zebra**"]),
+        ("Cost, High to Low", ["Zebra**", "Knight**", "apple**"]),
+        ("Name, A to Z", ["apple**", "Knight**", "Zebra**"]),
+        ("Name, Z to A", ["Zebra**", "Knight**", "apple**"]),
     ],
 )
 async def test_sorting_reorders_the_list(store, choice, names):
@@ -378,7 +394,7 @@ async def test_sorting_reorders_the_list(store, choice, names):
     store.add("apple", cost=100)
     store.add("500", cost=200)
     view, it = await opened(store)
-    menu = control(view, "Sort the list")
+    menu = control(view, "Sort by")
     assert [(o.label, str(o.emoji), o.default) for o in menu.options] == [
         ("Cost, Low to High", config.PRICE_UP_EMOTE, False),
         ("Cost, High to Low", config.PRICE_DOWN_EMOTE, True),
@@ -386,12 +402,13 @@ async def test_sorting_reorders_the_list(store, choice, names):
         ("Name, Z to A", config.NAME_DOWN_EMOTE, False),
     ]
     view.page = 5
-    await pick(view, "Sort the list", choice)
-    assert [text.split("\n")[0] for text in texts(view)[1:]] == names
-    assert f"Sorted by {choice.lower()}. Page 1 of 1." in texts(view)[0]
-    assert (
-        control(view, "Sort the list").options[list(shop.SORTS).index(choice)].default
-    )
+    await pick(view, "Sort by", choice)
+    assert [text.split("\n")[0][5:] for text in texts(view)[1:-1]] == names
+    order = "Descending" if choice.endswith(("to Low", "Z to A")) else "Ascending"
+    assert texts(view)[-1] == f"*Sorted by {choice.split(',')[0]} in {order} order*"
+    chosen = [o.label for o in control(view, "Sort by").options if o.default]
+    assert chosen == [choice] and view.page == 0
+    assert control(view, "Sort by").options[list(shop.SORTS).index(choice)].default
 
 
 async def test_filtering_keeps_one_currency(store):
@@ -407,11 +424,14 @@ async def test_filtering_keeps_one_currency(store):
         ("Global Sigils", "global_sigils", False),
     ]
     await pick(view, "Filter by currency", "guild_sigils")
-    assert texts(view)[1:] == ["**Gem**\nperk"]
-    assert "Showing Server Sigils only." in texts(view)[0]
+    assert texts(view)[1:-1] == [
+        "**1ㅤ Gem**\n> **Description:** perk\n> **Missing:** `5`"
+    ]
+    assert control(view, "Filter by currency").options[3].default
     await pick(view, "Filter by currency", "global_mora")
     assert texts(view)[1] == (
-        "Nothing here is paid in Global Mora. Pick another currency in the filter."
+        f"### No Items Found\nNothing in this shop costs {INFO['global_mora']['emoji']}."
+        " Pick another currency in the filter."
     )
     assert control(view, "Filter by currency").options[2].default
     await pick(view, "Filter by currency", "all")
@@ -437,8 +457,10 @@ async def test_a_buy_button_runs_the_same_checkout_as_buy(store, monkeypatch):
     await use(view, control(view, "100"), pressed)
     assert seen == [(pressed, "Sword", False)]
     pressed.response.defer.assert_awaited_once_with()
-    assert f"you have {MORA} **900**." in texts(view)[0]
-    assert texts(view)[1] == "**Sword**\nperk\n-# 1 left"
+    assert f"<@{AMY}>, you have {MORA} **900**." in texts(view)[0]
+    assert (
+        texts(view)[1] == "**1ㅤ Sword**\n> **Description:** perk\n> **Remaining:** `1`"
+    )
     pressed.edit_original_response.assert_awaited_once_with(view=view)
     assert not view.busy
 
@@ -483,7 +505,7 @@ async def test_someone_else_gets_their_own_copy_of_the_same_page(store):
     copy = sent["view"]
     assert sent["ephemeral"] is True and copy is not view
     assert (copy.owner_id, copy.page, copy.sort) == (BEN, 1, "Name, A to Z")
-    assert f"<@{BEN}>, you have" in texts(copy)[0]
+    assert f"<@{BEN}>, you have {MORA}" in texts(copy)[0]
     assert texts(copy)[1:] == texts(view)[1:]
     assert it.edit_original_response.await_count == 0
 
@@ -508,16 +530,33 @@ async def test_someone_who_is_no_longer_admin_cannot_open_the_editor(store):
     assert "Edit Shop" not in labels(view)
 
 
-async def test_an_expired_shop_has_no_controls_and_names_the_command(store):
+async def test_an_expired_shop_keeps_every_control_turned_off(store):
     for number in range(1, 12):
-        store.add(f"Item {number:02}", cost=number)
+        store.add(f"Item {number:02}", cost=number, currency=list(INFO)[number % 2])
+    view, it = await opened(store, admin=True)
+    live = (labels(view), texts(view), measured(view))
+    assert not all(one.disabled for one in controls(view))
+    view.retire()
+    view.draw()
+    assert labels(view) == live[0] and len(live[0]) == 16
+    assert all(one.disabled for one in controls(view))
+    assert live[1][-1] == "*Sorted by Cost in Descending order*"
+    assert texts(view) == [*live[1][:-1], f"{live[1][-1]}\n{replies.EXPIRED}"]
+    assert measured(view)[0] == live[2][0] == 40
+    json.dumps(view.to_components())
+
+
+async def test_an_expired_empty_shop_says_so_under_its_text(store):
     view, it = await opened(store, admin=True)
     view.retire()
     view.draw()
-    assert controls(view) == []
-    assert texts(view)[1] == f"**Item 11**\nperk\n{MORA} **11**"
-    assert texts(view)[-1] == "-# These controls have timed out. Run `/shop` again."
-    assert shared_replies.EXPIRED not in texts(view)
+    assert texts(view)[-2:] == [
+        "### This Shop Is Empty\nAdd the first item with **Edit Shop**.",
+        replies.EXPIRED,
+    ]
+    assert [(one.label, one.disabled) for one in controls(view)] == [
+        ("Edit Shop", True)
+    ]
 
 
 # What Discord takes
@@ -550,7 +589,7 @@ async def test_the_fullest_shop_fits_one_message(store):
     sizes.append(measured(view))
     KNIGHT.name = "Knight"
     assert view.pages == 5
-    assert max(parts for parts, _ in sizes) == 38
+    assert max(parts for parts, _ in sizes) == 40
     assert max(text for _, text in sizes) < 3900
     for one in view.walk_children():
         assert len(getattr(one, "label", None) or "") <= 80
@@ -559,8 +598,8 @@ async def test_the_fullest_shop_fits_one_message(store):
 async def test_a_shop_too_large_raises_when_drawn(store, monkeypatch):
     store.add("Sword")
     view, it = await opened(store)
-    monkeypatch.setattr(shop, "TEXT_LIMIT", 10)
-    with pytest.raises(ValueError, match="ShopView has 10 components and"):
+    monkeypatch.setattr(panels, "TEXT_LIMIT", 10)
+    with pytest.raises(ValueError, match="ShopView has 6 components and"):
         view.draw()
 
 
@@ -577,14 +616,14 @@ async def editing(store, name=None):
 
 
 def entry(panel, name):
-    """Gives the Edit Item button of the item with this name in the list."""
+    """Gives the Edit button of the item with this name in the list: the one beside it, or the only one when the list has one item."""
     found = [
         section.accessory
         for section in panel.walk_children()
         if isinstance(section, Section)
-        and section.children[0].content.startswith(f"**{name}**")
+        and section.children[0].content.startswith(f"**{name}:**")
     ]
-    return found[0]
+    return found[0] if found else control(panel, "Edit")
 
 
 async def fill(panel, label, *values, it=None):
@@ -599,10 +638,13 @@ async def fill(panel, label, *values, it=None):
 
 def lines(panel) -> dict:
     """Gives the panel's settings as {name: value}."""
-    found = {}
-    for text in texts(panel)[1:]:
-        name, _, value = text.partition("\n")
-        found[name.strip("*")] = value
+    found, name = {}, None
+    for line in "\n".join(texts(panel)[1:]).split("\n"):
+        if line.startswith("**") and ":** " in line:
+            name, _, value = line.removeprefix("**").partition(":** ")
+            found[name] = value
+        else:
+            found[name] = f"{found[name]}\n{line}"
     return found
 
 
@@ -614,16 +656,16 @@ async def test_the_panel_is_private_and_lists_every_item(store):
     it.response.defer.assert_awaited_once_with(ephemeral=True)
     assert it.followup.send.await_args.kwargs["ephemeral"] is True
     assert texts(panel)[0] == (
-        "## Shop Items\nMembers buy these in `/shop` or with `/buy`."
+        "## 🛒 Shop Items\nMembers buy these in `/shop` or with `/buy`."
     )
     assert lines(panel) == {
-        "Add Item": "A new item is a title paid in Server Mora and bought once per"
-        " member. Open it afterwards to sell a role or to change the rest.",
+        "Add Item": "A title for Server Mora, once per member\n"
+        "*Edit an item to sell a role or change the rest.*",
         "Sword": f"{MORA} **1,500**, `3` left",
-        "@Knight": f"{MORA} **200**, unlimited",
-        "Unfinished": f"{MORA} **0**, unlimited, hidden from members until it has a name",
+        "@Knight": f"{MORA} **200**",
+        "Unfinished": f"{MORA} **0**, hidden until it has a name",
     }
-    assert [one.label for one in controls(panel)] == ["Add Item"] + ["Edit Item"] * 3
+    assert [one.label for one in controls(panel)] == ["Add Item"] + ["Edit"] * 3
     assert ("process", GUILD) in store.calls
 
 
@@ -631,7 +673,7 @@ async def test_only_its_admin_can_use_the_panel(store):
     store.add("Sword")
     panel, it = await editing(store)
     other = member(BEN, admin=True)
-    await use(panel, control(panel, "Edit Item"), other)
+    await use(panel, control(panel, "Edit"), other)
     other.response.send_message.assert_awaited_once_with(
         replies.NOT_YOURS, ephemeral=True
     )
@@ -668,7 +710,6 @@ async def test_adding_an_item_stores_it_whole_and_opens_it(store):
         "Stock",
         "Repeat Purchases",
         "Remove Item",
-        "All Items",
     ]
 
 
@@ -700,7 +741,7 @@ async def test_a_role_id_typed_as_a_name_adds_a_role_item(store):
     await fill(panel, "Add Item", "500", "Knights", "20", "4")
     assert store.wrote() == [("add", GUILD, "500", "Knights", "20", False, 4)]
     assert lines(panel)["Name"] == "**<@&500>**"
-    assert lines(panel)["Role"] == "Members who buy this get the role."
+    assert lines(panel)["Role"] == "<@&500>"
     assert control(panel, "Select a role").default_values[0].id == 500
 
 
@@ -710,16 +751,13 @@ async def test_an_opened_item_shows_every_setting(store):
     panel, it = await editing(store, "Sword")
     assert lines(panel) == {
         "Name": "**Sword**",
-        "Role": "Members get the name as a title. Pick a role to sell the role instead.",
+        "Role": "None, the name is the title",
         "Description": "Sharp",
         "Cost": f"{MORA} **1,500**",
         "Currency": "Server Mora",
-        "Stock": "`3` left\nScheduled, `5` more <t:1767225600:F> (<t:1767225600:R>)\n"
-        "-# To change it later, also fill in a date such as `tomorrow 18:00` or"
-        " `in 3 days`. Dates are read in UTC.",
-        "Repeat Purchases": "A member can buy this once.",
-        "Remove Item": "Deletes this item from the shop. Members keep what they bought.",
-        "All Items": "Go back to the list of items.",
+        "Stock": "`3` left, `5` more on <t:1767225600:f>",
+        "Repeat Purchases": "Once per member",
+        "Remove Item": "Members keep what they bought",
     }
     assert labels(panel) == [
         "Change Name",
@@ -730,10 +768,10 @@ async def test_an_opened_item_shows_every_setting(store):
         "Change Stock",
         "Allow Repeats",
         "Remove Item",
-        "Show Items",
+        "Back",
     ]
     assert isinstance(control(panel, "Select a role"), RoleSelect)
-    await use(panel, control(panel, "Show Items"), member(admin=True))
+    await use(panel, control(panel, "Back"), member(admin=True))
     assert panel.opened is None and "Add Item" in lines(panel)
 
 
@@ -853,7 +891,7 @@ async def test_stock_with_a_date_is_scheduled_as_typed(store, change):
     assert (kind, gid, name, stored) == ("pending", GUILD, "Sword", change)
     assert isinstance(when, int)
     assert abs(when - (discord.utils.utcnow().timestamp() + 3 * 86400)) < 5
-    assert "Scheduled, " in lines(panel)["Stock"]
+    assert " on <t:" in lines(panel)["Stock"]
     from commands.Events.helperFunctions import changed_stock
 
     assert changed_stock(10, stored) is not None
@@ -891,7 +929,7 @@ async def test_repeat_purchases_are_switched(store):
     store.add("Sword")
     panel, it = await editing(store, "Sword")
     await use(panel, control(panel, "Allow Repeats"), member(admin=True))
-    assert lines(panel)["Repeat Purchases"] == "A member can buy this more than once."
+    assert lines(panel)["Repeat Purchases"] == "🔄 Any number of times"
     await use(panel, control(panel, "Allow Once"), member(admin=True))
     assert store.wrote() == [
         ("field", GUILD, "Sword", "multiple", True),
@@ -1005,8 +1043,8 @@ async def test_an_item_that_cannot_be_sold_is_shown_unavailable(store):
     view, it = await opened(store)
     assert sorted(buttons(view), key=str) == [
         ("100", MORA, True, False),
-        ("Unavailable", None, False, True),
-        ("Unavailable", None, False, True),
+        ("Unavailable", NO, False, True),
+        ("Unavailable", NO, False, True),
     ]
     assert json.dumps(view.to_components())
 
@@ -1019,8 +1057,124 @@ async def test_an_expired_shop_shows_what_cannot_be_sold_as_unavailable(store):
     view, it = await opened(store)
     view.retire()
     view.draw()
+    assert buttons(view) == [
+        ("Unavailable", NO, False, True),
+        ("100", MORA, True, True),
+        ("Unavailable", NO, False, True),
+    ]
+
+
+async def test_the_pages_sit_over_the_heavy_line_and_the_rest_under_it(store):
+    for number in range(1, 20):
+        store.add(f"Item {number:02}", cost=number, currency=list(INFO)[number % 2])
+    view, it = await opened(store, admin=True)
+    frame = view.children[0]
+    line = [one for one in frame.children if isinstance(one, Separator)][-1]
+    assert line.spacing is discord.SeparatorSpacing.large
+    at = frame.children.index(line)
+    after = frame.children[at + 1 :]
+    assert all(isinstance(one, ActionRow) for one in after)
+    firsts = [one.children[0] for one in after]
+    assert [getattr(one, "placeholder", None) or one.label for one in firsts] == [
+        "Sort by",
+        "Filter by currency",
+        "Edit Shop",
+    ]
+    assert [one.label for one in frame.children[at - 1].children] == [
+        None,
+        "Previous",
+        "Page 1 of 3",
+        "Next",
+        None,
+    ]
+
+
+async def test_a_short_shop_has_no_controls_it_does_not_need(store):
+    store.add("Sword")
+    view, it = await opened(store)
+    assert [one.label for one in controls(view)] == ["100"]
+    store.add("Gem")
+    view, it = await opened(store)
+    assert [one.placeholder for one in controls(view) if isinstance(one, Select)] == [
+        "Sort by"
+    ]
+
+
+async def test_an_item_reads_at_a_glance(store):
+    store.add("Sword", "Sharp", 1500, True, 3)
+    store.add("Gem", "Shiny", 100, stock=0)
+    store.discount = 10
+    store.balances = {"guild_mora": 1000}
+    view, it = await opened(store)
+    assert texts(view)[1:-1] == [
+        "**1ㅤ Sword 🔄**\n> **Description:** Sharp\n> **Remaining:** `3`\n"
+        "> **Before Discount:** `1,500`\n> **Missing:** `350`",
+        f"**2ㅤ Gem**\n> **Description:** Shiny\n> **Remaining:** {OUT} `0`\n"
+        "> **Before Discount:** `100`",
+    ]
+    assert [label for label, *_ in buttons(view)] == ["1,350", "Sold Out"]
+
+
+def test_no_separator_characters_are_left_in_the_code():
+    for name in ("shop", "buy", "milestones"):
+        with open(f"commands/Events/{name}.py", encoding="utf-8") as file:
+            source = file.read()
+        for mark in ("·", "•", "—", "∙", "‧", "｜", '" | "', "' | '"):
+            assert mark not in source, (name, mark)
+
+
+async def test_no_view_shows_a_separator_character(store):
+    store.add("Sword", "Sharp", 1500, True, 3)
+    store.add("500", "Knights", 100, stock=0)
+    store.add("Gem", "Shiny", 7, currency="guild_sigils")
+    store.rows[0][6:8] = ["+5", 1767225600]
+    store.discount = 10
+    store.balances = {"guild_mora": 1000, "guild_sigils": 1}
+    view, it = await opened(store, admin=True)
     shown = texts(view)
-    assert "**Unknown Role**\nperk\nUnavailable" in shown
-    assert "**Sword**\nperk\nUnavailable" in shown
-    assert f"**Gem**\nperk\n{MORA} **100**" in shown
-    assert not any("**0**" in text for text in shown)
+    view.retire()
+    view.draw()
+    panel, it = await editing(store)
+    item, it = await editing(store, "Sword")
+    every = shown + texts(view) + texts(panel) + texts(item)
+    offer = buy.Offer(store.rows[0], 1350, "guild_mora", 5000, 10)
+    every.append(buy.question(offer).description)
+    every.append(buy.receipt(MagicMock(), "Sword", 1350, "guild_mora", 13).description)
+    for text in every:
+        assert not set("·•—|") & set(text), text
+
+
+async def test_nothing_is_written_in_small_text(store):
+    store.add("Sword", "Sharp", 1500, True, 3)
+    store.add("500", "Knights", 100, stock=0)
+    store.rows[0][6:8] = ["+5", 1767225600]
+    store.discount = 10
+    view, it = await opened(store, admin=True)
+    shown = texts(view)
+    view.retire()
+    view.draw()
+    panel, it = await editing(store)
+    item, it = await editing(store, "Sword")
+    small = [
+        line
+        for text in shown + texts(view) + texts(panel) + texts(item)
+        for line in text.splitlines()
+        if "-# " in line
+    ]
+    assert small == []
+    for name in ("shop", "buy", "milestones"):
+        with open(f"commands/Events/{name}.py", encoding="utf-8") as file:
+            assert '"-# ' not in file.read(), name
+
+
+async def test_buttons_that_show_a_state_carry_its_emote(store):
+    store.add("Sword", cost=10)
+    store.add("Gem", cost=20, stock=0)
+    store.add("404", cost=30)
+    store.inventory = ["Sword"]
+    view, it = await opened(store)
+    assert {label: emoji for label, emoji, *_ in buttons(view)} == {
+        "Unavailable": NO,
+        "Sold Out": OUT,
+        "Owned": YES,
+    }

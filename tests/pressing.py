@@ -58,10 +58,38 @@ def control(view, label):
 def typed(modal, *values):
     """Fills a modal's boxes as if the member typed the values."""
     for one, value in zip(modal.children, values):
-        one._value = value
+        getattr(one, "component", one)._value = value
     return modal
 
 
 def lost() -> discord.HTTPException:
     """The error Discord gives for a message that can no longer be edited."""
     return discord.NotFound(MagicMock(status=404), "Unknown Message")
+
+
+def entries(panel) -> list:
+    """Gives a settings panel as its title with On or Off, what it does, then a text per line of its settings; headings and notes are left out."""
+    texts = [
+        one.content
+        for one in panel.walk_children()
+        if isinstance(one, discord.ui.TextDisplay)
+    ]
+    lines = "\n".join(texts[1:]).split("\n")
+    kept = [line for line in lines if not line.startswith("### ") and not noted(line)]
+    return [texts[0], *kept]
+
+
+def noted(line: str) -> bool:
+    """Says whether a line of a panel is a note, which is in italics."""
+    return line.startswith("*") and not line.startswith("**")
+
+
+def notes(panel) -> list:
+    """Gives the notes of a settings panel, without their italics."""
+    texts = [
+        one.content
+        for one in panel.walk_children()
+        if isinstance(one, discord.ui.TextDisplay)
+    ]
+    lines = "\n".join(texts[1:]).split("\n")
+    return [line[1:-1] for line in lines if noted(line)]

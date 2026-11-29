@@ -11,7 +11,7 @@ from cogs import presenceFilter
 from commands.Tag import tagCommands, tagEvent
 from commands.Tag import tagStore as store
 from shared.Utility import designer, panels
-from tests.pressing import AMY, BEN, control, press, typed, use
+from tests.pressing import AMY, BEN, control, entries, notes, press, typed, use
 from utils.replies import NO, NOT_YOURS, WENT_WRONG, YES
 
 GUILD, ROLE, LOG_CHANNEL, TAG_SERVER = 111, 222, 333, 999
@@ -172,7 +172,10 @@ async def test_update_gives_role_and_logs(env):
     assert env.parsed[-1][0] == "GUILD_MEMBER_UPDATE"
     assert env.add.await_count == 1 and env.remove.await_count == 0
     embed = env.guild.log.send.await_args.kwargs["embed"]
-    assert embed.description == "🟢 <@5> is wearing the server tag."
+    assert (
+        embed.description
+        == "<:yes:1036811164891480194> <@5> is wearing the server tag."
+    )
     assert (embed.footer.text, embed.colour.value) == ("Role added", 0x00FF00)
     assert env.master.send.await_count == 1
     assert env.guild._members == {}
@@ -311,7 +314,10 @@ async def test_removal_sends_no_thanks(env):
     cog = await start(env)
     await send(env, cog, "GUILD_MEMBER_UPDATE", payload(5, None, [ROLE]))
     embed = env.guild.log.send.await_args.kwargs["embed"]
-    assert embed.description == "🔴 <@5> is not wearing the server tag."
+    assert (
+        embed.description
+        == "<:no:1036810470860013639> <@5> is not wearing the server tag."
+    )
     assert (embed.footer.text, embed.colour.value) == ("Role removed", 0xFF0000)
     assert embed.fields[0].value == f"Guild ({GUILD})"
     assert channel.send.await_count == 0
@@ -357,26 +363,27 @@ async def test_set_thanks_keeps_the_message(env):
 
 
 INTRO = (
-    "## Tag Roles\nMembers who wear the server tag get a role, and lose it when they"
+    "Members who wear the server tag get a role, and lose it when they"
     " stop wearing the tag."
 )
-NEEDED = "Not set. Roles are given once the tag, the role and the log channel are set."
-NOT_SENT = "**Thank-You**\nNot sent. Pick a thank-you channel or send it by DM."
-SENT = "**Thank-You**\nSent {} when a member starts wearing the tag, at most once a day per member."
+NEEDED = "Roles are given once the tag, the role and the log channel are set."
+NOT_SENT = "**Sent:** Not sent"
+SENT = "**Sent:** {}"
+OFF, ON = f"## 🏷️ Tag Roles\n{NO} **Off**", f"## 🏷️ Tag Roles\n{YES} **On**"
 FRESH = [
     INTRO,
-    "**Status**\nTurned off",
-    "**Tag**\nNot set",
-    "**Role**\nNot set",
-    "**Log Channel**\nNot set",
+    OFF,
+    "**Tag:** Not set",
+    "**Role:** Not set",
+    "**Log Channel:** Not set",
     NOT_SENT,
-    "**Thank-You Channel**\nNot set",
-    "**Thank-You Message**\nChoose where the thank-you goes first.",
+    "**Channel:** Not set",
+    "**Message:** Not written yet",
 ]
 SET_UP = [
-    "**Tag**\nThe tag of another server",
-    "**Role**\n<@&222>",
-    "**Log Channel**\n<#333>",
+    "**Tag:** The tag of another server",
+    "**Role:** <@&222>",
+    "**Log Channel:** <#333>",
 ]
 OFF_QUESTION = (
     "Turn off tag roles in this server? This deletes the tag, role and log channel "
@@ -463,8 +470,9 @@ async def panel_of(env, user=AMY):
 
 
 def texts(panel) -> list:
-    """Gives the panel's texts from top to bottom."""
-    return [i.content for i in panel.walk_children() if isinstance(i, TextDisplay)]
+    """Gives what the panel does, its title with On or Off, then a text per line of its settings."""
+    head, intro, *lines = entries(panel)
+    return [intro, head, *lines]
 
 
 async def push(env, panel, label, user=AMY):
@@ -547,14 +555,14 @@ async def test_a_server_with_nothing_saved_opens_turned_off_with_every_setting(e
     assert labels == [
         "Turn On",
         MEMBERS,
-        "Select a role",
+        "Select the role",
         LOGS,
         "Send by DM",
         THANKS,
         "Edit Message",
     ]
     assert control(panel, "Edit Message").disabled is True
-    assert control(panel, "Select a role").default_values == []
+    assert control(panel, "Select the role").default_values == []
     kinds = [discord.ChannelType.text, discord.ChannelType.news]
     assert control(panel, LOGS).channel_types == kinds
     assert control(panel, THANKS).channel_types == kinds
@@ -570,13 +578,15 @@ async def test_a_server_set_up_and_turned_on_shows_its_values(env):
     panel = await panel_of(env)
     assert texts(panel) == [
         INTRO,
-        "**Status**\nTurned on",
+        ON,
         *SET_UP,
-        SENT.format("by DM"),
-        "**Thank-You Channel**\nNot set",
-        "**Thank-You Message**\nOpens with a preview.",
+        SENT.format("By DM"),
+        "**Channel:** Not set",
+        "**Message:** Written",
     ]
-    assert [one.id for one in control(panel, "Select a role").default_values] == [ROLE]
+    assert [one.id for one in control(panel, "Select the role").default_values] == [
+        ROLE
+    ]
     assert [one.id for one in control(panel, LOGS).default_values] == [LOG_CHANNEL]
     assert control(panel, "Turn Off").style is discord.ButtonStyle.danger
     assert (
@@ -594,18 +604,18 @@ async def test_a_server_saved_by_fischl_vanity_opens_turned_off_with_its_values(
     before = await roles_row(env), await thanks_row(env)
     panel = await panel_of(env)
     assert texts(panel)[1:] == [
-        "**Status**\nTurned off",
+        OFF,
         *SET_UP,
-        SENT.format("in <#444>"),
-        "**Thank-You Channel**\n<#444>",
-        "**Thank-You Message**\nOpens with a preview.",
-        "**Saved Settings**\nKept while tag roles are turned off.",
+        SENT.format("In <#444>"),
+        "**Channel:** <#444>",
+        "**Message:** Written",
+        "Kept while tag roles are turned off.",
     ]
     assert await store.watched(env.pool) == []
 
     it = await push(env, panel, "Turn On")
     it.followup.send.assert_not_awaited()
-    assert texts(panel)[1] == "**Status**\nTurned on"
+    assert texts(panel)[1] == ON
     assert [tuple(row) for row in await store.watched(env.pool)] == [
         (GUILD, TAG_SERVER, ROLE, LOG_CHANNEL)
     ]
@@ -616,7 +626,7 @@ async def test_a_server_saved_by_fischl_vanity_opens_turned_off_with_its_values(
 
 async def test_the_tag_is_named_by_whose_it_is(env):
     panel = await panel_of(env)
-    assert panel.tag_words(None) == NEEDED
+    assert panel.tag_words(None) == "Not set"
     assert panel.tag_words(GUILD) == "This server's tag"
     assert panel.tag_words(TAG_SERVER) == "The tag of another server"
     other = MagicMock()
@@ -634,26 +644,27 @@ async def test_everything_is_set_from_the_panel_and_read_by_the_minute_check(env
     panel = await panel_of(env)
     await push(env, panel, "Turn On")
     assert texts(panel)[1:5] == [
-        "**Status**\nTurned on",
-        f"**Tag**\n{NEEDED}",
-        f"**Role**\n{NEEDED}",
-        f"**Log Channel**\n{NEEDED}",
+        ON,
+        "**Tag:** Not set",
+        "**Role:** Not set",
+        "**Log Channel:** Not set",
     ]
+    assert NEEDED in notes(panel)
     assert await roles_row(env) is None and await store.watched(env.pool) == []
 
     it = await pick(env, panel, MEMBERS, wearer(GUILD, "TVN", user=9))
     it.followup.send.assert_not_awaited()
     assert await roles_row(env) == (GUILD, None, None)
-    assert texts(panel)[2] == "**Tag**\n**TVN**, this server's tag"
+    assert texts(panel)[2] == "**Tag:** **TVN**, this server's tag"
     await pick(env, panel, MEMBERS, wearer(TAG_SERVER))
-    await pick(env, panel, "Select a role", ROLE)
+    await pick(env, panel, "Select the role", ROLE)
     assert await roles_row(env) == (TAG_SERVER, ROLE, None)
     it = await pick(env, panel, LOGS, LOG_CHANNEL)
     it.followup.send.assert_not_awaited()
     assert texts(panel)[2:5] == [
-        "**Tag**\n**TAG**, the tag of another server",
-        "**Role**\n<@&222>",
-        "**Log Channel**\n<#333>",
+        "**Tag:** **TAG**, the tag of another server",
+        "**Role:** <@&222>",
+        "**Log Channel:** <#333>",
     ]
     assert [tuple(row) for row in await store.watched(env.pool)] == [
         (GUILD, TAG_SERVER, ROLE, LOG_CHANNEL)
@@ -663,7 +674,7 @@ async def test_everything_is_set_from_the_panel_and_read_by_the_minute_check(env
     await send(env, cog, "GUILD_MEMBER_UPDATE", payload(5, TAG_SERVER, []))
     assert env.add.await_count == 1
     assert log.send.await_args.kwargs["embed"].description == (
-        "🟢 <@5> is wearing the server tag."
+        "<:yes:1036811164891480194> <@5> is wearing the server tag."
     )
 
 
@@ -692,22 +703,22 @@ async def test_a_role_the_bot_cannot_give_is_refused_and_not_saved(env):
     role = givable(env)
     panel = await panel_of(env)
     role.managed = True
-    assert said(await pick(env, panel, "Select a role", ROLE)) == (
+    assert said(await pick(env, panel, "Select the role", ROLE)) == (
         f"{NO} <@&222> is managed by Discord or by another app, so I can't give it to"
         " members. Pick another role."
     )
     role.managed, role.__ge__ = False, lambda a, b: True
-    assert said(await pick(env, panel, "Select a role", ROLE)) == (
+    assert said(await pick(env, panel, "Select the role", ROLE)) == (
         f"{NO} I can't give or remove <@&222> because it is not below my highest "
         "role. Move my role above it in the server's role list."
     )
     role.__ge__ = lambda a, b: False
     env.guild.me.guild_permissions.manage_roles = False
-    assert said(await pick(env, panel, "Select a role", ROLE)) == (
+    assert said(await pick(env, panel, "Select the role", ROLE)) == (
         f"{NO} I need the **Manage Roles** permission to give <@&222>."
     )
     assert await roles_row(env) == (TAG_SERVER, 1, LOG_CHANNEL)
-    assert "**Role**\nA role that was deleted. Pick another one." in texts(panel)
+    assert "**Role:** A role that was deleted. Pick another one." in texts(panel)
 
 
 @pytest.mark.parametrize("which", [LOGS, THANKS])
@@ -723,9 +734,9 @@ async def test_a_channel_the_bot_cannot_post_embeds_in_is_refused(env, which):
 
 async def test_clearing_the_role_or_log_channel_stops_the_roles_and_says_so(env):
     panel = await panel_of(env)
-    await pick(env, panel, "Select a role")
+    await pick(env, panel, "Select the role")
     assert await roles_row(env) == (TAG_SERVER, None, LOG_CHANNEL)
-    assert f"**Role**\n{NEEDED}" in texts(panel)
+    assert "**Role:** Not set" in texts(panel)
     await pick(env, panel, LOGS)
     assert await roles_row(env) == (TAG_SERVER, None, None)
     assert await store.enabled(env.pool, GUILD) is True
@@ -737,17 +748,17 @@ async def test_a_deleted_role_or_channel_is_named_as_deleted(env):
     await store.set_thanks(env.pool, GUILD, 3, False)
     panel = await panel_of(env)
     assert texts(panel)[3:7] == [
-        "**Role**\nA role that was deleted. Pick another one.",
-        "**Log Channel**\nA channel that was deleted. Pick another one.",
-        SENT.format("in <#3>"),
-        "**Thank-You Channel**\nA channel that was deleted. Pick another one.",
+        "**Role:** A role that was deleted. Pick another one.",
+        "**Log Channel:** A channel that was deleted. Pick another one.",
+        SENT.format("In <#3>"),
+        "**Channel:** A channel that was deleted. Pick another one.",
     ]
-    assert control(panel, "Select a role").default_values == []
+    assert control(panel, "Select the role").default_values == []
 
 
 async def test_another_members_press_changes_nothing(env):
     panel = await panel_of(env)
-    for label in ("Turn Off", "Send by DM", "Select a role"):
+    for label in ("Turn Off", "Send by DM", "Select the role"):
         it = click(env, BEN)
         await use(panel, control(panel, label), it)
         it.response.send_message.assert_awaited_once_with(NOT_YOURS, ephemeral=True)
@@ -764,9 +775,9 @@ async def test_the_thank_you_goes_by_dm_or_in_a_channel_and_keeps_its_message(en
     await push(env, panel, "Send by DM")
     assert await thanks_row(env) == (None, True, None, None, None, None, None)
     assert texts(panel)[5:] == [
-        SENT.format("by DM"),
-        "**Thank-You Channel**\nNot set",
-        "**Thank-You Message**\nNot written yet.",
+        SENT.format("By DM"),
+        "**Channel:** Not set",
+        "**Message:** Not written yet",
     ]
     await store.set_message(env.pool, GUILD, "c", "t", "d", "#000000", "i")
     message = ("c", "t", "d", "#000000", "i")
@@ -774,16 +785,16 @@ async def test_the_thank_you_goes_by_dm_or_in_a_channel_and_keeps_its_message(en
     await pick(env, panel, THANKS, THANKS_CHANNEL)
     assert await thanks_row(env) == (THANKS_CHANNEL, False, *message)
     assert texts(panel)[5:7] == [
-        SENT.format("in <#444>"),
-        "**Thank-You Channel**\n<#444>",
+        SENT.format("In <#444>"),
+        "**Channel:** <#444>",
     ]
     assert [one.id for one in control(panel, THANKS).default_values] == [THANKS_CHANNEL]
 
     await push(env, panel, "Send by DM")
     assert await thanks_row(env) == (THANKS_CHANNEL, True, *message)
     assert texts(panel)[5:7] == [
-        SENT.format("by DM"),
-        "**Thank-You Channel**\n<#444>, not used while the thank-you goes by DM",
+        SENT.format("By DM"),
+        "**Channel:** <#444>, not used while the thank-you goes by DM",
     ]
     await push(env, panel, "Send in Channel")
     assert await thanks_row(env) == (THANKS_CHANNEL, False, *message)
@@ -892,7 +903,7 @@ async def test_the_designer_shows_the_placeholders_filled_and_saves_them_as_type
         "#ff0000",
         "",
     )
-    assert "**Thank-You Message**\nOpens with a preview." in texts(panel)
+    assert "**Message:** Written" in texts(panel)
 
 
 async def test_a_message_is_not_saved_once_the_thank_you_was_deleted(env):
@@ -933,7 +944,7 @@ async def test_turning_off_deletes_nothing_when_cancelled(env, monkeypatch):
     await store.set_thanks(env.pool, GUILD, None, True)
     panel = await panel_of(env)
     await turn_off(env, panel, monkeypatch, answer=False)
-    assert texts(panel)[1] == "**Status**\nTurned on"
+    assert texts(panel)[1] == ON
     assert len(await store.watched(env.pool)) == 1
     assert await store.thanks(env.pool, GUILD) is not None
 
@@ -955,7 +966,7 @@ async def test_turning_off_that_fails_gets_the_apology(env, monkeypatch):
     monkeypatch.setattr(store, "disable", AsyncMock(side_effect=OSError("secret")))
     reply, _ = await turn_off(env, panel, monkeypatch)
     reply.edit_original_response.assert_awaited_once_with(content=WENT_WRONG, view=None)
-    assert texts(panel)[1] == "**Status**\nTurned on"
+    assert texts(panel)[1] == ON
 
 
 @pytest.mark.parametrize(
@@ -987,7 +998,7 @@ async def test_turning_on_gives_the_role_to_wearers_the_bot_already_holds(env):
     new, has, other = holder(), holder(env.guild.role), holder(tag_server=12345)
     env.guild.members = [new, has, other]
     panel = await panel_of(env)
-    await pick(env, panel, "Select a role", ROLE)
+    await pick(env, panel, "Select the role", ROLE)
     new.add_roles.assert_not_awaited()
 
     await push(env, panel, "Turn On")
@@ -995,7 +1006,10 @@ async def test_turning_on_gives_the_role_to_wearers_the_bot_already_holds(env):
     has.add_roles.assert_not_awaited()
     other.add_roles.assert_not_awaited()
     line = env.guild.log.send.await_args.kwargs["embed"]
-    assert line.description == "🟢 <@7> was already wearing the server tag."
+    assert (
+        line.description
+        == "<:yes:1036811164891480194> <@7> was already wearing the server tag."
+    )
     assert (line.footer.text, line.colour.value) == ("Role added", 0x00FF00)
     assert env.guild.log.send.await_count == 1
 
@@ -1011,7 +1025,7 @@ async def test_a_role_that_cannot_be_given_on_turning_on_still_turns_on(env):
     panel = await panel_of(env)
     it = await push(env, panel, "Turn On")
     it.followup.send.assert_not_awaited()
-    assert texts(panel)[1] == "**Status**\nTurned on"
+    assert texts(panel)[1] == ON
     env.guild.log.send.assert_not_awaited()
 
 
@@ -1079,25 +1093,25 @@ async def test_a_saved_but_off_server_can_delete_its_settings_as_disable_did(
     assert not panel.on
     reply = click(env)
     monkeypatch.setattr(panels, "confirm", AsyncMock(return_value=reply))
-    await push(env, panel, "Delete Settings")
+    await push(env, panel, "Remove Settings")
     assert panels.confirm.await_args.args[1:] == (
-        f"Delete the saved tag role settings? {tagCommands.DELETES}",
-        "Delete",
+        f"Remove the saved tag role settings? {tagCommands.DELETES}",
+        "Remove Settings",
     )
     reply.edit_original_response.assert_awaited_once_with(
-        content=f"{YES} The saved tag role settings were deleted.", view=None
+        content=f"{YES} The saved tag role settings were removed.", view=None
     )
     assert await roles_row(env) is None and await thanks_row(env) is None
-    assert "Delete Settings" not in [
+    assert "Remove Settings" not in [
         getattr(item, "label", None) for item in panel.walk_children()
     ]
 
 
 async def test_delete_settings_is_not_shown_while_on_or_with_nothing_saved(env):
     labels = lambda panel: [getattr(i, "label", None) for i in panel.walk_children()]
-    assert "Delete Settings" not in labels(await panel_of(env))
+    assert "Remove Settings" not in labels(await panel_of(env))
     await bare(env)
-    assert "Delete Settings" not in labels(await panel_of(env))
+    assert "Remove Settings" not in labels(await panel_of(env))
 
 
 async def test_a_role_not_below_the_members_own_is_refused_unless_they_own_the_server(
@@ -1107,7 +1121,7 @@ async def test_a_role_not_below_the_members_own_is_refused_unless_they_own_the_s
     role.__ge__ = lambda a, b: b is not env.guild.me.top_role
     before = await roles_row(env)
     panel = await panel_of(env)
-    assert said(await pick(env, panel, "Select a role", ROLE)) == (
+    assert said(await pick(env, panel, "Select the role", ROLE)) == (
         f"{NO} You can only choose a role below your own highest role. Pick another"
         " role."
     )
@@ -1121,7 +1135,7 @@ async def test_delete_settings_leaves_a_server_turned_on_meanwhile(env, monkeypa
     before = await roles_row(env)
     reply = click(env)
     monkeypatch.setattr(panels, "confirm", AsyncMock(return_value=reply))
-    await push(env, panel, "Delete Settings")
+    await push(env, panel, "Remove Settings")
     reply.edit_original_response.assert_awaited_once_with(
         content=tagCommands.TURNED_ON_MEANWHILE, view=None
     )

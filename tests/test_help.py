@@ -89,13 +89,23 @@ def interaction(user="amy"):
     return found
 
 
+def shown_view(found):
+    """Gives the panel a press put on the message."""
+    call = (
+        found.response.edit_message.call_args or found.edit_original_response.call_args
+    )
+    return call[1]["view"]
+
+
 def button(panel, custom_id):
     return next(c for c in panel.children if getattr(c, "custom_id", None) == custom_id)
 
 
 def shown(found):
     """Gives the embed and checks the fresh panel sent with it."""
-    (), sent = found.response.edit_message.call_args
+    (), sent = (
+        found.response.edit_message.call_args or found.edit_original_response.call_args
+    )
     assert set(sent) == {"embed", "view"}
     assert isinstance(sent["view"], help_page.HelpPanel)
     assert sent["view"].initial_author == "amy"
@@ -135,15 +145,15 @@ async def test_help_command():
         ),
         (
             "Statistics",
-            discord.ButtonStyle.blurple,
+            discord.ButtonStyle.secondary,
             "statistics",
             None,
             "<a:server:1366940847093841961>",
             0,
         ),
         (
-            "View Server Configuration",
-            discord.ButtonStyle.blurple,
+            "Server Configuration",
+            discord.ButtonStyle.secondary,
             "serverconfig",
             None,
             "<a:config:1366940834628505650>",
@@ -219,8 +229,8 @@ async def test_menu_is_for_the_author_only():
 async def test_category_intros():
     intros = {title: (await page([], title))[0] for title, _ in CATEGORIES}
     assert intros == {
-        "Tickets": "Private channels where members talk to your staff. Start with </ticket settings:1>, then post a panel with a button or a dropdown.",
-        "Co-op System": "Lets members ask for co-op help and ping the helpers of their region. Start with </co-op settings:1>.",
+        "Tickets": "Private channels where members talk to your staff. Start with </ticket settings:1>, then build and post a panel with </ticket panels:1>.",
+        "Co-op System": "Lets members ask for co-op help and ping the helpers of their region, and thank them with rep points. Start with </co-op settings:1>.",
         "Partnership Panels": "Handles partnership requests in private threads and keeps your partner panels up to date. Start with </partner settings:1>.",
         "Sticky Messages": "Keeps a message at the bottom of a channel, however many messages are sent after it. Start with </sticky settings:1>.",
         "Welcomer": "Greets new members in a channel you choose, with your own text and image. Start with </welcome settings:1>.",
@@ -258,6 +268,7 @@ async def test_simple_lists_leave_out_subcommand_options(name, title):
     "name, title",
     [
         ("co-op", "Co-op System"),
+        ("rep", "Co-op System"),
         ("sticky", "Sticky Messages"),
         ("welcome", "Welcomer"),
         ("birthday", "Birthday Wishes"),
@@ -291,7 +302,6 @@ async def test_minigame_list():
     plain = [
         "customize",
         "mora",
-        "mora-settings",
         "buy",
         "shop",
         "milestones",
@@ -378,6 +388,8 @@ async def test_statistics_button(firebase, monkeypatch):
     monkeypatch.setattr(help_page.firebase_admin, "__version__", "6.0.0")
     found = interaction()
     await button(help_page.HelpPanel([], "amy"), "statistics").callback(found)
+    found.response.defer.assert_awaited_once_with()
+    found.response.edit_message.assert_not_awaited()
     assert shown(found) == {
         "title": "Fischl Discord Bot Statistics <a:server:1366940847093841961>",
         "color": 0x1DBCEB,
@@ -407,18 +419,14 @@ async def config(found):
     """Presses View Server Configuration and gives the embed the message becomes."""
     listed = []
     await button(help_page.HelpPanel(listed, "amy"), "serverconfig").callback(found)
-    found.response.send_message.assert_awaited_once_with(
-        "<a:loading:1026905298088243240> Loading the server configuration.",
-        ephemeral=True,
-    )
+    found.response.defer.assert_awaited_once_with()
+    found.response.send_message.assert_not_awaited()
     found.response.edit_message.assert_not_awaited()
-    (), sent = found.message.edit.call_args
-    assert set(sent) == {"content", "embed", "view"} and sent["content"] is None
+    found.message.edit.assert_not_awaited()
+    (), sent = found.edit_original_response.call_args
+    assert set(sent) == {"embed", "view"}
     assert isinstance(sent["view"], help_page.HelpPanel)
     assert sent["view"].list is listed and sent["view"].initial_author == "amy"
-    found.edit_original_response.assert_awaited_once_with(
-        content=f"{YES} Server configuration loaded."
-    )
     embed = sent["embed"].to_dict()
     assert all(field["inline"] is True for field in embed["fields"])
     assert {k: v for k, v in embed.items() if k != "fields"} == {
@@ -446,7 +454,7 @@ async def test_server_configuration_cuts_a_long_minigame_list(pool, firebase):
         await pool.execute(MINIGAME, channel_id, True)
     value = dict(await config(found))["Chat Minigames"]
     lines = value.split("\n")
-    assert lines[0] == f"{YES} Enabled" and lines[1] == f"{REPLY} <#{ids[0]}>"
+    assert lines[0] == f"{YES} Turned on" and lines[1] == f"{REPLY} <#{ids[0]}>"
     kept = len(lines) - 2
     assert lines[-1] == f"... *({40 - kept} more)*" and 0 < kept < 40
     assert len(value) <= 1024
@@ -523,32 +531,32 @@ async def test_server_configuration_with_everything_on(pool, firebase):
     assert await config(found) == [
         (
             "Ticket System",
-            f"{YES} Enabled\n{REPLY} **Category:** <#31>\n{REPLY} **Log Channel:** <#32>",
+            f"{YES} Turned on\n{REPLY} **Category:** <#31>\n{REPLY} **Log Channel:** <#32>",
         ),
         (
             "Co-op System",
-            f"{YES} Enabled\n{REPLY} **Co-op Channel:** <#50>\n{REPLY} **NA Helper Role:** <@&51>\n{REPLY} **EU Helper Role:** <@&52>\n{REPLY} **Asia Helper Role:** <@&53>\n{REPLY} **SAR Helper Role:** <@&54>",
+            f"{YES} Turned on\n{REPLY} **Co-op Channel:** <#50>\n{REPLY} **NA Helper Role:** <@&51>\n{REPLY} **EU Helper Role:** <@&52>\n{REPLY} **Asia Helper Role:** <@&53>\n{REPLY} **SAR Helper Role:** <@&54>",
         ),
         (
             "Birthday Wishes",
-            f"{YES} Enabled\n{REPLY} **Channel:** <#60>\n{REPLY} **Birthday Role:** <@&62>",
+            f"{YES} Turned on\n{REPLY} **Channel:** <#60>\n{REPLY} **Birthday Role:** <@&62>",
         ),
         (
             "Sticky Messages",
-            f"{YES} Enabled\n{REPLY} <#1>\n{REPLY} <#1>\n{REPLY} <#3>\n{REPLY} <#9>\n",
+            f"{YES} Turned on\n{REPLY} <#1>\n{REPLY} <#1>\n{REPLY} <#3>\n{REPLY} <#9>\n",
         ),
-        ("Chat Minigames", f"{YES} Enabled\n{REPLY} <#1>\n{REPLY} <#3>\n"),
+        ("Chat Minigames", f"{YES} Turned on\n{REPLY} <#1>\n{REPLY} <#3>\n"),
         (
             "Welcome Messages",
-            f"{YES} Enabled\n{REPLY} **Welcome Channel:** <#70>\n{REPLY} **Custom Image Background:** `Uploaded`\n",
+            f"{YES} Turned on\n{REPLY} **Welcome Channel:** <#70>\n{REPLY} **Custom Image Background:** `Uploaded`\n",
         ),
         (
             "Partnership System",
-            f"{YES} Enabled\n{REPLY} **Request Channel:** <#80>\n{REPLY} **Panel Channel:** <#81>\n{REPLY} **Log Channel:** <#82>\n{REPLY} **Partner Role:** <@&None>",
+            f"{YES} Turned on\n{REPLY} **Request Channel:** <#80>\n{REPLY} **Panel Channel:** <#81>\n{REPLY} **Log Channel:** <#82>\n{REPLY} **Partner Role:** <@&None>",
         ),
         (
             "Booster Roles",
-            f"{YES} Enabled\n{REPLY} **Base Role:** <@&90>\n{REPLY} **System Channel:** <#91>\n{REPLY} **Public Channel:** <#92>\n{REPLY} **Log Channel:** <#None>",
+            f"{YES} Turned on\n{REPLY} **Base Role:** <@&90>\n{REPLY} **System Channel:** <#91>\n{REPLY} **Public Channel:** <#92>\n{REPLY} **Log Channel:** <#None>",
         ),
     ]
 
@@ -567,22 +575,20 @@ async def test_server_configuration_without_a_welcome_image(pool, firebase):
     )
     fields = dict(await config(found))
     assert fields["Welcome Messages"] == (
-        f"{YES} Enabled\n{REPLY} **Welcome Channel:** <#70>"
+        f"{YES} Turned on\n{REPLY} **Welcome Channel:** <#70>"
         f"\n{REPLY} **Custom Image Background:** `Not uploaded`\n"
     )
 
 
 @pytest.mark.parametrize("empty", ["/Tickets", "/Welcome"])
-async def test_server_configuration_fails_with_no_tickets_or_welcomes_at_all(
+async def test_server_configuration_with_no_tickets_or_welcomes_at_all(
     pool, firebase, empty
 ):
     found = await stores(pool)
     for path in {"/Tickets", "/Welcome"} - {empty}:
         firebase(path).set({"a": {"Server ID": 99}})
-    with pytest.raises(AttributeError):
-        await button(help_page.HelpPanel([], "amy"), "serverconfig").callback(found)
-    found.response.send_message.assert_awaited_once()
-    found.message.edit.assert_not_awaited()
+    fields = dict(await config(found))
+    assert fields["Ticket System"] == fields["Welcome Messages"] == f"{NO} Turned off"
 
 
 async def test_timeout_turns_off_all_but_the_links():
@@ -602,7 +608,7 @@ async def test_timeout_turns_off_all_but_the_links():
     ]
     last = panel.children[-1].options[-1]
     assert (last.label, last.value, str(last.emoji), last.default) == (
-        "This menu has expired. Run /help again.",
+        "This has expired. Run the command again.",
         "X",
         NO,
         True,
@@ -628,30 +634,39 @@ async def test_every_press_gives_a_new_panel_so_the_timeout_starts_over(firebase
     firebase("/Uptime").set({"a": {"Uptime": 5}})
     for custom_id in ("overview", "statistics"):
         panel = help_page.HelpPanel([], "amy")
+        panel.message = kept = MagicMock()
         found = interaction()
         await button(panel, custom_id).callback(found)
-        assert found.response.edit_message.call_args[1]["view"] is not panel
+        new = shown_view(found)
+        assert new is not panel and new.message is kept and panel.is_finished()
+        assert [
+            one.custom_id
+            for one in new.children
+            if getattr(one, "style", None) is discord.ButtonStyle.primary
+        ] == [custom_id]
     panel = help_page.HelpPanel([], "amy")
     menu = panel.children[-1]
     menu._values = ["Tickets"]
     found = interaction()
     await menu.callback(found)
     assert found.response.edit_message.call_args[1]["view"] is not panel
+    new = found.response.edit_message.call_args[1]["view"]
+    assert discord.ButtonStyle.primary not in [
+        getattr(one, "style", None) for one in new.children
+    ]
 
 
-async def test_timeout_lets_other_edit_failures_through():
+async def test_timeout_survives_an_edit_it_is_not_allowed_to_make():
     panel = help_page.HelpPanel([], "amy")
     panel.message = MagicMock()
     panel.message.edit = AsyncMock(
         side_effect=discord.Forbidden(MagicMock(status=403), "no")
     )
-    with pytest.raises(discord.Forbidden):
-        await panel.on_timeout()
-    assert not panel.is_finished()
+    await panel.on_timeout()
+    assert panel.is_finished()
 
 
-async def test_server_configuration_fails_on_a_record_with_no_server(pool, firebase):
+async def test_server_configuration_skips_a_record_with_no_server(pool, firebase):
     found = await stores(pool)
     firebase("/Tickets").set({"a": {"Category ID": 1}})
-    with pytest.raises(KeyError, match="Server ID"):
-        await button(help_page.HelpPanel([], "amy"), "serverconfig").callback(found)
+    assert dict(await config(found))["Ticket System"] == f"{NO} Turned off"

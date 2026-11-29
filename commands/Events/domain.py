@@ -86,13 +86,13 @@ async def get_kingdom_embed(user, guild_id, custom_color=None, pool=None):
     embed = discord.Embed(
         title=f"🏰 {user.display_name}'s {DOMAIN_NAME}",
         description=(
-            f"**Rank**: `{get_rank_title(total_level)}`\n"
-            f"**Total Level**: `{total_level}`\n"
-            f"-# *{DOMAIN_DESCRIPTION}*"
+            f"*{DOMAIN_DESCRIPTION}*\n"
+            f"> **Rank:** `{get_rank_title(total_level)}`\n"
+            f"> **Total Level:** `{total_level}`"
         ),
         color=custom_color or discord.Color.purple(),
     )
-    embed.set_footer(text="+1% per level • Max rewards capped at Lv. 50")
+    embed.set_footer(text="Each level adds 1%, up to Lv. 50.")
 
     for key, info in BUILDINGS.items():
         level = levels.get(key, 0)
@@ -101,7 +101,7 @@ async def get_kingdom_embed(user, guild_id, custom_color=None, pool=None):
         does, perk = perk_info(key, level)
         embed.add_field(
             name=f"{info['emoji']} {info['name']} `Lv. {level}`",
-            value=f"-# {does}: {perk}\nNext: {price}",
+            value=f"> **{does}:** {perk}\n> **Next Level:** {price}",
             inline=key != CASTLE,
         )
     return embed

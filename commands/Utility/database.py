@@ -1,3 +1,4 @@
+import contextlib
 import traceback
 
 import asyncpg
@@ -6,7 +7,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from utils.commands import HOME
-from utils.replies import NO, NOT_YOURS, YES
+from utils.replies import EXPIRED, NO, NOT_YOURS, YES, switch_off
 
 OWNER = 692254240290242601
 SYNTAX_HELP = (
@@ -32,14 +33,14 @@ HINTS = {
         "💡 Type Mismatch",
         "The data type doesn't match the column type.\n"
         "Examples:\n"
-        "• `BIGINT` expects integers: `123` (not `'123'`)\n"
-        "• `VARCHAR` expects strings: `'text'` (with quotes)",
+        "- `BIGINT` expects integers: `123` (not `'123'`)\n"
+        "- `VARCHAR` expects strings: `'text'` (with quotes)",
     ),
 }
 INTEGRITY_CAUSES = (
-    "• Foreign key constraint violation\n"
-    "• Unique constraint violation\n"
-    "• NOT NULL constraint violation"
+    "- Foreign key constraint violation\n"
+    "- Unique constraint violation\n"
+    "- NOT NULL constraint violation"
 )
 
 
@@ -175,6 +176,13 @@ class ConfirmView(discord.ui.View):
         self.pool = pool
         self.query = query
         self.kind = kind
+        self.message = None
+
+    async def on_timeout(self) -> None:
+        """Leaves the two buttons where they are, turned off, and says the question expired."""
+        switch_off(self)
+        with contextlib.suppress(discord.HTTPException):
+            await self.message.edit(content=EXPIRED, view=self)
 
     async def refused(self, interaction):
         """Turns away anyone but the member who ran the command."""
@@ -235,7 +243,9 @@ async def confirm(interaction, pool, query, kind):
     embed.add_field(name="⚠️ Warning", value=warning, inline=False)
     embed.add_field(name="Query Preview", value=shown(query, 300), inline=False)
     view = ConfirmView(interaction.user.id, pool, query, kind)
-    await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+    view.message = await interaction.followup.send(
+        embed=embed, view=view, ephemeral=True, wait=True
+    )
 
 
 async def execute(interaction, query):

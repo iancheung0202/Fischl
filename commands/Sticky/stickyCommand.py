@@ -28,11 +28,8 @@ PLACES = (
 )
 # Markdown that would spill over the lines after a preview.
 LOUD = re.compile(r"```|^(?:-# |#{1,3} )+", re.MULTILINE)
-ADD_HINT = (
-    "Pick a channel, then write the message. Picking a channel that already has one"
-    " opens it for editing."
-)
-SEVERAL = "This channel has {} sticky messages that take turns. This one is next."
+ADD_HINT = "Pick a channel, then write the message. A channel that has one opens it."
+SEVERAL = "One of {} sticky messages here that take turns. This one is next."
 PAUSED = "Turned off, so I don't post it again."
 CANNOT_SEND = (
     f"{NO} I can't send messages in {{}}. Give me the **Send Messages** permission"
@@ -108,6 +105,7 @@ class StickyPanel(panels.Panel):
     """The /sticky settings panel: one line for every channel of the server with a sticky message."""
 
     title = "Sticky Messages"
+    emoji = "📌"
     intro = (
         "Keeps a message at the bottom of a channel, however many messages are sent"
         " after it."
@@ -132,28 +130,35 @@ class StickyPanel(panels.Panel):
     def settings(self):
         """Lists the channel picker that adds a sticky message, then every channel that has one."""
         add = self.channel_select(
-            self.write, needs=NEEDS, types=PLACES, clearable=False
+            self.write,
+            needs=NEEDS,
+            types=PLACES,
+            clearable=False,
+            placeholder="Select a channel",
         )
-        return [
-            panels.Setting("Add Sticky Message", ADD_HINT, add),
-            *(self.entry(row) for row in self.stuck),
-        ]
+        rows = [panels.Setting("Add Sticky Message", ADD_HINT, add)]
+        if self.stuck:
+            rows.append(panels.Heading("Channels"))
+        for row in self.stuck:
+            rows += self.entry(row)
+        return rows
 
-    def entry(self, row) -> panels.Setting:
-        """Gives the line of one channel: its message's first line, what is unusual about it, and the menu that changes it."""
-        notes = [preview(row["content"])]
+    def entry(self, row) -> list:
+        """Gives one channel's group: its message's first line, what is unusual about it, and the menu that changes it."""
+        notes = []
         if row["count"] > 1:
-            notes.append(SEVERAL.format(row["count"]))
+            notes.append(panels.Note(SEVERAL.format(row["count"])))
         actions = {"edit": "Edit Message", "remove": "Remove Sticky"}
         if not row["watched"]:
-            notes.append(PAUSED)
+            notes.append(panels.Note(PAUSED))
             actions = {"on": "Turn On", **actions}
         menu = self.choice(
             functools.partial(self.change, row["channel_id"]),
             actions,
-            placeholder="Edit or remove",
+            placeholder="Select a sticky to edit or remove",
         )
-        return panels.Setting(f"<#{row['channel_id']}>", "\n".join(notes), menu)
+        name, text = f"<#{row['channel_id']}>", preview(row["content"])
+        return [panels.Setting(name, text, menu, alone=True), *notes]
 
     def off_warning(self):
         """Names what turning off deletes: every sticky message of the server."""

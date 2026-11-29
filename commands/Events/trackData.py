@@ -328,7 +328,7 @@ def add(embed, announced):
     """Adds the reward to the embed, unless nothing was paid."""
     title, description = announced
     if title is not None and description is not None:
-        embed.add_field(name=title, value=f"-# {description}", inline=False)
+        embed.add_field(name=title, value=description, inline=False)
 
 
 async def check_tier_rewards(
@@ -349,7 +349,7 @@ async def check_tier_rewards(
     count = len(embed.fields)
     if count > 0:
         embed.title = "🏆 Tiers Achieved"
-        embed.description = f"<@{user_id}>, you have reached **`{count}`** new tier{'s' if count > 1 else ''} and unlocked the following reward{'s' if count > 1 else ''}!"
+        embed.description = f"<@{user_id}>, you reached `{count}` new tier{'s' if count > 1 else ''} and unlocked {'these rewards' if count > 1 else 'this reward'}!"
     if len(elite_embed.fields) > 0:
         elite_embed.title = "🏆 Elite Tiers Achieved"
 
@@ -376,7 +376,7 @@ async def grant_elite_rewards_up_to_tier(
         if tier["cumulative_xp"] <= max_xp and tier["tier"] not in claimed:
             await pay(tier["elite"], tier["tier"], is_elite=True)
             lines.append(
-                f"-# - **Tier {tier['tier']}:** {tier['elite'].split('|')[0].strip()}"
+                f"- **Tier {tier['tier']}:** {tier['elite'].split('|')[0].strip()}"
             )
 
     end = track[-1]["cumulative_xp"]
@@ -385,7 +385,7 @@ async def grant_elite_rewards_up_to_tier(
         for _ in range(packs):
             await pay("Drop Pack", "Bonus", is_elite=True)
         lines.append(
-            f"-# - `x{packs}` Elite Bonus Drop Pack (dropped at {channel.mention})"
+            f"- `{packs}` Elite Bonus Drop Pack{'s' if packs != 1 else ''} in {channel.mention}"
         )
     return lines
 

@@ -32,11 +32,12 @@ def returned(runs, guild, gid):
     mora = sum(run["mora"] for run in runs)
     summons = sum(run["summons"] for run in runs)
     return discord.Embed(
-        title="🧭 Your expedition has returned!",
+        title="🧭 Expedition Returned",
         description=(
-            f"**{names}** came back from **{guild.name if guild else 'your realm'}** with "
-            f"{MORA_EMOTE} **{mora:,}** Mora and **{summons}** summon{'s' if summons != 1 else ''} waiting.\n"
-            f"[Collect rewards & send them out again](https://fischl.app/profile/{gid})"
+            f"**{names}** came back from **{guild.name if guild else 'your realm'}**.\n"
+            f"> **Mora:** {MORA_EMOTE} `{mora:,}`\n"
+            f"> **Summons:** `{summons:,}`\n"
+            f"[Collect your rewards and send them out again](https://fischl.app/profile/{gid})"
         ),
         color=0xFA0ADD,
     )

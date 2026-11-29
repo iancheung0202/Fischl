@@ -31,3 +31,15 @@ Every reply a member or admin reads follows these rules, so the bot sounds like 
 | turned off | disabled (in replies; command names keep `disable`) |
 | member | user (in replies; option names keep `user`) |
 | Tic Tac Tok | Tik Tac Tok |
+
+## Minigames
+
+Every minigame speaks through the helpers in `commands/Events/games/common.py`, so they all look alike.
+
+- **Title:** the game's name from `MINIGAME_TITLES`, with no emoji or exclamation mark added. `/summon` lists the same names.
+- **Details:** one `fact(label, value)` line each, which gives `> **Label:** value`.
+- **Mora:** `coins(amount)`, which gives the Mora emote and the number with thousands separators.
+- **Ending:** `notice()` in `WON` green, `LOST` red or `OVER` grey. A game nobody won in time uses `timed_out()`, which starts "⏳ Time's up."
+- **Buttons and menus** stay where they are when a game ends: `switch_off(view)` then `show(message, view=view)`. `show()` also survives a message that was deleted.
+- **Long lists of members** go through `fitted()` so an embed never grows past Discord's limit.
+- **Things are joined** with a comma, a slash or a new line, never with a dot symbol, and small `-#` text is the last resort.

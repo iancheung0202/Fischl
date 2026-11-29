@@ -14,8 +14,10 @@ from commands.Events.config import (
     CURRENCY_INFO,
     MORA_CHEST_UPGRADE_TIMES,
     NO_EMOTE,
+    REPLY_EMOTE,
     XP_QUEST_EMBED,
 )
+from utils.commands import SlashCommand
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS minigame_settings (
@@ -606,7 +608,7 @@ async def addMora(
         await update_quest(userID, guildID, channelID, {"earn_big_mora": 1}, client)
 
     if baseMora > 0 and boost > 0:
-        return f"{baseMora} + {addedMora - baseMora} ({boost}% boost)", addedMora
+        return f"{baseMora:,} + {addedMora - baseMora:,} ({boost}% boost)", addedMora
     return abs(addedMora), addedMora
 
 
@@ -1390,16 +1392,18 @@ async def check_milestones(pool: asyncpg.Pool, user_id, guild_id, channel_id, cl
 
         name = await user_and_title(user_id, guild_id, pool)
         earned = f"<@&{reward}>" if is_role else reward
-        await channel.send(
-            embed=discord.Embed(
-                title="🏆 Milestone Achieved!",
-                description=(
-                    f"Congratulations, {name}! \n"
-                    f"You've reached {get_currency_display(currency_type)} `{threshold:,}` and earned **{earned}**\n"
-                ),
-                color=discord.Color.gold(),
+        with contextlib.suppress(discord.HTTPException):
+            await channel.send(
+                embed=discord.Embed(
+                    title="🏆 Milestone Achieved!",
+                    description=(
+                        f"Congratulations, {name}!\n"
+                        f"You reached {get_currency_display(currency_type)} `{threshold:,}` and earned **{earned}**.\n"
+                        f"{REPLY_EMOTE} *See every milestone with {SlashCommand('milestones')}.*"
+                    ),
+                    color=discord.Color.gold(),
+                )
             )
-        )
 
 
 # Settings
@@ -1495,13 +1499,27 @@ async def get_channel_chest_config(pool, guild_id: int, channel_id: int) -> dict
     return {"chests_enabled": channel.get("chests_enabled", False), **config}
 
 
+# The custom IDs of the delete buttons that chests, drop packs and XP notices used to carry.
+RETIRED_BUTTONS = (
+    "persistent_chest_delete",
+    "persistent_drop_pack_delete",
+    "persistent_info_delete_new",
+)
+
+
+TIERS_GONE = (
+    f"{NO_EMOTE} I can't show these tiers any more. Use {SlashCommand('mora')} to see"
+    " your track and what you unlocked."
+)
+
+
 class TierRewardsView(discord.ui.View):
+    """The button under an XP notice that shows the tiers it reached; without embeds it answers presses from before a restart."""
+
     def __init__(
         self,
-        free_embed=discord.Embed(
-            title="This Button Has Expired", color=discord.Color.red()
-        ),
-        elite_embed=discord.Embed(color=0xFF0000),
+        free_embed=None,
+        elite_embed=None,
     ):
         super().__init__(timeout=None)
         self.free_embed = free_embed
@@ -1515,7 +1533,13 @@ class TierRewardsView(discord.ui.View):
     async def show_tier_rewards(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ):
-        if self.elite_embed.title is not None:
+        if self.free_embed is None:
+            await interaction.response.send_message(TIERS_GONE, ephemeral=True)
+        elif self.elite_embed.title is not None and self.free_embed.title is None:
+            await interaction.response.send_message(
+                embeds=[self.elite_embed], ephemeral=True
+            )
+        elif self.elite_embed.title is not None:
             await interaction.response.send_message(
                 embeds=[self.free_embed, self.elite_embed], ephemeral=True
             )
@@ -1541,28 +1565,29 @@ class TierRewardsView(discord.ui.View):
     ):
         await interaction.response.send_message(embed=XP_QUEST_EMBED, ephemeral=True)
 
-    @discord.ui.button(
-        style=discord.ButtonStyle.grey,
-        custom_id="persistent_info_delete_new",
-        emoji="<a:delete:1372423674640207882>",
-    )
-    async def persistent_info_delete_new(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ):
-        if (
-            str(interaction.user.id) not in interaction.message.content
-            and str(interaction.user.id)
-            not in interaction.message.embeds[0].description
-        ):
-            await interaction.response.send_message(
-                embed=discord.Embed(
-                    description=f"{NO_EMOTE} This isn't your notification. Only the member it's for can use it.",
-                    color=discord.Color.red(),
-                ),
-                ephemeral=True,
+
+class RetiredButtons(discord.ui.View):
+    """Answers the delete buttons still on messages posted before they were removed: a press takes the button off its message."""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+        for custom_id in RETIRED_BUTTONS:
+            button = discord.ui.Button(custom_id=custom_id, emoji="🗑️")
+            button.callback = self.take_off
+            self.add_item(button)
+
+    async def take_off(self, interaction: discord.Interaction) -> None:
+        """Edits the pressed button out of its message and leaves the rest as it was."""
+        left = discord.ui.View.from_message(interaction.message)
+        pressed = (interaction.data or {}).get("custom_id")
+        for item in list(left.children):
+            if getattr(item, "custom_id", None) == pressed:
+                left.remove_item(item)
+        left.stop()
+        with contextlib.suppress(discord.HTTPException):
+            await interaction.response.edit_message(
+                view=left if left.children else None
             )
-        else:
-            await interaction.message.delete()
 
 
 async def create_tables(pool) -> None:

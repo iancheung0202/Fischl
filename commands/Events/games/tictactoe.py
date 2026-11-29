@@ -2,9 +2,21 @@ import time
 
 import discord
 
-from commands.Events.config import CIRCLE_EMOJI, CROSS_EMOJI, MORA_EMOTE, NO_EMOTE
-from commands.Events.games.common import NOT_PLAYING, count, earn, prize, took_part
+from commands.Events.config import CIRCLE_EMOJI, CROSS_EMOJI
+from commands.Events.games.common import (
+    NOT_PLAYING,
+    NOT_YOUR_TURN,
+    coins,
+    count,
+    earn,
+    notice,
+    prize,
+    show,
+    too_few,
+    took_part,
+)
 from commands.Events.games.guess import recent_authors
+from shared.Utility.replies import switch_off
 
 LINES = (
     [[(row, column) for column in range(3)] for row in range(3)]
@@ -26,7 +38,7 @@ class TicTacTokButton(discord.ui.Button):
         if interaction.user.id != view.current_player:
             mine = interaction.user.id in view.players
             return await interaction.response.send_message(
-                f"{NO_EMOTE} It's not your turn." if mine else NOT_PLAYING,
+                NOT_YOUR_TURN if mine else NOT_PLAYING,
                 ephemeral=True,
             )
         self.disabled = True
@@ -38,7 +50,9 @@ class TicTacTokButton(discord.ui.Button):
         if line:
             return await view.win(interaction, line)
         if all(cell for row in view.board for cell in row):
-            return await view.close(interaction, "It's a draw!")
+            return await view.close(
+                interaction, "It's a draw. Nobody wins Mora this time."
+            )
         view.current_player = next(
             player for player in view.players if player != view.current_player
         )
@@ -74,12 +88,12 @@ class TicTacTokView(discord.ui.View):
             f"{self.marks[uid]} {member.mention}"
             for uid, member in self.players.items()
         )
-        embed = discord.Embed(
-            title="Tic Tac Tok",
-            description=f"First to match 3 symbols in a line wins {MORA_EMOTE} `{self.reward}`.\n\n{listed}",
-            color=discord.Color.blurple(),
+        embed = notice(
+            "Tic Tac Tok",
+            f"First to get 3 in a line wins {coins(self.reward)}.\n\n{listed}",
+            discord.Color.blurple(),
         )
-        return (f"It's {self.mark()} <@{self.current_player}>'s turn!", embed)
+        return (f"It's {self.mark()} <@{self.current_player}>'s turn.", embed)
 
     def winning_line(self) -> list:
         """Gives the three squares of a finished line, or an empty list."""
@@ -92,8 +106,7 @@ class TicTacTokView(discord.ui.View):
     async def close(self, interaction: discord.Interaction, content: str) -> None:
         """Ends the game with every square greyed out and the result as the message text."""
         self.stop()
-        for child in self.children:
-            child.disabled = True
+        switch_off(self)
         await interaction.response.edit_message(content=content, view=self)
         await took_part(
             interaction.client, interaction.channel, self.moved, but={self.winner_id}
@@ -109,23 +122,23 @@ class TicTacTokView(discord.ui.View):
         text, earned = await earn(client, channel, winner, self.reward)
         await self.close(
             interaction,
-            f"🎉 <@{winner}> won the Tic Tac Tok match and earned {MORA_EMOTE} `{text}`!",
+            f"<@{winner}> got 3 in a line and won {coins(text)}!",
         )
         await count(client, channel, winner, earned, self.start_time, duel=True)
 
     async def on_timeout(self):
-        for child in self.children:
-            child.disabled = True
-        try:
-            await self.message.edit(view=self)
-        except discord.HTTPException:
-            pass
+        switch_off(self)
+        await show(
+            self.message,
+            content="⏳ Time's up. The game wasn't finished, so nobody wins Mora.",
+            view=self,
+        )
 
 
 async def ticTacTok(channel, client):
     players = await recent_authors(channel, client, 50, 2)
     if len(players) < 2:
-        return
+        return await too_few(channel)
     reward = await prize(client, channel, 5000, 7000)
     view = TicTacTokView(*players, reward, start_time=time.time())
     content, embed = view.get_game_state()

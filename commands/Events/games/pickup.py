@@ -3,11 +3,22 @@ import time
 
 import discord
 
-from commands.Events.config import MORA_EMOTE
-from commands.Events.games.common import count, earn, prize, user_and_title
+from commands.Events.games.common import (
+    LOST,
+    WON,
+    coins,
+    count,
+    earn,
+    notice,
+    prize,
+    show,
+    timed_out,
+    user_and_title,
+)
+from shared.Utility.replies import switch_off
 
-MELON = "Snatch the watermelon - :watermelon:"
-ICE_CREAM = "A wild 🍦 has appeared."
+MELON = "Snatch The Watermelon"
+ICE_CREAM = "Pick Up Ice Cream"
 SICK = ["having tooth decay", "having a brain freeze", "catching a cold", "melt"]
 
 
@@ -41,11 +52,8 @@ class PickUpView(discord.ui.View):
         )
 
     async def on_timeout(self):
-        self.pick.disabled = True
-        try:
-            await self.message.edit(embed=self.expired, view=self)
-        except discord.NotFound:
-            pass
+        switch_off(self)
+        await show(self.message, embed=self.expired, view=self)
 
 
 async def melon_picked(view, interaction) -> tuple:
@@ -53,10 +61,8 @@ async def melon_picked(view, interaction) -> tuple:
     client, channel, uid = interaction.client, interaction.channel, interaction.user.id
     text, earned = await earn(client, channel, uid, view.reward)
     name = await user_and_title(uid, interaction.guild.id, client.pool)
-    embed = discord.Embed(
-        title=MELON,
-        description=f"{name} picked up the `🍉` watermelon and earned {MORA_EMOTE} `{text}`.",
-        color=discord.Color.gold(),
+    embed = notice(
+        MELON, f"{name} picked up the watermelon and won {coins(text)}.", WON
     )
     return (embed, earned, True)
 
@@ -68,39 +74,32 @@ async def ice_cream_picked(view, interaction) -> tuple:
     if random.choice(["pos", "neg"]) == "pos":
         text, earned = await earn(client, channel, user.id, amount)
         name = await user_and_title(user.id, interaction.guild.id, client.pool)
-        embed = discord.Embed(
-            title=ICE_CREAM,
-            description=f"{name} enjoyed the `🍦` while earning {MORA_EMOTE} `{text}`.",
-            color=discord.Color.green(),
+        embed = notice(
+            ICE_CREAM, f"{name} enjoyed the ice cream and won {coins(text)}.", WON
         )
         return (embed, earned, True)
     reason = random.choice(SICK)
     text, earned = await earn(client, channel, user.id, -amount)
     name = await user_and_title(user.id, interaction.guild.id, client.pool)
-    lost = f"lost {MORA_EMOTE} `{text}`"
     if reason == "melt":
-        description = f"Unfortunately, {user.mention} did not eat the `🍦` in time. The ice cream melted and {name} {lost}."
+        description = (
+            f"The ice cream melted before {name} could eat it, and they lost"
+            f" {coins(text)}."
+        )
     else:
-        description = f"Unfortunately, {name} ate the `🍦` and {lost} for {reason}."
-    embed = discord.Embed(
-        title=ICE_CREAM, description=description, color=discord.Color.red()
-    )
-    return (embed, earned, False)
+        description = f"{name} ate the ice cream and lost {coins(text)} for {reason}."
+    return (notice(ICE_CREAM, description, LOST), earned, False)
 
 
 async def pickUpTheWatermelon(channel, client):
     reward = await prize(client, channel, 3000, 5000)
-    expired = discord.Embed(
-        title=MELON,
-        description="⏳ This watermelon expired as no one picked it up in time!",
-        color=discord.Color.light_grey(),
-    )
+    expired = timed_out(MELON, "Nobody picked up the watermelon.")
     view = PickUpView("🍉", reward, expired, melon_picked)
     view.message = await channel.send(
-        embed=discord.Embed(
-            title=MELON,
-            description=f"First to react to the `🍉` emoji earns {MORA_EMOTE} `{reward}`.",
-            color=discord.Color.fuchsia(),
+        embed=notice(
+            MELON,
+            f"First to press 🍉 wins {coins(reward)}.",
+            discord.Color.fuchsia(),
         ),
         view=view,
     )
@@ -108,17 +107,14 @@ async def pickUpTheWatermelon(channel, client):
 
 async def pickUpIceCream(channel, client):
     most = await prize(client, channel, 5000, 8000)
-    expired = discord.Embed(
-        title=ICE_CREAM,
-        description="⏳ The ice cream melted before anyone could eat it!",
-        color=discord.Color.light_grey(),
-    )
+    expired = timed_out(ICE_CREAM, "The ice cream melted before anyone ate it.")
     view = PickUpView("🍦", most, expired, ice_cream_picked)
     view.message = await channel.send(
-        embed=discord.Embed(
-            title=ICE_CREAM,
-            description=f"First to eat can earn **up to** {MORA_EMOTE} `{most}`, **BUT** you can also lose up to that amount. \nIt's simply a 50/50 chance.",
-            color=discord.Color.fuchsia(),
+        embed=notice(
+            ICE_CREAM,
+            f"First to press 🍦 wins or loses up to {coins(most)}. It's a 50/50"
+            " chance.",
+            discord.Color.fuchsia(),
         ),
         view=view,
     )

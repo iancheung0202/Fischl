@@ -10,8 +10,9 @@ from discord.ui import Button, Modal, TextInput, View
 from firebase_admin import db
 
 from utils.commands import SlashCommand
-from utils.replies import NO, YES, log, say, soon
+from utils.replies import NO, YES, failed, log, say, soon
 
+REPLY = "<:reply:1036792837821435976>"
 BLURPLE = "#5865F2"
 NO_ICON = "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcTEkPA5_-j6SudIbSZh-ExIs1eSeuCYIIRthjHfg0P2dbwUH2E&s"
 # The most embeds Discord takes in one message.
@@ -199,7 +200,7 @@ async def _build_panel_embeds(guild_id: int) -> List[discord.Embed]:
         embeds += group_embeds(name, group, letter_fields(members, group))
 
     last = edge(footer, fallback, "Instructions", "Footer")
-    last.set_footer(text="⚡ Panel automatically updated • Powered by Fischl")
+    last.set_footer(text="⚡ Updates on its own, powered by Fischl")
     return embeds + [last]
 
 
@@ -410,7 +411,11 @@ def thread_embed(title, data, who, user):
     guild = data.get("guild", {})
     embed = discord.Embed(
         title=title,
-        description=f"-# - Staff can use {SlashCommand('partner status')} to update this thread and {SlashCommand('partner settings')} to add the partner to the panel.\n-# - Anyone here can use {SlashCommand('partner invite')} to invite other server representatives or staff to this thread.",
+        description=(
+            f"{REPLY} *Staff: set the status with {SlashCommand('partner status')}.*\n"
+            f"{REPLY} *Staff: add the partner to the panel with {SlashCommand('partner settings')}.*\n"
+            f"{REPLY} *Anyone here: bring more people in with {SlashCommand('partner invite')}.*"
+        ),
         color=0xFEE75C,
     )
     embed.add_field(name="Server ID", value=guild["id"], inline=True)
@@ -455,6 +460,10 @@ class PartnershipRequestModal(Modal, title="Partnership Request"):
         required=True,
         placeholder="The other details are fetched automatically.",
     )
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception):
+        """Tells the member the request did not go through, without the error's own text."""
+        await failed(interaction, error)
 
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)

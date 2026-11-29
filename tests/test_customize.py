@@ -19,19 +19,19 @@ INTRO = (
     "## Customize Your Profile\nChange a part below and the preview follows."
     " Nothing is saved until you press **Save**."
 )
-NOTE = "-# The numbers on the card are placeholders."
-UPLOAD = "-# To change it, run `/customize` and attach a picture as `background`."
-UPLOAD_GIF = "-# To change it, run `/customize` and attach a picture as `background` or a GIF as `animated_background`."
-PIN_NOTE = "-# It appears next to your name every time you win a minigame."
+NOTE = "*The numbers on the card are placeholders.*"
+UPLOAD = "*To change it, run `/customize` and attach a picture as `background`.*"
+UPLOAD_GIF = "*To change it, run `/customize` and attach a picture as `background` or a GIF as `animated_background`.*"
+PIN_NOTE = "*It shows next to your name when you win a minigame.*"
 FREE = [
     INTRO,
     NOTE,
-    f"**Background**\nThe default background.\n{UPLOAD}",
-    "**Profile Frame**\nNone",
-    "**Font**\nDefault\n-# More fonts unlock on the Elite Track.",
-    "**Accent Color**\nUnlocks on the Elite Track.",
-    "**Title**\nNone\n-# Custom titles unlock on the Elite Track.",
-    f"**Pinned Item**\nNone\n{PIN_NOTE}",
+    f"**Background:** Default\n{UPLOAD}",
+    "**Profile Frame:** None",
+    "**Font:** Default\n🔒 More fonts: Elite Track",
+    "**Accent Color:** 🔒 Elite Track",
+    "**Title:** None\n🔒 Custom titles: Elite Track",
+    f"**Pinned Item:** None\n{PIN_NOTE}",
 ]
 ELITE = {
     "embed_color": True,
@@ -109,11 +109,11 @@ class World:
     async def is_elite_active(self, pool, uid, gid):
         return self.elite
 
-    async def createProfileCard(self, user, *numbers, **looks):
+    async def profile_card(self, user, numbers, **looks):
         self.cards.append((numbers, looks))
         card = io.BytesIO(b"card")
         card.name = "card.gif" if f"{looks['bg']}".endswith(".gif") else "card.png"
-        return card
+        return [card]
 
     def path(self, folder, name):
         return f"{self.root}/{folder}/{name}"
@@ -214,7 +214,7 @@ def texts(wire, key):
 
 def line(wire, key, name):
     """Gives the line of one part of the panel."""
-    return next(one for one in texts(wire, key) if one.startswith(f"**{name}**"))
+    return next(one for one in texts(wire, key) if one.startswith(f"**{name}:**"))
 
 
 def said(wire, since=0):
@@ -309,6 +309,10 @@ async def test_the_panel_opens_privately_with_the_card_as_it_is(wire, cog, world
         "Cancel",
     ]
     assert wire.find(key, "Save")["disabled"] is True
+    parts = message["components"][0]["components"]
+    assert not [one for one in parts if one["type"] == 9]
+    assert (parts[-2]["type"], parts[-2]["spacing"]) == (14, 2)
+    assert [one["label"] for one in parts[-1]["components"]] == ["Save", "Cancel"]
     assert world.cards == [
         (
             SAMPLE,
@@ -317,6 +321,7 @@ async def test_the_panel_opens_privately_with_the_card_as_it_is(wire, cog, world
                 "profile_frame": None,
                 "accent_color_hex": None,
                 "font_name": None,
+                "title": None,
             },
         )
     ]
@@ -348,17 +353,18 @@ async def test_the_card_shows_the_looks_already_stored(wire, cog, world):
         "profile_frame": "Stars.png",
         "accent_color_hex": "00ff00",
         "font_name": "Tinos",
+        "title": "Hero <a:spin:1>",
     }
     assert wire.files == [["card.gif"]]
     assert texts(wire, key) == [
         INTRO,
         NOTE,
-        f"**Background**\nYour animated background.\n{UPLOAD_GIF}",
-        "**Profile Frame**\nStars",
-        "**Font**\nTinos",
-        "**Accent Color**\n`#00ff00`",
-        "**Title**\nHero <a:spin:1>",
-        f"**Pinned Item**\n<@&123>\n{PIN_NOTE}",
+        f"**Background:** Your GIF\n{UPLOAD_GIF}",
+        "**Profile Frame:** Stars",
+        "**Font:** Tinos",
+        "**Accent Color:** `#00ff00`",
+        "**Title:** Hero <a:spin:1>",
+        f"**Pinned Item:** <@&123>\n{PIN_NOTE}",
     ]
     assert wire.messages[key]["components"][0]["accent_color"] == 0x00FF00
     assert options(wire, key, "Choose a title") == [
@@ -369,7 +375,9 @@ async def test_the_card_shows_the_looks_already_stored(wire, cog, world):
         ("Nothing pinned", None, False),
         ("Role: 123", None, True),
     ]
-    assert "Custom Title" in labels(wire, key) and "Change Color" in labels(wire, key)
+    assert "Change Custom Title" in labels(wire, key) and "Change Color" in labels(
+        wire, key
+    )
 
 
 async def test_without_the_elite_track_the_card_drops_the_elite_looks(wire, cog, world):
@@ -387,22 +395,15 @@ async def test_without_the_elite_track_the_card_drops_the_elite_looks(wire, cog,
         "profile_frame": None,
         "accent_color_hex": None,
         "font_name": None,
+        "title": None,
     }
-    assert (
-        line(wire, key, "Background") == f"**Background**\nYour own picture.\n{UPLOAD}"
-    )
-    assert (
-        line(wire, key, "Font")
-        == "**Font**\nTinos\n-# More fonts unlock on the Elite Track."
-    )
+    assert line(wire, key, "Background") == f"**Background:** Your picture\n{UPLOAD}"
+    assert line(wire, key, "Font") == "**Font:** Tinos\n🔒 More fonts: Elite Track"
     assert line(wire, key, "Accent Color") == (
-        "**Accent Color**\n`#00ff00`\n-# It shows while your Elite Track is active."
+        "**Accent Color:** `#00ff00`\n*It shows while your Elite Track is active.*"
     )
-    assert (
-        line(wire, key, "Title")
-        == "**Title**\nNone\n-# Custom titles unlock on the Elite Track."
-    )
-    assert "Custom Title" not in labels(wire, key)
+    assert line(wire, key, "Title") == "**Title:** None\n🔒 Custom titles: Elite Track"
+    assert "Change Custom Title" not in labels(wire, key)
     assert "Change Color" in labels(wire, key)
 
 
@@ -412,8 +413,7 @@ async def test_a_lost_animated_background_shows_the_default(wire, cog, world):
     key = await run(wire, cog)
     assert world.cards[0][1]["bg"].endswith("default.png")
     assert line(wire, key, "Background") == (
-        "**Background**\nYour animated background is missing, so the default one is"
-        f" shown.\n{UPLOAD}"
+        f"**Background:** Default, your animated one is missing\n{UPLOAD}"
     )
 
 
@@ -442,7 +442,7 @@ async def test_an_owned_frame_is_previewed_then_saved(wire, cog, world):
     await pick(wire, key, "Choose a frame", "Stars")
     assert wire.sent(mark)[0] == ("POST", "callback", 6)
     assert world.cards[-1][1]["profile_frame"] == "Stars.png" and len(world.cards) == 2
-    assert line(wire, key, "Profile Frame") == "**Profile Frame**\nStars"
+    assert line(wire, key, "Profile Frame") == "**Profile Frame:** Stars"
     assert wire.find(key, "Save").get("disabled", False) is False
     assert world.calls == []
     await wire.press(key, "Save")
@@ -465,8 +465,8 @@ async def test_a_frame_not_owned_is_previewed_and_never_saved(wire, cog, world):
     await pick(wire, key, "Choose a frame", "Moon")
     assert world.cards[-1][1]["profile_frame"] == "Moon.png"
     assert line(wire, key, "Profile Frame") == (
-        "**Profile Frame**\nMoon, preview only. You don't own this frame, so it"
-        " won't be saved."
+        "**Profile Frame:** Moon, preview only\n*You don't own this frame, so it"
+        " won't be saved.*"
     )
     assert wire.find(key, "Save")["disabled"] is True
     await pick(wire, key, "Choose a font", "Default")
@@ -533,7 +533,7 @@ async def test_a_font_is_previewed_then_saved(wire, cog, world):
     )
     await pick(wire, key, "Choose a font", "Tinos")
     assert world.cards[-1][1]["font_name"] == "Tinos" and world.calls == []
-    assert line(wire, key, "Font") == "**Font**\nTinos"
+    assert line(wire, key, "Font") == "**Font:** Tinos"
     await wire.press(key, "Save")
     assert world.calls[0] == ("cosmetics", GUILD, USER, {"selected_font": "Tinos"})
     assert texts(wire, key) == [f"{YES} Your profile is saved.\n- Font **Tinos**"]
@@ -553,10 +553,7 @@ async def test_a_font_is_refused_when_the_elite_track_ended_before_save(
         f"{NO} You haven't unlocked **custom font presets** on the Elite Track yet."
     ]
     assert world.calls == []
-    assert (
-        line(wire, key, "Font")
-        == "**Font**\nDefault\n-# More fonts unlock on the Elite Track."
-    )
+    assert line(wire, key, "Font") == "**Font:** Default\n🔒 More fonts: Elite Track"
     assert wire.find(key, "Save")["disabled"] is True
 
 
@@ -600,7 +597,7 @@ async def test_a_bad_accent_color_is_refused(wire, cog, world, given, text):
     assert said(wire, mark) == [text]
     assert (
         line(wire, key, "Accent Color")
-        == "**Accent Color**\nNone\n-# It shows while your Elite Track is active."
+        == "**Accent Color:** None\n*It shows while your Elite Track is active.*"
     )
     assert wire.find(key, "Save")["disabled"] is True and world.calls == []
 
@@ -617,7 +614,7 @@ async def test_an_accent_color_is_previewed_then_saved(wire, cog, world):
     assert not box.get("value") and not box.get("placeholder")
     await wire.submit(key, " #FF0000 ")
     assert world.cards[-1][1]["accent_color_hex"] == "FF0000" and world.calls == []
-    assert line(wire, key, "Accent Color") == "**Accent Color**\n`#FF0000`"
+    assert line(wire, key, "Accent Color") == "**Accent Color:** `#FF0000`"
     assert wire.messages[key]["components"][0]["accent_color"] == 0xFF0000
     await wire.press(key, "Change Color")
     (box,) = [one for one in wires.flat(wire.modal()["components"]) if one["type"] == 4]
@@ -657,8 +654,8 @@ async def test_an_owned_title_is_chosen_and_removed(wire, cog, world):
         "Sage",
     ]
     await pick(wire, key, "Choose a title", "Sage")
-    assert len(world.cards) == 1 and world.calls == []
-    assert line(wire, key, "Title").startswith("**Title**\nSage\n")
+    assert world.cards[-1][1]["title"] == "Sage" and world.calls == []
+    assert line(wire, key, "Title").startswith("**Title:** Sage\n")
     await wire.press(key, "Save")
     assert world.calls[0] == (
         "cosmetics",
@@ -683,11 +680,11 @@ async def test_an_owned_title_is_chosen_and_removed(wire, cog, world):
 async def test_a_custom_title_needs_the_elite_track(wire, cog, world):
     world.cosmetics = {"selected_custom_title_unlocked": True}
     key = await run(wire, cog)
-    assert "Custom Title" not in labels(wire, key)
+    assert "Change Custom Title" not in labels(wire, key)
     world.elite = True
     world.cosmetics = {"selected_custom_title_unlocked": False}
     key = await run(wire, cog)
-    assert "Custom Title" not in labels(wire, key)
+    assert "Change Custom Title" not in labels(wire, key)
 
 
 async def test_a_custom_title_is_saved_without_its_outer_spaces(wire, cog, world):
@@ -695,9 +692,9 @@ async def test_a_custom_title_is_saved_without_its_outer_spaces(wire, cog, world
     world.cosmetics = {**ELITE, "selected_title": "t1", "titles": [["t1", "Hero"]]}
     key = await run(wire, cog)
     mark = len(wire.requests)
-    await typed(wire, key, "Custom Title", "   ")
+    await typed(wire, key, "Change Custom Title", "   ")
     assert said(wire, mark) == [f"{NO} A custom title can't be empty."]
-    await typed(wire, key, "Custom Title", "  The Best  ")
+    await typed(wire, key, "Change Custom Title", "  The Best  ")
     modal = wire.modal()
     (box,) = [one for one in wires.flat(modal["components"]) if one["type"] == 4]
     assert (modal["title"], box["label"], box["max_length"]) == (
@@ -705,8 +702,8 @@ async def test_a_custom_title_is_saved_without_its_outer_spaces(wire, cog, world
         "Title",
         100,
     )
-    assert line(wire, key, "Title") == "**Title**\nThe Best"
-    assert world.calls == [] and len(world.cards) == 1
+    assert line(wire, key, "Title") == "**Title:** The Best"
+    assert world.calls == [] and world.cards[-1][1]["title"] == "The Best"
     await wire.press(key, "Save")
     assert world.calls[0] == (
         "cosmetics",
@@ -723,7 +720,7 @@ async def test_a_custom_title_is_refused_when_the_elite_track_ended_before_save(
     world.elite = True
     world.cosmetics = dict(ELITE)
     key = await run(wire, cog)
-    await typed(wire, key, "Custom Title", "Mine")
+    await typed(wire, key, "Change Custom Title", "Mine")
     world.elite = False
     mark = len(wire.requests)
     await wire.press(key, "Save")
@@ -757,7 +754,7 @@ async def test_an_item_is_pinned_and_unpinned_on_save(wire, cog, world):
     world.inventory = [("Cool", "", 5, GUILD, 1, False, None)]
     key = await run(wire, cog)
     await pick(wire, key, "Choose an item to pin", "Title: Cool")
-    assert line(wire, key, "Pinned Item") == f"**Pinned Item**\nCool\n{PIN_NOTE}"
+    assert line(wire, key, "Pinned Item") == f"**Pinned Item:** Cool\n{PIN_NOTE}"
     assert world.calls == [] and len(world.cards) == 1
     await wire.press(key, "Save")
     assert world.calls == [
@@ -813,7 +810,7 @@ async def test_a_static_background_waits_then_is_kept_on_save(wire, cog, world):
     assert world.cards == [(SAMPLE, {**world.cards[0][1], "bg": waiting})]
     assert (
         line(wire, key, "Background")
-        == f"**Background**\nA new picture, not saved yet.\n{UPLOAD}"
+        == f"**Background:** New picture, not saved yet\n{UPLOAD}"
     )
     assert os.path.exists(waiting) and not os.path.exists(kept) and world.calls == []
     with Image.open(waiting) as image:
@@ -898,7 +895,7 @@ async def test_an_animated_background_waits_then_is_kept_on_save(wire, cog, worl
     assert world.cards[0][1]["bg"] == waiting and wire.files == [["card.gif"]]
     assert (
         line(wire, key, "Background")
-        == f"**Background**\nA new GIF, not saved yet.\n{UPLOAD_GIF}"
+        == f"**Background:** New GIF, not saved yet\n{UPLOAD_GIF}"
     )
     assert os.path.exists(waiting) and not os.path.exists(kept) and world.calls == []
     assert not os.path.exists(f"{waiting}.upload")
@@ -975,7 +972,7 @@ async def test_save_that_cannot_move_the_upload_stores_nothing(
     ]
     assert world.calls == [] and "Saving a background failed" in caplog.text
     assert os.listdir(world.path("INVENTORY_BG_PATH", "")) == []
-    assert line(wire, key, "Profile Frame") == "**Profile Frame**\nStars"
+    assert line(wire, key, "Profile Frame") == "**Profile Frame:** Stars"
 
 
 async def test_an_upload_moved_before_a_failed_save_is_stored_by_the_next(
@@ -1081,9 +1078,9 @@ async def test_every_part_is_saved_at_once(wire, cog, world):
     await pick(wire, key, "Choose a frame", "Stars")
     await pick(wire, key, "Choose a font", "Tinos")
     await typed(wire, key, "Change Color", "#0000ff")
-    await typed(wire, key, "Custom Title", "Mine")
+    await typed(wire, key, "Change Custom Title", "Mine")
     await pick(wire, key, "Choose an item to pin", "Title: Cool")
-    assert world.calls == [] and len(world.cards) == 4
+    assert world.calls == [] and len(world.cards) == 5
     await wire.press(key, "Save")
     assert world.calls == [
         (
@@ -1138,7 +1135,7 @@ async def test_cancel_stores_nothing_and_deletes_the_upload(wire, cog, world):
     assert cog.panels == {}
 
 
-async def test_a_timeout_stores_nothing_removes_the_controls_and_names_the_command(
+async def test_a_timeout_stores_nothing_turns_the_controls_off_and_names_the_command(
     wire, cog, world, monkeypatch
 ):
     monkeypatch.setattr(panels, "LIFETIME", 0.05)
@@ -1149,12 +1146,13 @@ async def test_a_timeout_stores_nothing_removes_the_controls_and_names_the_comma
     key = await run(wire, cog, animated_background=gif)
     await pick(wire, key, "Choose a frame", "Stars")
     before = dict(world.cosmetics)
+    live = (texts(wire, key), labels(wire, key), wire.messages[key]["attachments"])
     await asyncio.sleep(0.2)
-    assert texts(wire, key) == [
-        f"{NO} This panel closed because it wasn't used for a while. Nothing was"
-        " saved. Run `/customize` to open it again."
-    ]
-    assert labels(wire, key) == [] and wire.messages[key]["attachments"] == []
+    assert texts(wire, key) == live[0] + [replies.EXPIRED]
+    assert labels(wire, key) == live[1] and live[1]
+    controls = wires.flat(wire.messages[key]["components"])
+    assert all(one["disabled"] for one in controls if "custom_id" in one)
+    assert wire.messages[key]["attachments"] == live[2]
     assert world.calls == [] and world.cosmetics == before
     assert os.listdir(world.path("ANIMATED_INVENTORY_BG_PATH", "")) == []
     assert cog.panels == {}
@@ -1182,13 +1180,13 @@ async def test_two_presses_of_save_store_once(wire, cog, world):
 async def test_a_press_while_the_card_is_drawn_is_held(wire, cog, world, monkeypatch):
     world.frames("Stars.png", "Moon.png")
     key = await run(wire, cog)
-    gate, draw = asyncio.Event(), world.createProfileCard
+    gate, draw = asyncio.Event(), world.profile_card
 
     async def slow(*args, **looks):
         await gate.wait()
         return await draw(*args, **looks)
 
-    monkeypatch.setattr(customize, "createProfileCard", slow)
+    monkeypatch.setattr(customize, "profile_card", slow)
     wire.patient = False
     mark = len(wire.requests)
     await pick(wire, key, "Choose a frame", "Stars")
@@ -1246,9 +1244,9 @@ async def test_a_new_panel_closes_the_old_one_and_takes_its_changes(wire, cog, w
     ]
     assert labels(wire, first) == []
     assert line(wire, second, "Background").startswith(
-        "**Background**\nA new picture, not saved yet."
+        "**Background:** New picture, not saved yet"
     )
-    assert line(wire, second, "Profile Frame") == "**Profile Frame**\nStars"
+    assert line(wire, second, "Profile Frame") == "**Profile Frame:** Stars"
     assert os.path.exists(world.waiting("INVENTORY_BG_PATH"))
     third = await run(wire, cog, background=Upload("b.png", picture((720, 256))))
     assert labels(wire, second) == []
@@ -1292,7 +1290,7 @@ async def test_the_fullest_panel_fits_discord(wire, cog, world):
     parts = wires.flat(message["components"])
     wires.check(message)
     size = sum(len(one["content"]) for one in parts if one["type"] == 10)
-    assert (len(parts), size) == (27, 688)
+    assert (len(parts), size) == (27, 667)
     assert max(wire.sizes) < 16000
     for placeholder in ("Choose a frame", "Choose a title", "Choose an item to pin"):
         menu = wire.find(key, placeholder)["options"]
@@ -1309,11 +1307,11 @@ async def test_the_fullest_panel_fits_discord(wire, cog, world):
     assert last[-2]["default"] is True
     await choose(wire, key, "Choose a frame", last[0]["value"])
     assert world.cards[-1][1]["profile_frame"] == f"48{'F' * 120}.png"
-    await wire.press(key, "Custom Title")
+    await wire.press(key, "Change Custom Title")
     wires.check_modal(wire.modal())
     await wire.press(key, "Change Color")
     wires.check_modal(wire.modal())
-    await typed(wire, key, "Custom Title", "T" * 100)
+    await typed(wire, key, "Change Custom Title", "T" * 100)
     await pick(wire, key, "Choose an item to pin", "Nothing pinned")
     await choose(wire, key, "Choose a frame", "0")
     await wire.press(key, "Save")
@@ -1381,7 +1379,7 @@ async def test_only_save_touches_the_tables(wire, cog, world, pool, monkeypatch)
         await pick(wire, key, "Choose a frame", "Stars")
         await pick(wire, key, "Choose a font", "Tinos")
         await typed(wire, key, "Change Color", "#0000ff")
-        await typed(wire, key, "Custom Title", "Mine")
+        await typed(wire, key, "Change Custom Title", "Mine")
         await pick(wire, key, "Choose an item to pin", "Title: Cool")
         return key
 
@@ -1586,7 +1584,7 @@ async def test_many_commands_while_a_save_runs_leave_the_newest_panel(wire, cog,
 async def test_a_panel_replaced_while_it_is_sent_shows_no_controls(
     wire, cog, world, monkeypatch
 ):
-    opened, draw = [], world.createProfileCard
+    opened, draw = [], world.profile_card
 
     async def overtaken(*args, **looks):
         if not opened:
@@ -1594,7 +1592,7 @@ async def test_a_panel_replaced_while_it_is_sent_shows_no_controls(
             opened[0] = await run(wire, cog)
         return await draw(*args, **looks)
 
-    monkeypatch.setattr(customize, "createProfileCard", overtaken)
+    monkeypatch.setattr(customize, "profile_card", overtaken)
     await run(wire, cog)
     assert live(wire) == [opened[0]] and said(wire)[-1] == customize.REPLACED
     assert cog.panels[USER].owner_id == USER and len(cog.panels) == 1

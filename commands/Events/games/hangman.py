@@ -3,11 +3,25 @@ import time
 
 import discord
 
-from commands.Events.config import MORA_EMOTE, NO_EMOTE, WORDS, YES_EMOTE
-from commands.Events.games.common import count, earn, took_part, user_and_title
+from commands.Events.config import NO_EMOTE, WORDS, YES_EMOTE
+from commands.Events.games.common import (
+    LOST,
+    WON,
+    coins,
+    count,
+    earn,
+    fact,
+    notice,
+    show,
+    timed_out,
+    took_part,
+    user_and_title,
+)
 from commands.Events.helperFunctions import get_channel_mora_multiplier
+from shared.Utility.replies import switch_off
 
 LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXY"
+TITLE = "Hangman"
 
 
 def choose_word() -> str:
@@ -28,7 +42,7 @@ def format_guess_dict(guesses: dict) -> str:
             f"- <@{uid}>: {', '.join(sorted(letters))}"
             for uid, letters in guesses.items()
         )
-        or "`None`"
+        or "None yet."
     )
 
 
@@ -62,8 +76,7 @@ class HangmanButton(discord.ui.Button):
             view.winner_text, view.earned = await earn(
                 interaction.client, interaction.channel, uid, view.bonus_reward
             )
-        for child in view.children:
-            child.disabled = True
+        switch_off(view)
         view.stop()
         await interaction.response.defer()
 
@@ -91,38 +104,38 @@ class HangmanView(discord.ui.View):
     def board(self, embed: discord.Embed) -> discord.Embed:
         """Adds the word so far, each member's letters and the tries left to an embed."""
         embed.add_field(
-            name="Word:",
+            name="Word",
             value=f"`{update_word(self.word, self.guessed_letters)}`",
             inline=False,
         )
         embed.add_field(
-            name=YES_EMOTE + " Correct letters:",
+            name=f"{YES_EMOTE} Right Letters",
             value=format_guess_dict(self.correct_letters),
         )
         embed.add_field(
-            name=NO_EMOTE + " Incorrect letters:",
+            name=f"{NO_EMOTE} Wrong Letters",
             value=format_guess_dict(self.incorrect_letters),
         )
-        return embed.add_field(name="Tries remaining:", value=f"`{self.tries}`")
+        return embed.add_field(name="Tries Left", value=f"`{self.tries}`")
 
 
 async def ending(view, channel, client) -> discord.Embed:
     """Gives the embed for how the game ended: solved, out of tries or out of time."""
     if view.winner_id:
         name = await user_and_title(view.winner_id, channel.guild.id, client.pool)
-        return discord.Embed(
-            title="Hangman Game",
-            description=f"Success! Everyone got {MORA_EMOTE} **`{view.word_reward}`** per correct letter. {name} earned an extra {MORA_EMOTE} **`{view.winner_text}`**.",
-            color=discord.Color.green(),
+        return notice(
+            TITLE,
+            f"The word is complete! Each right letter won {coins(view.word_reward)},"
+            f" and {name} won {coins(view.winner_text)} more for finishing it.",
+            WON,
         )
-    lost = view.tries <= 0
-    for child in view.children:
-        child.disabled = True
-    return discord.Embed(
-        title="Hangman Game" if lost else "Hangman - Time Out! ⌛",
-        description=f"Game over! The word was `{view.word}`. Better luck next time!",
-        color=discord.Color.red() if lost else discord.Color.light_grey(),
-    )
+    switch_off(view)
+    answer = fact("Answer", f"`{view.word}`")
+    if view.correct_letters:
+        answer += f"\nEach right letter still won {coins(view.word_reward)}."
+    if view.tries <= 0:
+        return notice(TITLE, f"Out of tries, so the game is over.\n{answer}", LOST)
+    return timed_out(TITLE, "The word wasn't finished.", answer)
 
 
 async def hangmanGame(channel, client):
@@ -131,15 +144,16 @@ async def hangmanGame(channel, client):
     bonus_reward = int(3000 * multiplier)
     word = choose_word()
     start = time.time()
-    embed = discord.Embed(
-        title="Hangman Game",
-        description=f"**Guess a letter!** Earn {MORA_EMOTE} **{word_reward}** per correct letter and an extra {MORA_EMOTE} **{bonus_reward}** for completing the word.",
-        color=discord.Color.blurple(),
+    embed = notice(
+        TITLE,
+        f"Press a letter to guess it. Each right letter wins {coins(word_reward)},"
+        f" and whoever completes the word wins {coins(bonus_reward)} more.",
+        discord.Color.blurple(),
     )
     view = HangmanView(
         word, embed, round(5 + 0.4 * len(word)), word_reward, bonus_reward
     )
-    view.board(embed).set_footer(text="Click a letter to guess • 5-minute time limit")
+    view.board(embed)
     message = await channel.send(embed=embed, view=view)
     await view.wait()
 
@@ -147,7 +161,7 @@ async def hangmanGame(channel, client):
     for uid, letters in view.correct_letters.items():
         found = sum(word.count(letter) for letter in letters)
         await earn(client, channel, uid, found * word_reward)
-    await message.edit(embed=final, view=view)
+    await show(message, embed=final, view=view)
     if view.winner_id:
         await count(client, channel, view.winner_id, view.earned, start)
     await took_part(client, channel, view.participants, but={view.winner_id})

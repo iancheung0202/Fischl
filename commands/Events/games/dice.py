@@ -3,8 +3,23 @@ import time
 
 import discord
 
-from commands.Events.config import MORA_EMOTE, NO_EMOTE, YES_EMOTE
-from commands.Events.games.common import count, earn, prize, took_part
+from commands.Events.config import NO_EMOTE
+from commands.Events.games.common import (
+    WON,
+    coins,
+    count,
+    earn,
+    fact,
+    fitted,
+    notice,
+    prize,
+    show,
+    timed_out,
+    took_part,
+)
+from shared.Utility.replies import switch_off
+
+TITLE = "Roll A Dice"
 
 
 class RollDiceView(discord.ui.View):
@@ -22,40 +37,37 @@ class RollDiceView(discord.ui.View):
         rolls = self.user_rolls.setdefault(interaction.user.id, [])
         if len(rolls) >= 2:
             return await interaction.response.send_message(
-                f"{NO_EMOTE} You've already rolled twice.", ephemeral=True
+                f"{NO_EMOTE} You've already rolled twice. The results come when the"
+                " game ends.",
+                ephemeral=True,
             )
         rolled = random.randint(1, 6)
         rolls.append(rolled)
         if len(rolls) == 1:
-            text = (
-                f"You rolled: **{rolled}**\n"
-                f"Your current total: **{sum(rolls)}**\n"
-                "Click again to roll your second dice!"
-            )
+            after = "Press **Roll Dice** again for your second roll."
         else:
-            text = (
-                f"You rolled: **{rolled}**\n"
-                f"Your total: **{sum(rolls)}**\n"
-                f"{YES_EMOTE} You've used both rolls. The results are coming up."
-            )
+            after = "That was your last roll. The results come when the game ends."
         await interaction.response.send_message(
-            embed=discord.Embed(description=text, color=discord.Color.green()),
+            embed=discord.Embed(
+                description=(
+                    f"🎲 You rolled **{rolled}**.\n"
+                    f"{fact('Your Total', f'`{sum(rolls)}`')}\n"
+                    f"{fact('Target', f'`{self.target}`')}\n{after}"
+                ),
+                color=WON,
+            ),
             ephemeral=True,
         )
 
     async def on_timeout(self):
         """Pays whoever came closest to the target, double for hitting it, and posts the results."""
+        switch_off(self)
         if not self.user_rolls:
-            return await self.message.edit(
-                embed=discord.Embed(
-                    title="Roll a Dice - Time's Up!",
-                    description="No one rolled the dice in time!",
-                    color=discord.Color.red(),
-                ),
-                view=None,
+            return await show(
+                self.message, embed=timed_out(TITLE, "Nobody rolled."), view=self
             )
         channel = self.message.channel
-        await self.message.edit(view=None)
+        await show(self.message, view=self)
         totals = {uid: sum(rolls) for uid, rolls in self.user_rolls.items()}
         closest = min(abs(total - self.target) for total in totals.values())
         winners = [
@@ -68,38 +80,33 @@ class RollDiceView(discord.ui.View):
                 self.client, channel, uid, self.reward * (2 if exact else 1)
             )
             lines.append(
-                f"-# <@{uid}>: {MORA_EMOTE} `{text}` "
-                f"({'Exact match! ' if exact else ''}Rolled: {totals[uid]})"
+                f"- <@{uid}> rolled `{totals[uid]}` and won {coins(text)}"
+                f"{' (exact match, double prize)' if exact else ''}"
             )
             await count(self.client, channel, uid, earned, self.start_time)
         finished = [uid for uid, rolls in self.user_rolls.items() if len(rolls) == 2]
         await took_part(self.client, channel, finished, but=winners)
         await self.message.reply(
-            embed=discord.Embed(
-                title="Roll a Dice 🎲 - Results",
-                description=(
-                    f"Target number: **{self.target}**\n"
-                    f"Base reward: {MORA_EMOTE} `{self.reward}`\n\n"
-                    f"**Winners:**\n" + "\n".join(lines)
-                ),
-                color=discord.Color.green(),
-            ),
-            view=None,
+            embed=notice(
+                TITLE,
+                f"{fact('Target', f'`{self.target}`')}\n\n"
+                f"**Closest Roll{'s' if len(winners) != 1 else ''}**\n{fitted(lines)}",
+                WON,
+            )
         )
 
 
 async def rollADice(channel, client):
     target = random.randint(2, 12)
     reward = await prize(client, channel, 4000, 6000)
-    embed = discord.Embed(
-        title="Roll a Dice 🎲",
-        description=(
-            f"Roll **a dice twice** and get as close as possible to **{target}**!\n"
-            f"> Base reward: {MORA_EMOTE} `{reward}` | Exact match doubles your reward!\n"
-        ),
-        color=discord.Color.blurple(),
+    embed = notice(
+        TITLE,
+        f"Roll **two dice** and get as close as you can to **{target}**.\n"
+        f"{fact('Prize', coins(reward))}\n"
+        f"{fact('Exact Match', 'double prize')}",
+        discord.Color.blurple(),
     )
-    embed.set_footer(text="Game ends after no one rolls for 45 seconds")
+    embed.set_footer(text="The game ends when nobody has rolled for 45 seconds.")
     view = RollDiceView(target, reward, client)
     view.message = await channel.send(embed=embed, view=view)
 

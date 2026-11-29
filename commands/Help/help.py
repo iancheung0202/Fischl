@@ -1,5 +1,7 @@
 """`/help`: the command list by category, bot statistics and a server's settings."""
 
+import asyncio
+import contextlib
 import platform
 
 import discord
@@ -13,7 +15,7 @@ from commands.Birthday import birthdayStore
 from commands.CoOp import coOpStore
 from commands.Sticky import stickyStore
 from utils.commands import SlashCommand
-from utils.replies import NO, NOT_YOURS, YES, say
+from utils.replies import EXPIRED, NO, NOT_YOURS, YES, say, switch_off
 
 BLANK = "<:blank:1036792889121980426>"
 REPLY = "<:reply:1036792837821435976>"
@@ -21,9 +23,6 @@ COLOR = 0x1DBCEB
 SUBCOMMAND = discord.AppCommandOptionType.subcommand
 DISABLED = f"{NO} Turned off"
 CATEGORY_COLOR = 0xFFFF00
-LOADING = "<a:loading:1026905298088243240> Loading the server configuration."
-LOADED = f"{YES} Server configuration loaded."
-TIMED_OUT = "This menu has expired. Run /help again."
 LINKS = (
     (
         "Invite Bot",
@@ -36,7 +35,6 @@ LINKS = (
 PLAIN_MINIGAMES = (
     "customize",
     "mora",
-    "mora-settings",
     "buy",
     "shop",
     "milestones",
@@ -133,15 +131,15 @@ def categories():
         (
             "Tickets",
             "🎫",
-            f"Private channels where members talk to your staff. Start with {SlashCommand('ticket settings')}, then post a panel with a button or a dropdown.",
+            f"Private channels where members talk to your staff. Start with {SlashCommand('ticket settings')}, then build and post a panel with {SlashCommand('ticket panels')}.",
             named("ticket"),
             brief,
         ),
         (
             "Co-op System",
             "🎮",
-            f"Lets members ask for co-op help and ping the helpers of their region. Start with {SlashCommand('co-op settings')}.",
-            named("co-op"),
+            f"Lets members ask for co-op help and ping the helpers of their region, and thank them with rep points. Start with {SlashCommand('co-op settings')}.",
+            lambda command: named("co-op")(command) or command.name == "rep",
             full,
         ),
         (
@@ -289,13 +287,15 @@ async def stuck_channels(pool, guild):
 
 def of_server(path, guild):
     """Gives the first record under a Firebase path that is for this server, or None."""
-    records = db.reference(path).get().values()
-    return next((found for found in records if found["Server ID"] == guild.id), None)
+    records = (db.reference(path).get() or {}).values()
+    return next(
+        (found for found in records if found.get("Server ID") == guild.id), None
+    )
 
 
 def enabled(*lines):
     """Gives a field that says a system is on, one line per setting."""
-    return "\n".join([f"{YES} Enabled", *(f"{REPLY} {line}" for line in lines)])
+    return "\n".join([f"{YES} Turned on", *(f"{REPLY} {line}" for line in lines)])
 
 
 def tickets(guild):
@@ -339,7 +339,7 @@ async def minigames(pool, guild):
     places = [place.id for place in guild.text_channels]
     found = {row["channel_id"] for row in await pool.fetch(MINIGAME_CHANNELS, places)}
     lines = [f"{REPLY} <#{place}>\n" for place in places if place in found]
-    value, extra = f"{YES} Enabled\n", 0
+    value, extra = f"{YES} Turned on\n", 0
     for line in lines:
         if len(value) + len(line) > FIELD_ROOM:
             extra += 1
@@ -392,14 +392,14 @@ async def configuration(pool, guild):
         color=COLOR,
     )
     systems = {
-        "Ticket System": tickets(guild),
+        "Ticket System": await asyncio.to_thread(tickets, guild),
         "Co-op System": await coop(pool, guild),
         "Birthday Wishes": await birthday(pool, guild),
         "Sticky Messages": await sticky(pool, guild),
         "Chat Minigames": await minigames(pool, guild),
-        "Welcome Messages": welcome(guild),
-        "Partnership System": partnership(guild),
-        "Booster Roles": boosters(guild),
+        "Welcome Messages": await asyncio.to_thread(welcome, guild),
+        "Partnership System": await asyncio.to_thread(partnership, guild),
+        "Booster Roles": await asyncio.to_thread(boosters, guild),
     }
     for name, value in systems.items():
         embed.add_field(name=name, value=value or DISABLED, inline=True)
@@ -442,17 +442,20 @@ class Select(discord.ui.Select):
                 ),
                 discord.Embed(description=commands_, color=discord.Color.blurple()),
             ],
-            view=HelpPanel(self.list, self.initial_author),
+            view=self.view.fresh(),
         )
 
 
 class HelpPanel(discord.ui.View):
     """The buttons and category menu under `/help`, for the member who ran it."""
 
-    def __init__(self, list=None, initial_author=None):
+    def __init__(self, list=None, initial_author=None, opened="overview"):
         self.list = list
         self.initial_author = initial_author
         super().__init__(timeout=300)
+        for tab in (self.overview, self.statistics, self.tutorial):
+            if tab.custom_id == opened:
+                tab.style = discord.ButtonStyle.primary
         for label, url, emoji in LINKS:
             self.add_item(
                 discord.ui.Button(
@@ -466,26 +469,30 @@ class HelpPanel(discord.ui.View):
         self.add_item(Select(self.list, self.initial_author))
 
     async def on_timeout(self) -> None:
+        switch_off(self)
         for child in self.children:
-            if getattr(child, "style", None) == discord.ButtonStyle.link:
-                continue
-            child.disabled = True
             if isinstance(child, Select):
-                child.add_option(label=TIMED_OUT, value="X", emoji=NO, default=True)
-        if hasattr(self, "message"):
-            try:
+                child.add_option(
+                    label=EXPIRED.removeprefix(f"{NO} "),
+                    value="X",
+                    emoji=NO,
+                    default=True,
+                )
+        if getattr(self, "message", None):
+            with contextlib.suppress(discord.HTTPException):
                 await self.message.edit(view=self)
-            except discord.NotFound:
-                pass
         self.stop()
 
-    def fresh(self):
-        """Gives a new panel for the same member, so the timeout starts over."""
-        return HelpPanel(self.list, self.initial_author)
+    def fresh(self, opened=None):
+        """Gives a new panel on the same message, so the timeout starts over; `opened` is the tab being shown, the blue one."""
+        panel = HelpPanel(self.list, self.initial_author, opened)
+        panel.message = getattr(self, "message", None)
+        self.stop()
+        return panel
 
     @discord.ui.button(
         label="Overview",
-        style=discord.ButtonStyle.blurple,
+        style=discord.ButtonStyle.secondary,
         custom_id="overview",
         row=0,
         emoji="<a:memo:1366940844300701714>",
@@ -495,11 +502,13 @@ class HelpPanel(discord.ui.View):
     ):
         if await is_stranger(self.initial_author, interaction):
             return
-        await interaction.response.edit_message(embed=overview(), view=self.fresh())
+        await interaction.response.edit_message(
+            embed=overview(), view=self.fresh("overview")
+        )
 
     @discord.ui.button(
         label="Statistics",
-        style=discord.ButtonStyle.blurple,
+        style=discord.ButtonStyle.secondary,
         custom_id="statistics",
         row=0,
         emoji="<a:server:1366940847093841961>",
@@ -509,13 +518,14 @@ class HelpPanel(discord.ui.View):
     ):
         if await is_stranger(self.initial_author, interaction):
             return
-        await interaction.response.edit_message(
-            embed=statistics(interaction.client), view=self.fresh()
-        )
+        await interaction.response.defer()
+        embed = await asyncio.to_thread(statistics, interaction.client)
+        tabs = self.fresh("statistics")
+        await interaction.edit_original_response(embed=embed, view=tabs)
 
     @discord.ui.button(
-        label="View Server Configuration",
-        style=discord.ButtonStyle.blurple,
+        label="Server Configuration",
+        style=discord.ButtonStyle.secondary,
         custom_id="serverconfig",
         row=0,
         emoji="<a:config:1366940834628505650>",
@@ -525,10 +535,10 @@ class HelpPanel(discord.ui.View):
     ):
         if await is_stranger(self.initial_author, interaction):
             return
-        await interaction.response.send_message(LOADING, ephemeral=True)
+        await interaction.response.defer()
         embed = await configuration(interaction.client.pool, interaction.guild)
-        await interaction.message.edit(content=None, embed=embed, view=self.fresh())
-        await interaction.edit_original_response(content=LOADED)
+        tabs = self.fresh("serverconfig")
+        await interaction.edit_original_response(embed=embed, view=tabs)
 
 
 class Help(commands.Cog):

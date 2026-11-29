@@ -8,10 +8,18 @@ from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
-from discord.ui import Button, ChannelSelect, RoleSelect, Select, TextDisplay
+from discord.ui import (
+    Button,
+    ChannelSelect,
+    RoleSelect,
+    Select,
+    Separator,
+    TextDisplay,
+)
 
 from shared.Utility import panels, replies
 from shared.Utility.replies import EXPIRED, NO, NOT_YOURS, YES
+from tests import wire
 from tests.pressing import AMY, BEN, GUILD, control, lost, press, typed, use
 from utils import replies as fischl
 
@@ -130,6 +138,22 @@ def texts(panel) -> list:
     return [i.content for i in panel.walk_children() if isinstance(i, TextDisplay)]
 
 
+def lines(panel) -> list:
+    """Gives a panel as it reads from top to bottom: its lines of text, [buttons] with their emoji, <selects>, the thin line and the divider."""
+    found = []
+    for item in panel.walk_children():
+        if isinstance(item, TextDisplay):
+            found += item.content.split("\n")
+        elif isinstance(item, Button):
+            found.append(f"[{item.emoji or ''} {item.label}]".replace("[ ", "["))
+        elif isinstance(item, Separator):
+            large = item.spacing is discord.SeparatorSpacing.large
+            found.append("=====" if large else "-----")
+        elif hasattr(item, "placeholder"):
+            found.append(f"<{item.placeholder}>")
+    return found
+
+
 def controls(panel) -> list:
     """Gives the panel's buttons and selects from top to bottom."""
     return [i for i in panel.walk_children() if hasattr(i, "disabled")]
@@ -146,8 +170,9 @@ async def test_open_answers_privately_with_the_panel():
     it.followup.send.assert_awaited_once_with(view=panel, ephemeral=True, wait=True)
     assert panel.has_components_v2() and (panel.owner_id, panel.timeout) == (AMY, None)
     assert texts(panel) == [
-        "## Demos\nA demo of every control.",
-        "**Status**\nTurned off",
+        f"## Demos\n{NO} **Off**",
+        "A demo of every control.",
+        "Press **Turn On** to set it up.",
     ]
     switch = control(panel, "Turn On")
     assert switch.style is discord.ButtonStyle.success
@@ -166,16 +191,10 @@ async def test_open_uses_a_followup_when_the_command_already_answered():
 async def test_a_panel_that_is_on_shows_every_setting_with_its_control():
     panel, _ = await opened()
     assert texts(panel) == [
-        "## Demos\nA demo of every control.",
-        "**Status**\nTurned on",
-        "**Role**\n<@&70>",
-        "**Ping**\nNone",
-        "**Channel**\n<#30>",
-        "**Wait**\n5m",
-        "**Mode**\na",
-        "**Count**\n0",
-        "**Break**\nFails",
-        "**Plain**\nNo control",
+        f"## Demos\n{YES} **On**",
+        "A demo of every control.",
+        "**Role:** <@&70>\n**Ping:** None\n**Channel:** <#30>\n**Wait:** 5m\n"
+        "**Mode:** a\n**Count:** 0\n**Break:** Fails\n**Plain:** No control",
     ]
     assert [type(i) for i in controls(panel)] == [
         Button,
@@ -190,9 +209,9 @@ async def test_a_panel_that_is_on_shows_every_setting_with_its_control():
     assert control(panel, "Turn Off").style is discord.ButtonStyle.danger
     assert panel.children[0].accent_colour == discord.Color.green()
     sent = panel.to_components()[0]["components"]
-    assert sent[2]["accessory"]["label"] == "Turn Off"
+    assert sent[0]["accessory"]["label"] == "Turn Off"
     assert sent[4]["components"][0]["default_values"] == [{"id": 70, "type": "role"}]
-    assert [o["default"] for o in sent[11]["components"][0]["options"]] == [True, False]
+    assert [o["default"] for o in sent[8]["components"][0]["options"]] == [True, False]
 
 
 async def test_turn_on_acknowledges_first_then_redraws_the_panel():
@@ -202,7 +221,7 @@ async def test_turn_on_acknowledges_first_then_redraws_the_panel():
     it.response.defer.assert_awaited_once_with()
     it.edit_original_response.assert_awaited_once_with(view=panel)
     opening.followup.send.return_value.edit.assert_not_awaited()
-    assert "**Status**\nTurned on" in texts(panel) and "**Count**\n0" in texts(panel)
+    assert f"{YES} **On**" in lines(panel) and "**Count:** 0" in lines(panel)
     it.response.send_message.assert_not_awaited()
     it.followup.send.assert_not_awaited()
 
@@ -211,7 +230,7 @@ async def test_a_button_runs_its_handler_after_the_press_was_acknowledged():
     panel, _ = await opened()
     it = press()
     await use(panel, control(panel, "Add One"), it)
-    assert Demo.saved["count"] == 1 and "**Count**\n1" in texts(panel)
+    assert Demo.saved["count"] == 1 and "**Count:** 1" in lines(panel)
     assert edits(it) == 1
 
 
@@ -362,7 +381,7 @@ async def test_a_form_opens_at_once_and_hands_what_was_typed_to_the_handler():
     sent.response.defer.assert_awaited_once_with()
     sent.edit_original_response.assert_awaited_once_with(view=panel)
     assert (Demo.saved["wait"], Demo.saved["note"]) == ("10m", "hello")
-    assert "**Wait**\n10m" in texts(panel)
+    assert "**Wait:** 10m" in lines(panel)
 
 
 async def test_a_form_that_fails_gets_the_apology(caplog):
@@ -394,7 +413,7 @@ async def test_turn_off_asks_first_naming_what_is_deleted(asked):
     asked.press.edit_original_response.assert_awaited_once_with(
         content=f"{YES} Demos turned off.", view=None
     )
-    assert Demo.saved == {} and texts(panel)[1] == "**Status**\nTurned off"
+    assert Demo.saved == {} and lines(panel)[1] == f"{NO} **Off**"
     assert edits(it) == 1
 
 
@@ -403,7 +422,7 @@ async def test_backing_out_of_turn_off_changes_nothing(asked):
     asked.press = None
     it = press()
     await use(panel, control(panel, "Turn Off"), it)
-    assert Demo.saved["role"] == 70 and texts(panel)[1] == "**Status**\nTurned on"
+    assert Demo.saved["role"] == 70 and lines(panel)[1] == f"{YES} **On**"
     assert edits(it) == 1
 
 
@@ -447,6 +466,79 @@ async def test_the_panel_expires_by_disabling_its_controls_and_saying_so(monkeyp
     assert len(controls(panel)) == 8 and all(i.disabled for i in controls(panel))
 
 
+class Inner(panels.Panel):
+    """A panel opened from a Demo, with no tabs of its own."""
+
+    title = "Inner"
+
+    async def load(self):
+        self.on = True
+
+    def settings(self):
+        return [panels.Setting("Plain", "No control")]
+
+
+async def test_a_panel_opened_inside_another_expires_both_and_leaves_no_timer(
+    monkeypatch,
+):
+    panel, it = await opened()
+    waiting = panel._timer
+    monkeypatch.setattr(panels, "LIFETIME", 0)
+    inside = press()
+    await panel.enter(Inner, inside)
+    child = inside.edit_original_response.await_args.kwargs["view"]
+    await asyncio.sleep(0.01)
+    assert waiting.cancelled() and child._timer.done()
+    assert child.expired and child.is_finished()
+    assert panel.expired and panel.is_finished()
+    assert inside.edit_original_response.await_args.kwargs == {"view": child}
+    assert texts(child)[-1] == EXPIRED and all(i.disabled for i in controls(child))
+
+
+async def test_back_ends_the_inner_panel_and_gives_the_first_one_its_time_again():
+    panel, it = await opened()
+    inside = press()
+    await panel.enter(Inner, inside)
+    child = inside.edit_original_response.await_args.kwargs["view"]
+    back = press()
+    await child.leave(back)
+    await asyncio.sleep(0)
+    assert child.expired and child.is_finished() and child._timer.cancelled()
+    assert not panel.expired and not panel._timer.done()
+    assert back.edit_original_response.await_args.kwargs == {"view": panel}
+
+
+@pytest.mark.parametrize(
+    "label",
+    ["Add-ons", "Removed Partners", "Addison", "Turn Offline", "", None],
+)
+async def test_a_word_that_only_starts_like_a_verb_colors_nothing(label):
+    assert panels.tone(label) is discord.ButtonStyle.secondary
+
+
+async def test_a_tab_named_by_a_server_is_never_colored_by_its_name():
+    panel, _ = await opened()
+    assert panel.tab("Remove me", panel.add).style is discord.ButtonStyle.secondary
+    assert panel.tab("Add me", panel.add, True).style is discord.ButtonStyle.primary
+
+
+@pytest.mark.parametrize(
+    "label, style",
+    [
+        ("Add", discord.ButtonStyle.success),
+        ("Add Partner", discord.ButtonStyle.success),
+        ("Turn On", discord.ButtonStyle.success),
+        ("Turn On Tickets", discord.ButtonStyle.success),
+        ("Remove", discord.ButtonStyle.danger),
+        ("Remove Group", discord.ButtonStyle.danger),
+        ("Turn Off", discord.ButtonStyle.danger),
+        ("Edit Shop", discord.ButtonStyle.secondary),
+    ],
+)
+async def test_a_button_is_colored_by_the_verb_its_label_starts_with(label, style):
+    assert panels.tone(label) is style
+
+
 async def test_each_press_restarts_the_time_and_edits_through_the_newest_press(
     monkeypatch,
 ):
@@ -482,7 +574,7 @@ async def test_a_form_sent_after_expiry_still_saves_and_gets_a_fresh_panel(monke
     sent.edit_original_response.assert_not_awaited()
     fresh = sent.followup.send.await_args.kwargs["view"]
     assert fresh is not panel and isinstance(fresh, Demo) and not fresh.expired
-    assert "**Wait**\n1h" in texts(fresh)
+    assert "**Wait:** 1h" in lines(fresh)
     assert sent.followup.send.await_args.kwargs["ephemeral"] is True
 
 
@@ -504,7 +596,7 @@ async def test_refresh_reads_the_settings_again():
     Demo.saved["count"] = 41
     await panel.refresh()
     it.followup.send.return_value.edit.assert_awaited_once_with(view=panel)
-    assert "**Count**\n41" in texts(panel)
+    assert "**Count:** 41" in lines(panel)
 
 
 async def test_the_base_names_what_a_system_has_to_write():
@@ -542,6 +634,11 @@ class Wide(Demo):
         ]
 
 
+def named(panel) -> list:
+    """Gives the lines of the panel's settings."""
+    return [line for line in lines(panel) if line.startswith("**Role:**")]
+
+
 def room(panel):
     """Gives the panel's number of components and of text characters."""
     return len(list(panel.walk_children())), sum(len(text) for text in texts(panel))
@@ -551,7 +648,7 @@ async def test_a_long_value_is_cut_so_the_panel_always_fits_one_message(monkeypa
     Demo.saved = {"on": True}
     monkeypatch.setattr(Wide, "value", "d" * 2000)
     panel = await Wide.open(press())
-    assert texts(panel)[2] == f"**Role**\n{'d' * 299}…"
+    assert lines(panel)[5] == f"**Role:** {'d' * 299}…"
     assert room(panel)[1] <= 4000 - len(EXPIRED)
     panel.retire()
     panel.draw()
@@ -563,7 +660,7 @@ async def test_more_settings_than_fit_are_paged(monkeypatch, count, pages, shown
     Demo.saved = {"count": 0}
     monkeypatch.setattr(Wide, "count", count)
     panel = await Wide.open(it := press())
-    assert panel.pages == pages and len(texts(panel)) == 2 + shown
+    assert panel.pages == pages and len(named(panel)) == shown
     assert room(panel)[0] <= 38
     if pages == 1:
         with pytest.raises(AssertionError):
@@ -574,13 +671,13 @@ async def test_more_settings_than_fit_are_paged(monkeypatch, count, pages, shown
     for _ in range(pages - 1):
         await use(panel, control(panel, "Next"), press())
     assert panel.page == pages - 1 and control(panel, "Next").disabled
-    assert len(texts(panel)) == 2 + count - 8 * (pages - 1)
+    assert len(named(panel)) == count - 8 * (pages - 1)
     monkeypatch.setattr(Wide, "count", 9)
     await use(panel, control(panel, "Flip"), press())
-    assert (panel.page, panel.pages, len(texts(panel))) == (
+    assert (panel.page, panel.pages, len(named(panel))) == (
         2 if pages == 3 else 1,
         1,
-        11,
+        9,
     )
     monkeypatch.setattr(Wide, "count", 12)
     await panel.refresh()
@@ -598,23 +695,23 @@ async def test_a_panel_discord_would_refuse_fails_when_it_is_drawn_not_when_it_e
     with pytest.raises(ValueError) as raised:
         await Wide.open(it)
     assert str(raised.value) == (
-        "Wide has 38 components and 5179 characters; Discord takes 40 and 4000."
+        "Wide has 36 components and 5203 characters; Discord takes 40 and 4000."
         " Show fewer or shorter settings, or move some to a second panel"
         " (docs/panels.md)."
     )
     it.followup.send.assert_not_awaited()
 
     class Tall(Wide):
-        """A full panel to which a subclass adds three lines of its own on every draw."""
+        """A full panel to which a subclass adds five lines of its own on every draw."""
 
         def draw(self):
             super().draw()
-            for _ in range(3):
+            for _ in range(5):
                 self.children[0].add_item(TextDisplay("x"))
             self.measure()
 
     monkeypatch.setattr(Wide, "name", "Role")
-    with pytest.raises(ValueError, match="Tall has 41 components"):
+    with pytest.raises(ValueError, match=r"exceeded \(40\)"):
         await Tall.open(press())
 
 
@@ -810,6 +907,316 @@ async def test_a_closed_panel_is_dropped_from_discords_table_of_views():
     assert store._views == {None: {"kept": 1}, 56: {"other": 1}}
 
 
+# The layout of docs/panels.md
+
+
+class Laid(Demo):
+    """A Demo in the layout: two groups, a note, a red button and three tabs, or one page opened inside it."""
+
+    emoji = "🧪"
+    scope = "in <#30>"
+    inside = False
+
+    async def load(self):
+        await super().load()
+        self.status = not self.inside
+
+    def settings(self):
+        if not Demo.saved:
+            return []
+        if self.inside:
+            return [panels.Setting("Count", Demo.saved["count"])]
+        wait = panels.box("Wait", Demo.saved["wait"], max_length=20)
+        note = panels.box("Note", long=True, required=False)
+        boxes, save = [wait, note], self.set_wait
+        return [
+            panels.Setting(
+                "Role",
+                "<@&70>",
+                self.role_select(self.set("role"), placeholder="Select the role"),
+            ),
+            panels.Setting(
+                "Wait",
+                Demo.saved["wait"],
+                self.form("Change Wait", "Wait", boxes, save, hint="How long to wait."),
+            ),
+            panels.Setting("Reset", "Never", self.button("Reset", self.add, DANGER)),
+            panels.Setting(
+                "Count", Demo.saved["count"], self.button("Add One", self.add)
+            ),
+            panels.Note("Counts are kept for a day."),
+            panels.Heading("Roles"),
+            panels.Setting("", "<@&70> twice\n<@&71> once"),
+            panels.Setting(
+                "Mode",
+                "Calm",
+                [
+                    self.choice(self.set("mode"), {"a": "Calm"}, placeholder="Mode"),
+                    self.button("Open", self.enter),
+                ],
+            ),
+        ]
+
+    def tabs(self):
+        if self.inside:
+            return [self.back(self.leave)]
+        return [
+            self.tab("General", self.add, True),
+            self.tab("Roles", self.add, emoji=YES),
+            self.tab("Logs", self.add),
+        ]
+
+    async def enter(self, interaction):
+        self.inside = True
+
+    async def leave(self, interaction):
+        self.inside = False
+
+
+DANGER = discord.ButtonStyle.danger
+
+
+async def laid(on=True):
+    """Opens a Laid panel for Amy."""
+    if on:
+        await Demo(press()).turn_on(press())
+    return await Laid.open(press())
+
+
+async def test_the_layout_goes_title_state_intro_settings_controls_divider_tabs():
+    panel = await laid()
+    assert lines(panel) == [
+        "## 🧪 Demos",
+        f"{YES} **On** in <#30>",
+        f"[{NO} Turn Off]",
+        "A demo of every control.",
+        "-----",
+        "**Role:** <@&70>",
+        "**Wait:** 5m",
+        "**Reset:** Never",
+        "**Count:** 0",
+        "*Counts are kept for a day.*",
+        "<Select the role>",
+        "[Change Wait]",
+        "[Add One]",
+        "[Reset]",
+        "### Roles",
+        "<@&70> twice",
+        "<@&71> once",
+        "**Mode:** Calm",
+        "<Mode>",
+        "[Open]",
+        "=====",
+        "[General]",
+        f"[{YES} Roles]",
+        "[Logs]",
+    ]
+    frame = panel.to_components()[0]
+    kinds = [one["type"] for one in frame["components"]]
+    assert kinds == [9, 10, 14, 10, 1, 1, 10, 1, 1, 14, 1]
+    assert frame["components"][0]["accessory"]["label"] == "Turn Off"
+    assert [
+        len(one["components"]) for one in frame["components"] if one["type"] == 1
+    ] == [
+        1,
+        3,
+        1,
+        1,
+        3,
+    ]
+    thin, divider = (one for one in frame["components"] if one["type"] == 14)
+    assert (thin["spacing"], thin["divider"]) == (1, True)
+    assert (divider["spacing"], divider["divider"]) == (2, True)
+    tabs = frame["components"][-1]["components"]
+    assert [one["style"] for one in tabs] == [1, 2, 2]
+    assert control(panel, "Reset").style is DANGER
+    assert panel.children[0].accent_colour == discord.Color.green()
+
+
+async def test_a_tab_and_back_redraw_the_same_message_with_back_alone_at_the_bottom():
+    panel = await laid()
+    await use(panel, control(panel, "Open"), it := press())
+    assert edits(it) == 1 and it.followup.send.await_count == 0
+    assert lines(panel) == [
+        "## 🧪 Demos",
+        "A demo of every control.",
+        "-----",
+        "**Count:** 0",
+        "=====",
+        "[↩️ Back]",
+    ]
+    assert control(panel, "Back").style is discord.ButtonStyle.secondary
+    await use(panel, control(panel, "Back"), press())
+    assert lines(panel)[-4:] == ["=====", "[General]", f"[{YES} Roles]", "[Logs]"]
+    await use(panel, control(panel, "Roles"), it := press())
+    assert Demo.saved["count"] == 1 and "**Count:** 1" in lines(panel)
+
+
+async def test_a_system_that_is_off_with_nothing_to_show_says_how_to_start():
+    panel = await laid(on=False)
+    assert lines(panel) == [
+        "## 🧪 Demos",
+        f"{NO} **Off** in <#30>",
+        f"[{YES} Turn On]",
+        "A demo of every control.",
+        "Press **Turn On** to set it up.",
+        "=====",
+        "[General]",
+        f"[{YES} Roles]",
+        "[Logs]",
+    ]
+    assert control(panel, "Turn On").style is discord.ButtonStyle.success
+    assert panel.children[0].accent_colour == discord.Color.light_gray()
+    await use(panel, control(panel, "Turn On"), press())
+    assert lines(panel)[1:3] == [f"{YES} **On** in <#30>", f"[{NO} Turn Off]"]
+    assert "Press **Turn On** to set it up." not in lines(panel)
+
+
+async def test_a_form_with_a_hint_explains_the_setting_under_its_first_box():
+    panel = await laid()
+    for _ in range(2):  # the same boxes open a second form after the first was closed
+        await use(panel, control(panel, "Change Wait"), it := press())
+        form = it.response.send_modal.await_args.args[0]
+        sent = form.to_components()
+        assert [
+            (one["type"], one["label"], one.get("description")) for one in sent
+        ] == [
+            (18, "Wait", "How long to wait."),
+            (18, "Note", None),
+        ]
+        assert [one["component"]["label"] for one in sent] == [None, None]
+        assert sent[0]["component"]["value"] == "5m"
+    await typed(form, "10m", "hello").on_submit(press())
+    assert (Demo.saved["wait"], Demo.saved["note"]) == ("10m", "hello")
+    assert "**Wait:** 10m" in lines(panel)
+    long = panels.Form(panel, "Wait", [panels.box("Wait")], None, "x" * 150)
+    assert len(long.children[0].description) == 100
+
+
+async def test_the_layout_expires_under_everything_with_every_control_disabled():
+    panel = await laid()
+    panel.retire()
+    panel.draw()
+    assert lines(panel)[-6:] == [
+        "=====",
+        "[General]",
+        f"[{YES} Roles]",
+        "[Logs]",
+        "-----",
+        EXPIRED,
+    ]
+    assert all(one.disabled for one in controls(panel))
+
+
+async def test_a_link_button_stays_usable_once_the_panel_expired():
+    class Linked(Laid):
+        def settings(self):
+            link = discord.ui.Button(label="Guide", url="https://example.com")
+            return [panels.Setting("Guide", "On the web", link)]
+
+    panel = await Linked.open(press())
+    panel.retire()
+    panel.draw()
+    off = {one.label: one.disabled for one in controls(panel) if one.label}
+    assert off.pop("Guide") is False and all(off.values())
+
+
+class Crowded(Laid):
+    """A panel with as many settings as `count`, each with a select and a value as long as is shown, in five groups under five tabs."""
+
+    count = 10
+
+    def settings(self):
+        rows = []
+        for at in range(self.count):
+            if at % 2 == 0:
+                rows.append(panels.Heading("G" * 30))
+            pick = self.role_select(self.set("role"), placeholder="p" * 150)
+            rows += [panels.Setting("N" * 25, "v" * 2000, pick)]
+            rows += [panels.Note("n" * 30)] if at % 2 else []
+        return rows
+
+    def tabs(self):
+        return [self.tab("T" * 80, self.add, at == 0, YES) for at in range(5)]
+
+
+def weighed(panel) -> tuple:
+    """Gives a drawn panel's components and characters of text as Discord counts them, after checking Discord takes it."""
+    sent = panel.to_components()
+    wire.check({"components": sent, "flags": wire.V2})
+    parts = wire.flat(sent)
+    return len(parts), sum(len(one.get("content", "")) for one in parts)
+
+
+@pytest.mark.parametrize("count, pages", [(10, 1), (11, 2), (24, 3)])
+async def test_the_fullest_layout_fits_one_message_also_once_expired(
+    monkeypatch, count, pages
+):
+    Demo.saved = {"count": 0}
+    monkeypatch.setattr(Crowded, "count", count)
+    panel = await Crowded.open(press())
+    assert panel.pages == pages
+    sizes = [weighed(panel)]
+    while panel.page < pages - 1:
+        await use(panel, control(panel, "Next"), press())
+        sizes.append(weighed(panel))
+    shown = lines(panel)
+    assert (
+        shown.count("*" + "n" * 30 + "*")
+        == len([one for one in shown if one.startswith("**N")]) // 2
+        or count % 2
+    )
+    panel.retire()
+    panel.draw()
+    sizes.append(weighed(panel))
+    assert lines(panel)[-1] == EXPIRED
+    assert all(parts <= 40 and text <= 4000 for parts, text in sizes)
+    assert max(sizes) == {10: (40, 3798), 11: (39, 3001), 24: (40, 3067)}[count]
+
+
+async def test_headings_and_notes_stay_with_their_settings_across_pages(monkeypatch):
+    Demo.saved = {"count": 0}
+    monkeypatch.setattr(Crowded, "count", 11)
+    panel = await Crowded.open(press())
+    first = lines(panel)
+    assert sum(one.startswith("**N") for one in first) == 8
+    assert (
+        first.count("### " + "G" * 30) == 4 and first.count("*" + "n" * 30 + "*") == 4
+    )
+    await use(panel, control(panel, "Next"), press())
+    second = lines(panel)
+    assert sum(one.startswith("**N") for one in second) == 3
+    assert (
+        second.count("### " + "G" * 30) == 2 and second.count("*" + "n" * 30 + "*") == 1
+    )
+    assert second[-11:-6] == [
+        f"[{panels.FIRST_EMOJI} None]",
+        f"[{panels.PREVIOUS_EMOJI} Previous]",
+        "[Page 2 of 2]",
+        f"[{panels.NEXT_EMOJI} Next]",
+        f"[{panels.LAST_EMOJI} None]",
+    ]
+    marks = [
+        one
+        for one in controls(panel)
+        if str(getattr(one, "emoji", "")) == panels.FIRST_EMOJI
+    ]
+    assert not marks[0].disabled and marks[0].style is discord.ButtonStyle.secondary
+    await use(panel, marks[0], press())
+    assert panel.page == 0 and control(panel, "Previous").disabled
+
+
+def test_buttons_fill_rows_of_five_and_selects_keep_their_place():
+    def button(style=discord.ButtonStyle.secondary):
+        return Button(label="x", style=style)
+
+    red, menu = button(DANGER), Select(options=[discord.SelectOption(label="a")])
+    plain = [button() for _ in range(6)]
+    rows = panels.packed([red, *plain[:5], menu, plain[5]])
+    assert [row.children for row in rows] == [plain[:5], [red], [menu], [plain[5]]]
+    assert panels.packed([]) == []
+
+
 async def test_the_file_loads_as_an_extension():
     assert await panels.setup(None) is None
 
@@ -834,43 +1241,52 @@ async def test_the_example_in_the_guide_works_from_command_to_turn_off(monkeypat
     command = press()
     await cog.settings.callback(cog, command)
     panel = command.followup.send.await_args.kwargs["view"]
-    assert texts(panel) == [
-        "## Check-Ins\nMembers press a button on the check-in message and get a role"
-        " for a while.",
-        "**Status**\nTurned off",
+    assert lines(panel) == [
+        "## 📍 Check-Ins",
+        f"{NO} **Off**",
+        f"[{YES} Turn On]",
+        "Members press a button on the check-in message and get a role for a while.",
+        "Press **Turn On** to set it up.",
     ]
     assert panel.apology == fischl.WENT_WRONG
 
     await use(panel, control(panel, "Turn On"), press())
-    assert texts(panel)[2:] == [
-        "**Channel**\nNot set",
-        "**Role**\nNot set",
-        "**Keep Role For**\n1 day",
-        "**Message**\nOpens with a preview.",
+    assert lines(panel)[1:3] + lines(panel)[4:] == [
+        f"{YES} **On**",
+        f"[{NO} Turn Off]",
+        "-----",
+        "**Channel:** Not set",
+        "**Role:** Not set",
+        "**Keep Role For:** 1 day",
+        "**Message:** Opens with a preview",
+        "<Select the check-in channel>",
+        "<Select the check-in role>",
+        "[Change Time]",
+        "[Edit Message]",
     ]
 
-    it, select = press(), control(panel, "Select a channel")
+    it, select = press(), control(panel, "Select the check-in channel")
     channel = it.guild.get_channel_or_thread.return_value = text_channel(id=30)
     channel.permissions_for.return_value = discord.Permissions.all()
     select._values = [SimpleNamespace(id=30)]
     await use(panel, select, it)
-    assert "**Channel**\n<#30>" in texts(panel)
+    assert "**Channel:** <#30>" in lines(panel)
 
-    it, select = press(), control(panel, "Select a role")
+    it, select = press(), control(panel, "Select the check-in role")
     role = it.guild.get_role.return_value = server_role(it, id=70, managed=True)
     role.is_default.return_value = False
     panel.guild = it.guild
     select._values = [SimpleNamespace(id=70)]
     await use(panel, select, it)
     assert it.followup.send.await_args.args[0].endswith("Pick another role.")
-    assert "**Role**\nNot set" in texts(panel)
+    assert "**Role:** Not set" in lines(panel)
     role.managed = False
     role.__ge__ = lambda self, other: False
-    it, select = press(guild=it.guild), control(panel, "Select a role")
+    it, select = press(guild=it.guild), control(panel, "Select the check-in role")
     panel.guild = it.guild
     select._values = [SimpleNamespace(id=70)]
     await use(panel, select, it)
-    assert "**Role**\n<@&70>" in texts(panel)
+    assert "**Role:** <@&70>" in lines(panel)
 
     for text, said, shown in (
         ("soon", "I can't read `soon` as a length of time", "1 day"),
@@ -880,14 +1296,18 @@ async def test_the_example_in_the_guide_works_from_command_to_turn_off(monkeypat
     ):
         await use(panel, control(panel, "Change Time"), it := press())
         form = it.response.send_modal.await_args.args[0]
-        assert form.children[0].default == "1d"
+        assert form.boxes[0].default == "1d"
+        assert (form.children[0].text, form.children[0].description) == (
+            "Keep Role For",
+            "How long a member keeps the role, such as 12h or 2d.",
+        )
         sent = press()
         await typed(form, text).on_submit(sent)
         if said:
             assert said in sent.followup.send.await_args.args[0]
         else:
             sent.followup.send.assert_not_awaited()
-        assert f"**Keep Role For**\n{shown}" in texts(panel)
+        assert f"**Keep Role For:** {shown}" in lines(panel)
 
     panel.guild.name = "Tavern"
     await use(panel, control(panel, "Edit Message"), it := press())
@@ -921,7 +1341,7 @@ async def test_the_example_in_the_guide_works_from_command_to_turn_off(monkeypat
     await use(panel, control(panel, "Turn Off"), it := press())
     question = panels.confirm.await_args.args[1]
     assert question.startswith("Turn off check-ins? This deletes this server's")
-    assert module.SAVED == {} and texts(panel)[1] == "**Status**\nTurned off"
+    assert module.SAVED == {} and lines(panel)[1] == f"{NO} **Off**"
     answer.edit_original_response.assert_awaited_once_with(
         content=f"{YES} Check-Ins turned off.", view=None
     )
@@ -941,3 +1361,88 @@ async def test_a_handler_ending_while_the_refusal_is_sent_does_not_answer_twice(
     second.response.send_message.assert_awaited_once_with(
         panels.STILL_WORKING, ephemeral=True
     )
+
+
+def pager(panel) -> list:
+    """Gives the five page buttons of a panel."""
+    return control(panel, "Previous").parent.children
+
+
+async def test_the_page_buttons_carry_fischls_emotes_on_every_bot(monkeypatch):
+    Demo.saved = {"count": 0}
+    monkeypatch.setattr(Crowded, "count", 11)
+    panel = await Crowded.open(press())
+    panel._state = SimpleNamespace(get_emoji=lambda emote: None)
+    panel.draw()
+    row = pager(panel)
+    assert [str(one.emoji) for one in row if one.emoji] == [
+        panels.FIRST_EMOJI,
+        panels.PREVIOUS_EMOJI,
+        panels.NEXT_EMOJI,
+        panels.LAST_EMOJI,
+    ]
+    assert [one.label for one in row] == [None, "Previous", "Page 1 of 2", "Next", None]
+    assert all(one.style is discord.ButtonStyle.secondary for one in row)
+    await use(panel, control(panel, "Next"), press())
+    assert panel.page == 1 and control(panel, "Next").disabled
+    panels.switch_off(panel)
+    assert all(one.disabled for one in controls(panel))
+
+
+async def test_a_second_press_while_an_inner_panel_opens_is_held(monkeypatch):
+    panel, it = await opened()
+    gate, made = asyncio.Event(), []
+
+    async def slow(self):
+        made.append(self)
+        await gate.wait()
+        self.on = True
+
+    monkeypatch.setattr(Inner, "load", slow)
+    first, second = press(), press()
+    opening = asyncio.create_task(panel.enter(Inner, first))
+    await asyncio.sleep(0)
+    assert panel.busy and not await panel.interaction_check(second)
+    second.response.send_message.assert_awaited_once_with(
+        panels.STILL_WORKING, ephemeral=True
+    )
+    gate.set()
+    await opening
+    assert len(made) == 1 and not panel.busy
+    assert first.edit_original_response.await_args.kwargs == {"view": made[0]}
+    assert edits(second) == 0
+
+
+async def test_a_failed_opening_lets_the_panel_be_used_again(monkeypatch):
+    panel, it = await opened()
+    monkeypatch.setattr(Inner, "load", AsyncMock(side_effect=ValueError))
+    with pytest.raises(ValueError):
+        await panel.enter(Inner, press())
+    assert not panel.busy and not panel._timer.done()
+
+
+async def test_a_second_press_on_back_does_nothing_more(monkeypatch):
+    panel, it = await opened()
+    inside = press()
+    await panel.enter(Inner, inside)
+    child = inside.edit_original_response.await_args.kwargs["view"]
+    gate, loads = asyncio.Event(), []
+    read = Demo.load
+
+    async def slow(self):
+        loads.append(self)
+        await gate.wait()
+        await read(self)
+
+    monkeypatch.setattr(Demo, "load", slow)
+    first, second, third = press(), press(), press()
+    leaving = asyncio.create_task(child.leave(first))
+    await asyncio.sleep(0)
+    assert child.busy and not await child.interaction_check(second)
+    await child.leave(second)
+    gate.set()
+    await leaving
+    await child.leave(third)
+    assert loads == [panel] and not child.busy
+    assert edits(first) == 1 and edits(second) == edits(third) == 0
+    assert not panel.expired and not panel._timer.done()

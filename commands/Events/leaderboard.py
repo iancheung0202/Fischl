@@ -1,6 +1,6 @@
 """`/leaderboard`: all-time rankings for mora, items, kingdom, wins, active days, prestige and sigils."""
 
-import time
+import logging
 
 import discord
 from discord import app_commands
@@ -103,8 +103,8 @@ async def ranking(board, is_global, interaction):
         if is_global:
             return list(await board["rankings"][0](pool))
         return list(await board["rankings"][1](pool, interaction.guild.id))
-    except Exception as e:
-        print(f"[lb error] {e}")
+    except Exception:
+        logging.exception("Leaderboard could not be read")
         return []
 
 
@@ -137,7 +137,7 @@ def pages_of(board, is_global, entries, interaction):
     for place, (uid, value) in enumerate(entries, start=1):
         suffix = f" *({get_rank_title(value)})*" if board.get("ranked") else ""
         you = f" {YOU}" if uid == viewer else ""
-        lines.append(f"{place}. <@{uid}> - {icon} `{value:,}`{suffix}{you}")
+        lines.append(f"{place}. <@{uid}> {icon} `{value:,}`{suffix}{you}")
 
     pages = []
     for start in range(0, len(lines), 10):
@@ -154,7 +154,7 @@ def pages_of(board, is_global, entries, interaction):
         discord.Embed(
             title=title,
             description="Nobody is on this leaderboard yet. Play a minigame to be the first.",
-            color=0x999999,
+            color=color,
         )
     ]
 
@@ -191,14 +191,14 @@ class Leaderboard(commands.Cog):
         type: app_commands.Choice[str],
         scope: app_commands.Choice[str],
     ) -> None:
-        start_time = time.perf_counter()
         await interaction.response.defer(thinking=True)
         board, is_global = BOARDS[type.value], scope.value == "global"
         entries = await ranking(board, is_global, interaction)
         pages = pages_of(board, is_global, entries, interaction)
-        await interaction.followup.send(embed=pages[0], view=BasePaginationView(pages))
-        end_time = time.perf_counter()
-        print(f"Total /lb execution time: {end_time - start_time} seconds")
+        view = BasePaginationView(pages)
+        view.message = await interaction.followup.send(
+            embed=pages[0], view=view, wait=True
+        )
 
 
 async def setup(bot: commands.Bot) -> None:

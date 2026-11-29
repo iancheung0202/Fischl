@@ -3,6 +3,7 @@
 import asyncio
 import datetime
 import hashlib
+import importlib.util
 import threading
 import time
 from types import SimpleNamespace
@@ -13,28 +14,15 @@ import pytest
 
 from shared.Tickets import tickets as module
 from shared.Tickets.tickets import (
-    BlacklistView,
-    ButtonOptionModal,
-    ButtonOptionsView,
     CloseTicketButton,
     ClosingMessageModal,
     ConfirmCloseTicketButtons,
-    ConfirmDisableView,
-    CooldownModal,
     CreateTicketButtonView,
-    EnableSystemButton,
     ExtraTicketButton,
-    PanelSelectView,
-    PostPanelView,
-    RoleAccessView,
     SelectView,
-    SnippetModal,
-    SnippetsView,
     Ticket,
     TicketAdminButtons,
-    TicketPanelEditor,
-    TicketPanelMainView,
-    TicketSettingsView,
+    TicketPanel,
     cooldown_parts,
     cooldown_seconds,
     create_ticket,
@@ -43,7 +31,11 @@ from shared.Tickets.tickets import (
     perform_ticket_close,
     shortened,
 )
+from shared.Utility import panels
+from tests import pressing
 
+# The closing hint of a bot whose own /ticket command Discord could not name.
+CLOSE_HINT = module.CLOSE_HINT.format("`/ticket close`")
 GUILD = 5
 CATEGORY = 50
 LOG = 60
@@ -122,11 +114,17 @@ class Guild:
         self.channels, self.next_id = {}, 100
         self.default_role = SimpleNamespace(id=guild_id, mention="@everyone")
         self.roles = [self.default_role]
+        self.client = MagicMock()
+        self.client.user = Person(id=1, name="fischl")
+        self.client.get_channel = lambda channel_id: None
+        self.people = {}
         self.category = Channel(self, CATEGORY, "Tickets")
         self.log = Channel(self, LOG, "ticket-logs")
 
     def get_channel(self, channel_id):
         return self.channels.get(channel_id)
+
+    get_channel_or_thread = get_channel
 
     def get_role(self, role_id):
         return next((role for role in self.roles if role.id == role_id), None)
@@ -174,7 +172,9 @@ def press(guild, user=None, channel=None, **changes):
     it.guild, it.guild_id = guild, guild.id
     it.user = user or member()
     it.channel = channel or Channel(guild, 70)
-    people = {AMY: member(), STAFF: member(STAFF, "staff")}
+    people = guild.people
+    people.setdefault(AMY, member())
+    people.setdefault(STAFF, member(STAFF, "staff"))
     people[it.user.id] = it.user
 
     async def fetch_user(user_id):
@@ -182,21 +182,12 @@ def press(guild, user=None, channel=None, **changes):
             raise discord.NotFound(MagicMock(status=404), "unknown")
         return people[user_id]
 
+    it.client = guild.client
     it.client.fetch_user = fetch_user
-    it.client.user = Person(id=1, name="fischl")
-    it.client.get_channel = lambda channel_id: None
     it.data = {}
     for name, value in changes.items():
         setattr(it, name, value)
     return it
-
-
-def agree(monkeypatch, guild, answer=True):
-    """Answers the next confirm question; gives the press it was answered on, or None."""
-    answered = press(guild) if answer else None
-    asked = AsyncMock(return_value=answered)
-    monkeypatch.setattr(module, "confirm", asked)
-    return asked, answered
 
 
 def edited(it) -> str:
@@ -248,9 +239,6 @@ def guild(firebase, monkeypatch):
     )
     firebase("/Tickets/other").set({"Server ID": 999, "Category ID": 1})
     monkeypatch.setattr(module, "ask_groq", lambda prompt: "A short summary.")
-    module.posted.clear()
-    module.opening.clear()
-    module.closing.clear()
     return Guild()
 
 
@@ -272,8 +260,8 @@ async def test_a_ticket_is_opened_logged_and_answered(guild, firebase):
     assert first.embed.title == "Billing"
     assert first.embed.description.startswith("Type your message in this channel.\n")
     assert [field.name for field in first.embed.fields] == [
-        "User Mention",
-        "User ID",
+        "Member",
+        "Member ID",
         "Highest Role",
         "Ticket Created",
         "Server Joined",
@@ -296,11 +284,10 @@ async def test_an_opening_message_and_ping_role_are_shown(guild, firebase):
     await create_ticket(press(guild), topic="Help", custom_opening_message="Say hi")
     first = guild.category.channels[0].sent[0]
     assert first.content == "**<@7>, welcome!** ||<@&44>||"
-    assert first.embed.description == f"> Say hi\n\n{module.CLOSE_HINT}"
+    assert first.embed.description == f"> Say hi\n\n{CLOSE_HINT}"
 
 
 async def test_no_ticket_without_settings(firebase):
-    module.opening.clear()
     it = press(Guild(guild_id=123))
     await create_ticket(it, topic="Help")
     assert followed(it) == (
@@ -326,7 +313,7 @@ async def test_two_presses_at_once_open_one_ticket(guild):
         create_ticket(first, topic="Help"), create_ticket(second, topic="Help")
     )
     assert len(guild.category.channels) == 1
-    assert not module.opening
+    assert guild.client.tickets_opening == set()
 
 
 async def test_blacklisted_and_cooling_members_are_refused(guild, firebase):
@@ -359,17 +346,14 @@ async def test_missing_permissions_are_explained(guild):
 # Panels
 
 
-def button_editor(*labels, panel_id=None):
-    made = TicketPanelEditor(STAFF, GUILD, "button", panel_id)
-    made.embed_data["title"] = "Support"
+def buttons(*labels):
+    """Buttons as a panel saves them, each in the next color."""
     colors = ["green", "red", "blue", "grey", "green"]
-    for label, color in zip(labels, colors):
-        made.buttons.append(choice(label, color=color))
-    return made
+    return [choice(label, color=color) for label, color in zip(labels, colors)]
 
 
 async def test_every_panel_button_gets_its_own_id_and_style():
-    view = panel_view(button_editor("A", "B", "C"))
+    view = panel_view("button", buttons("A", "B", "C"))
     assert [item.custom_id for item in view.children] == [
         "create",
         "create:1",
@@ -385,10 +369,8 @@ async def test_every_panel_button_gets_its_own_id_and_style():
 
 
 async def test_a_dropdown_panel_lists_its_options():
-    made = TicketPanelEditor(STAFF, GUILD, "dropdown")
-    made.options.append(choice("Help", description="Get help"))
-    made.options.append(choice("Report", description=""))
-    view = panel_view(made)
+    options = [choice("Help", description="Get help"), choice("Report", description="")]
+    view = panel_view("dropdown", options)
     select = view.children[0]
     assert isinstance(view, SelectView) and select.custom_id == "ticketcreation"
     assert select.placeholder == "Select a ticket category..."
@@ -399,7 +381,16 @@ async def test_a_dropdown_panel_lists_its_options():
 
 
 async def test_a_panel_with_nothing_to_offer_has_no_view():
-    assert panel_view(TicketPanelEditor(STAFF, GUILD, "button")) is None
+    assert panel_view("button", []) is None
+    assert panel_view("dropdown", []) is None
+
+
+async def test_a_panel_saved_before_some_parts_existed_still_posts():
+    view = panel_view("button", [{"label": "Open"}])
+    assert view.children[0].style == discord.ButtonStyle.grey
+    assert view.children[0].emoji is None
+    select = panel_view("dropdown", [{"label": "Help"}]).children[0]
+    assert select.options[0].description is None and select.options[0].emoji is None
 
 
 async def test_the_views_registered_at_startup_take_no_arguments():
@@ -417,32 +408,6 @@ def row(*buttons):
     """A message's component row holding (custom_id, label) buttons."""
     children = [SimpleNamespace(custom_id=cid, label=label) for cid, label in buttons]
     return [SimpleNamespace(children=children)]
-
-
-async def test_a_posted_button_opens_its_own_topic_with_its_messages(guild):
-    made = button_editor("Help", "Report")
-    made.buttons[1].update(opening_message="What happened?", closing_message="Thanks")
-    it = press(guild, user=member(STAFF, "staff"))
-    view = PostPanelView(None, made, it)
-    view.selected_channel = guild.get_channel(LOG)
-    await view.post_panel(it)
-    panel = guild.log.sent[0].message
-    assert made.message_id == panel.id and made.channel_id == LOG
-    assert followed(it).startswith(f"{module.YES} Panel posted. [View Message](")
-    it.response.send_message.assert_not_called()
-
-    click = press(guild, data={"custom_id": "create:1"})
-    click.message.id = panel.id
-    click.message.components = row(("create", "Help"), ("create:1", "Report"))
-    button = view_button(panel_view(made), 1)
-    await button.callback(click)
-    channel = guild.category.channels[0]
-    assert channel.sent[0].embed.title == "Report"
-    assert channel.sent[0].embed.description.startswith("> What happened?")
-
-
-def view_button(view, index):
-    return view.children[index]
 
 
 async def test_a_saved_panel_keeps_its_messages_after_a_restart(guild, firebase):
@@ -495,91 +460,6 @@ async def test_a_dropdown_choice_is_confirmed_then_opened(guild, firebase):
     channel = guild.category.channels[0]
     assert channel.sent[0].embed.title == "Help"
     assert channel.sent[0].embed.description.startswith("> Welcome in")
-
-
-async def test_posting_needs_a_channel_and_something_to_offer(guild):
-    it = press(guild)
-    view = PostPanelView(None, button_editor(), it)
-    await view.post_panel(it)
-    assert said(it) == f"{module.NO} Select a channel first."
-    view.selected_channel = guild.log
-    await view.post_panel(it)
-    assert said(it) == f"{module.NO} Add at least one button before posting this panel."
-
-
-async def test_deleting_a_posted_panel_says_the_message_went_too(
-    guild, firebase, monkeypatch
-):
-    asked, answer = agree(monkeypatch, guild)
-    made = button_editor("Help", panel_id="p1")
-    made.name = "Support"
-    firebase(f"/Ticket Panels/{GUILD}/button/p1").set(made.to_dict())
-    it = press(guild, channel=guild.log)
-    poster = PostPanelView(None, made, it)
-    poster.selected_channel = guild.log
-    await poster.post_panel(it)
-    elsewhere = press(guild)
-    view = TicketPanelMainView(None, made, elsewhere)
-    await view.delete_panel(elsewhere)
-    assert asked.call_args.args[1:] == (
-        "Delete the saved panel **Support**? Its posted message will be deleted too.",
-        "Delete Panel",
-    )
-    assert edited(answer) == (
-        f"{module.YES} Panel deleted. Its posted message was deleted too."
-    )
-    elsewhere.edit_original_response.assert_awaited_once()
-    guild.log.sent[0].message.delete.assert_awaited_once()
-    assert firebase(f"/Ticket Panels/{GUILD}/button/p1").get() is None
-    assert made.panel_id is None and made.message_id is None
-
-
-async def test_updating_a_panel_that_was_never_posted_is_refused(guild):
-    it = press(guild)
-    view = TicketPanelMainView(None, button_editor("Help"), it)
-    await view.update_posted(it)
-    assert said(it) == (
-        f"{module.NO} This panel hasn't been posted yet. Use **Post Panel** first."
-    )
-
-
-async def test_the_main_screen_has_the_same_buttons_as_before(guild):
-    it = press(guild)
-    view = TicketPanelMainView(None, button_editor("Help", panel_id="p1"), it)
-    assert [(item.label, item.row) for item in view.children] == [
-        ("Embed", None),
-        ("Media", None),
-        ("Fields", None),
-        ("Manage Buttons", None),
-        ("Save", 1),
-        ("Save As", 1),
-        ("Post Panel", 1),
-        ("Update Posted", 1),
-        ("Delete Panel", 1),
-    ]
-    dropdown = TicketPanelMainView(None, TicketPanelEditor(1, GUILD, "dropdown"), it)
-    assert [item.label for item in dropdown.children][3:5] == ["Manage Options", "Save"]
-
-
-async def test_saved_panels_are_listed_to_pick_from(guild, firebase):
-    firebase(f"/Ticket Panels/{GUILD}/button/p1").set(button_editor("A").to_dict())
-    view = PanelSelectView(None, "button")
-    await view.load_panels(GUILD)
-    select, create = view.children
-    assert select.placeholder == "Choose a panel"
-    assert [option.value for option in select.options] == ["p1"]
-    assert create.label == "Create New Panel"
-    empty = PanelSelectView(None, "dropdown")
-    await empty.load_panels(GUILD)
-    assert empty.children[0].disabled
-
-
-async def test_at_most_five_buttons(guild):
-    it = press(guild)
-    made = button_editor("A", "B", "C", "D", "E")
-    await typed(ButtonOptionModal(made), "F", "", "red", "", "").on_submit(it)
-    assert said(it) == f"{module.NO} A button panel can have at most 5 buttons."
-    assert len(made.buttons) == 5
 
 
 # Closing
@@ -934,77 +814,149 @@ def test_long_lists_are_cut_at_a_whole_line():
     assert shortened("short") == "short"
 
 
-async def settings(guild, it):
-    _, config = await module.server_config(guild.id)
-    return TicketSettingsView(None, it, config)
+async def settings(guild, it=None):
+    """Opens the settings panel; gives it."""
+    return await TicketPanel.open(it or press(guild))
+
+
+def lines(panel) -> list:
+    """Gives a panel's texts from top to bottom, a text per line."""
+    shown = [
+        item.content
+        for item in panel.walk_children()
+        if isinstance(item, discord.ui.TextDisplay)
+    ]
+    return [shown[0], *"\n".join(shown[1:]).split("\n")]
+
+
+def controls(panel) -> list:
+    """Gives a panel's buttons by label and selects by placeholder, from top to bottom."""
+    found = []
+    for item in panel.walk_children():
+        name = getattr(item, "label", None) or getattr(item, "placeholder", None)
+        found += [name] if name else []
+    return found
+
+
+async def push(guild, panel, label, **changes):
+    """Presses a button of the panel; gives the press."""
+    it = press(guild, **changes)
+    await pressing.use(panel, pressing.control(panel, label), it)
+    return it
+
+
+async def pick(guild, panel, placeholder, *chosen):
+    """Picks roles or channels by ID, or values, in a select of the panel; gives the press."""
+    it = press(guild)
+    select = pressing.control(panel, placeholder)
+    plain = isinstance(select, discord.ui.Select)
+    select._values = [one if plain else SimpleNamespace(id=one) for one in chosen]
+    await pressing.use(panel, select, it)
+    return it
+
+
+async def fill(guild, panel, label, *values):
+    """Opens a form of the panel and sends it with these values; gives the press it was sent with."""
+    opened = await push(guild, panel, label)
+    form = opened.response.send_modal.call_args.args[0]
+    sent = press(guild)
+    await pressing.typed(form, *values).on_submit(sent)
+    return sent
+
+
+def confirming(monkeypatch, guild, answer=True):
+    """Answers the panel's next confirm question; gives the question's mock and the press it was answered on."""
+    answered = press(guild) if answer else None
+    asked = AsyncMock(return_value=answered)
+    monkeypatch.setattr(panels, "confirm", asked)
+    return asked, answered
+
+
+ON = f"## 🎫 Tickets\n{module.YES} **On**"
+OFF = f"## 🎫 Tickets\n{module.NO} **Off**"
+TABS = ["Settings", "Role Access", "Blacklist", "Snippets"]
 
 
 async def test_the_settings_screen(guild, firebase):
     firebase(f"/Ticket Panels/{GUILD}/button/p1").set({"name": "A"})
-    it = press(guild)
-    view = await settings(guild, it)
-    await view.update_message()
-    sent = it.edit_original_response.call_args.kwargs
-    assert sent["embed"].fields[0].value == (
-        "-# - **Category:** Tickets\n-# - **Log Channel:** <#60>\n"
-        "-# - **Ping Role:** Not set\n-# - **Cooldown:** No cooldown"
-    )
-    assert "**Button Panels:** `1`" in sent["embed"].fields[1].value
-    assert [getattr(item, "label", item.custom_id) for item in view.children] == [
-        "category_select",
-        "log_select",
-        "role_select",
-        "Cooldown",
-        "Role Access",
-        "Blacklist",
-        "Snippets",
-        "Turn Off Tickets",
+    panel = await settings(guild)
+    assert lines(panel) == [
+        ON,
+        "Members open a ticket from a panel, and staff answer in a private channel.",
+        f"**Category:** <#{CATEGORY}>",
+        f"**Log Channel:** <#{LOG}>",
+        "**Ping Role:** Not set",
+        "**Cooldown:** No cooldown",
+        "### Overview",
+        "**Dropdown Panels:** `0`",
+        "**Button Panels:** `1`",
+        "**Access Roles:** `0`",
+        "**Blacklisted Members:** `0`",
+        f"*{module.PANEL_COMMANDS.format('`/ticket panels`')}*",
     ]
+    assert controls(panel) == [
+        "Turn Off",
+        "Select the ticket category",
+        "Select the log channel",
+        "Select a ping role (optional)",
+        "Change Cooldown",
+        *TABS,
+    ]
+    ids = [item.custom_id for item in panel.walk_children() if item.is_dispatchable()]
+    assert ids[1:4] == ["category_select", "log_select", "role_select"]
+    styles = [pressing.control(panel, tab).style for tab in TABS]
+    assert styles == [discord.ButtonStyle.primary] + [discord.ButtonStyle.secondary] * 3
 
 
 async def test_a_new_cooldown_is_saved_and_shown(guild, firebase):
-    it = press(guild)
-    view = await settings(guild, it)
-    await typed(CooldownModal(view), "1h30m").on_submit(it)
+    panel = await settings(guild)
+    await fill(guild, panel, "Change Cooldown", "1h30m")
     assert firebase("/Tickets/abc/Cooldown").get() == 5400
-    embed = it.response.edit_message.call_args.kwargs["embed"]
-    assert "**Cooldown:** 1h, 30m" in embed.fields[0].value
-    assert CooldownModal(view).children[0].default == "1h30m"
+    assert "**Cooldown:** 1h, 30m" in lines(panel)
+    opened = await push(guild, panel, "Change Cooldown")
+    form = opened.response.send_modal.call_args.args[0]
+    assert form.title == "Set Cooldown" and form.boxes[0].default == "1h30m"
+    assert form.children[0].description == module.COOLDOWN_HINT
 
 
 async def test_choosing_a_log_channel_saves_it(guild, firebase):
-    other = Channel(guild, 61, "logs2")
-    it = press(guild, data={"values": ["61"]})
-    view = await settings(guild, it)
-    await view.select_log_channel(it)
+    Channel(guild, 61, "logs2")
+    panel = await settings(guild)
+    await pick(guild, panel, "Select the log channel", 61)
     assert firebase("/Tickets/abc/Log Channel ID").get() == 61
-    assert view.selected_log_channel is other
+    assert "**Log Channel:** <#61>" in lines(panel)
+    shown = pressing.control(panel, "Select the log channel").default_values
+    assert [one.id for one in shown] == [61]
 
 
-async def test_disabling_clears_everything_and_offers_enable(guild, firebase):
+async def test_disabling_clears_everything_and_offers_enable(
+    guild, firebase, monkeypatch
+):
     for path in module.SERVER_PATHS:
         firebase(f"/{path}/{GUILD}/x").set("y")
-    it = press(guild)
-    view = await settings(guild, it)
-    await ConfirmDisableView(view).children[0].callback(it)
+    panel = await settings(guild)
+    _, answered = confirming(monkeypatch, guild)
+    await push(guild, panel, "Turn Off")
     assert firebase("/Tickets/abc").get() is None
     assert firebase("/Tickets/other").get()
     for path in module.SERVER_PATHS:
         assert firebase(f"/{path}/{GUILD}").get() is None
-    sent = it.response.edit_message.call_args.kwargs
-    assert [item.label for item in sent["view"].children] == ["Set Up Tickets"]
-    assert sent["embed"].description == (
-        "Tickets aren't set up in this server yet. Press **Set Up Tickets** to create"
-        " a ticket category and a log channel. You can change both later."
+    assert answered.edit_original_response.call_args.kwargs == {
+        "content": f"{module.YES} Tickets turned off.",
+        "view": None,
+    }
+    assert controls(panel) == ["Turn On"]
+    assert lines(panel)[0] == OFF and lines(panel)[-1] == (
+        "Press **Turn On** to create a ticket category and a log channel. You can"
+        " change both later."
     )
 
 
 async def test_enabling_makes_the_channels_and_the_record(firebase):
     guild = Guild(guild_id=77)
-    it = press(guild)
-    view = TicketSettingsView(None, it, None)
-    view.fill()
-    await view.children[0].callback(it)
+    panel = await settings(guild)
+    assert controls(panel) == ["Turn On"]
+    it = await push(guild, panel, "Turn On")
     it.response.defer.assert_awaited_once()
     key, config = await module.server_config(77)
     assert key and config["Server Name"] == "Teyvat" and config["Cooldown"] == 0
@@ -1012,26 +964,36 @@ async def test_enabling_makes_the_channels_and_the_record(firebase):
     assert category.name == "Tickets"
     assert category.permissions[77] == {"read_messages": False}
     assert guild.get_channel(config["Log Channel ID"]).name == "ticket-logs"
-    assert it.edit_original_response.call_args.kwargs["embed"].fields
+    assert lines(panel)[0] == ON and controls(panel)[-4:] == TABS
 
 
 async def test_blacklist_screen_adds_and_removes(guild, firebase):
     for user_id in range(100, 112):
         firebase(f"/Ticket Blacklist/{GUILD}/{user_id}").set(True)
+    panel = await settings(guild)
+    await push(guild, panel, "Blacklist")
+    assert lines(panel)[:3] == [
+        "## 🚫 Blacklist\nMembers on this list can't open tickets.",
+        "**Blacklisted Members:** `12`",
+        "- <@100> (100)",
+    ]
+    assert lines(panel)[-1] == "Plus 2 more" and len(lines(panel)) == 13
+    assert controls(panel) == [
+        "Select a member",
+        "Add Member",
+        "Remove Member",
+        *TABS,
+    ]
+    assert pressing.control(panel, "Blacklist").style == discord.ButtonStyle.primary
+    it = await push(guild, panel, "Add Member")
+    assert followed(it) == f"{module.NO} Select a member first."
     it = press(guild, data={"values": ["555"]})
-    view = BlacklistView(None, it, await settings(guild, it))
-    await view.show_blacklist(it)
-    embed = it.response.edit_message.call_args.kwargs["embed"]
-    assert embed.fields[0].value.split("\n")[0] == "- <@100> (100)"
-    assert embed.fields[1].value == "Plus 2 more"
-    block = labelled(view, "Blacklist Member")
-    await block.callback(it)
-    assert said(it) == f"{module.NO} Select a member first."
-    await view.select_user(it)
-    await block.callback(it)
+    await pressing.use(panel, pressing.control(panel, "Select a member"), it)
+    shown = pressing.control(panel, "Select a member").default_values
+    assert [one.id for one in shown] == [555]
+    await push(guild, panel, "Add Member")
     assert firebase(f"/Ticket Blacklist/{GUILD}/555").get() is True
-    unblock = labelled(view, "Unblacklist Member")
-    await unblock.callback(it)
+    await push(guild, panel, "Remove Member")
     assert firebase(f"/Ticket Blacklist/{GUILD}/555").get() is None
 
 
@@ -1042,62 +1004,76 @@ async def test_role_access_screen(guild):
         read_messages=role.id in guild.category.permissions
         and guild.category.permissions[role.id].get("read_messages")
     )
-    it = press(guild, data={"values": ["31"]})
-    view = RoleAccessView(None, it, await settings(guild, it))
-    await view.show_role_access(it)
-    embed = it.response.edit_message.call_args.kwargs["embed"]
-    assert embed.fields[0].value == "No roles yet"
-    grant = labelled(view, "Grant Access")
-    await grant.callback(it)
-    assert said(it) == f"{module.NO} Select a role first."
-    await view.select_role(it)
-    await grant.callback(it)
-    embed = it.response.edit_message.call_args.kwargs["embed"]
-    assert embed.fields[0].value == "- <@&31>"
+    panel = await settings(guild)
+    await push(guild, panel, "Role Access")
+    assert lines(panel) == [
+        "## 👥 Role Access\nRoles that can see and manage tickets.",
+        "**Access Roles:** `0`",
+        "No roles yet",
+    ]
+    assert controls(panel) == ["Select a role", "Add Access", "Remove Access", *TABS]
+    it = await push(guild, panel, "Add Access")
+    assert followed(it) == f"{module.NO} Select a role first."
+    await pick(guild, panel, "Select a role", 31)
+    await push(guild, panel, "Add Access")
+    assert guild.category.permissions[31] == {
+        "read_messages": True,
+        "send_messages": True,
+        "manage_messages": True,
+        "read_message_history": True,
+    }
+    assert lines(panel)[1:] == ["**Access Roles:** `1`", "- <@&31>"]
+    await push(guild, panel, "Remove Access")
+    assert lines(panel)[1:] == ["**Access Roles:** `0`", "No roles yet"]
 
 
-async def test_snippets_screen(guild, firebase):
-    it = press(guild)
-    view = SnippetsView(None, it, await settings(guild, it))
-    await view.show_snippets(it)
-    assert [item.label for item in view.children] == ["Add Snippet", "Back to Settings"]
-    await typed(SnippetModal(view), "hi", "Hello there").on_submit(it)
+async def test_snippets_screen(guild, firebase, monkeypatch):
+    panel = await settings(guild)
+    await push(guild, panel, "Snippets")
+    assert lines(panel) == [
+        "## 📝 Snippets\nPrewritten replies staff can send with `/ticket snippet`.",
+        "**Current Snippets:** `0/25`",
+        "No snippets yet",
+    ]
+    assert controls(panel) == ["Add Snippet", *TABS]
+    await fill(guild, panel, "Add Snippet", "hi", "Hello there")
     assert firebase(f"/Ticket Snippets/{GUILD}/hi").get() == "Hello there"
-    embed = it.response.edit_message.call_args.kwargs["embed"]
-    assert embed.fields[0].name == "Current Snippets (1/25)"
-    assert embed.fields[0].value == "- **hi**: Hello there"
-    await typed(SnippetModal(view), "a/b", "x").on_submit(it)
-    assert said(it) == (
+    assert lines(panel)[1:] == ["**Current Snippets:** `1/25`", "- **hi**: Hello there"]
+    assert controls(panel)[:4] == [
+        "Select a snippet to edit or remove",
+        "Add Snippet",
+        "Edit Snippet",
+        "Remove Snippet",
+    ]
+    it = await fill(guild, panel, "Add Snippet", "a/b", "x")
+    assert followed(it) == (
         f"{module.NO} That alias has a character I can't save. Use letters, numbers,"
         " spaces, - and _."
     )
     assert firebase(f"/Ticket Snippets/{GUILD}").get() == {"hi": "Hello there"}
-    await typed(SnippetModal(view, "hi", "Hello there", True), "hey", "Yo").on_submit(
-        it
-    )
+    await pick(guild, panel, "Select a snippet to edit or remove", "hi")
+    opened = await push(guild, panel, "Edit Snippet")
+    form = opened.response.send_modal.call_args.args[0]
+    assert form.title == "Edit Snippet"
+    assert [box.default for box in form.boxes] == ["hi", "Hello there"]
+    await fill(guild, panel, "Edit Snippet", "hey", "Yo")
     assert firebase(f"/Ticket Snippets/{GUILD}").get() == {"hey": "Yo"}
-    view.selected_snippet = "hey"
-    remove = labelled(view, "Remove Snippet")
-    await remove.callback(it)
-    asked = it.response.edit_message.call_args.kwargs
-    assert asked["embed"].title == "⚠️ Remove This Snippet?"
-    assert asked["embed"].description == (
-        "The snippet **hey** and its text will be deleted."
-    )
-    assert [item.label for item in asked["view"].children] == [
+    await pick(guild, panel, "Select a snippet to edit or remove", "hey")
+    asked, answered = confirming(monkeypatch, guild, False)
+    await push(guild, panel, "Remove Snippet")
+    assert asked.call_args.args[1:] == (
+        "The snippet **hey** and its text will be removed.",
         "Remove Snippet",
-        "Cancel",
-    ]
+    )
     assert firebase(f"/Ticket Snippets/{GUILD}").get() == {"hey": "Yo"}
-    await asked["view"].children[1].callback(it)
-    shown = it.response.edit_message.call_args.kwargs
-    assert shown["embed"].title == "📝 Snippets" and shown["view"] is view
-    assert firebase(f"/Ticket Snippets/{GUILD}").get() == {"hey": "Yo"}
-    await asked["view"].children[0].callback(it)
+    asked, answered = confirming(monkeypatch, guild)
+    await push(guild, panel, "Remove Snippet")
     assert firebase(f"/Ticket Snippets/{GUILD}").get() is None
-    assert view.selected_snippet is None
-    shown = it.response.edit_message.call_args.kwargs
-    assert shown["embed"].fields[0].value == "No snippets yet"
+    assert answered.edit_original_response.call_args.kwargs == {
+        "content": f"{module.YES} Snippet **hey** removed.",
+        "view": None,
+    }
+    assert lines(panel)[-1] == "No snippets yet"
 
 
 async def test_setup_registers_the_cog_and_extra_buttons():
@@ -1187,39 +1163,36 @@ async def test_an_old_single_button_panel_keeps_its_title_and_instructions(
 
 
 async def test_a_stale_settings_screen_writes_nothing(guild, firebase):
-    it = press(guild, data={"values": ["61"]})
     Channel(guild, 61, "logs2")
-    view = await settings(guild, it)
+    panel = await settings(guild)
     firebase("/Tickets/abc").delete()
-    await view.select_log_channel(it)
+    await pick(guild, panel, "Select the log channel", 61)
     assert firebase("/Tickets").get() == {"other": {"Server ID": 999, "Category ID": 1}}
-    shown = it.response.edit_message.call_args.kwargs
-    assert [item.label for item in shown["view"].children] == ["Set Up Tickets"]
+    assert controls(panel) == ["Turn On"]
 
 
 async def test_a_setting_follows_the_record_to_its_new_key(guild, firebase):
-    it = press(guild, data={"values": ["61"]})
     Channel(guild, 61, "logs2")
-    view = await settings(guild, it)
+    panel = await settings(guild)
     record = firebase("/Tickets/abc").get()
     firebase("/Tickets/abc").delete()
     firebase("/Tickets/new").set(record)
-    await view.select_log_channel(it)
+    await pick(guild, panel, "Select the log channel", 61)
     assert firebase("/Tickets/abc").get() is None
     assert firebase("/Tickets/new").get() == {**record, "Log Channel ID": 61}
 
 
-async def test_a_stale_disable_removes_the_live_record(guild, firebase):
-    it = press(guild)
-    view = await settings(guild, it)
+async def test_a_stale_disable_removes_the_live_record(guild, firebase, monkeypatch):
+    panel = await settings(guild)
     record = firebase("/Tickets/abc").get()
     firebase("/Tickets/abc").delete()
     firebase("/Tickets/new").set(record)
-    await ConfirmDisableView(view).children[0].callback(it)
+    confirming(monkeypatch, guild)
+    await push(guild, panel, "Turn Off")
     assert firebase("/Tickets").get() == {"other": {"Server ID": 999, "Category ID": 1}}
 
 
-async def test_disabling_leaves_other_servers_alone(guild, firebase):
+async def test_disabling_leaves_other_servers_alone(guild, firebase, monkeypatch):
     paths = (
         "Ticket Panels",
         "Ticket Blacklist",
@@ -1233,8 +1206,8 @@ async def test_disabling_leaves_other_servers_alone(guild, firebase):
     firebase("/Ticket Closing Messages/55").set("Bye")
     firebase(f"/Ticket Closing Messages/{GUILD}").set("Bye")
     assert module.SERVER_PATHS == paths
-    it = press(guild)
-    await ConfirmDisableView(await settings(guild, it)).children[0].callback(it)
+    confirming(monkeypatch, guild)
+    await push(guild, await settings(guild), "Turn Off")
     for path in paths:
         assert firebase(f"/{path}").get() == {"999": {"x": "y"}}
     assert firebase("/Ticket Closing Messages/55").get() == "Bye"
@@ -1242,52 +1215,13 @@ async def test_disabling_leaves_other_servers_alone(guild, firebase):
 
 
 async def test_enabling_twice_keeps_one_record(guild, firebase):
-    it = press(guild)
-    view = TicketSettingsView(None, it, None)
-    view.fill()
-    await view.children[0].callback(it)
+    record = firebase("/Tickets/abc").get()
+    firebase("/Tickets/abc").delete()
+    panel = await settings(guild)
+    firebase("/Tickets/abc").set(record)
+    await push(guild, panel, "Turn On")
     assert set(firebase("/Tickets").get()) == {"abc", "other"}
-    assert guild.category.channels == []
-
-
-async def test_posting_a_saved_panel_keeps_its_other_fields(guild, firebase):
-    made = button_editor("Help", panel_id="p1")
-    saved = {**made.to_dict(), "name": "Renamed since"}
-    firebase(f"/Ticket Panels/{GUILD}/button/p1").set(saved)
-    firebase(f"/Ticket Panels/{GUILD}/button/p2").set({"name": "Sibling"})
-    it = press(guild)
-    view = PostPanelView(None, made, it)
-    view.selected_channel = guild.log
-    await view.post_panel(it)
-    message = guild.log.sent[0].message
-    assert firebase(f"/Ticket Panels/{GUILD}/button/p1").get() == {
-        **saved,
-        "message_id": message.id,
-        "channel_id": LOG,
-    }
-    assert firebase(f"/Ticket Panels/{GUILD}/button/p2").get() == {"name": "Sibling"}
-
-
-async def test_posting_a_panel_deleted_meanwhile_does_not_bring_it_back(
-    guild, firebase
-):
-    it = press(guild)
-    view = PostPanelView(None, button_editor("Help", panel_id="gone"), it)
-    view.selected_channel = guild.log
-    await view.post_panel(it)
-    assert firebase(f"/Ticket Panels/{GUILD}").get() is None
-
-
-async def test_deleting_a_panel_keeps_its_siblings(guild, firebase, monkeypatch):
-    agree(monkeypatch, guild)
-    made = button_editor("Help", panel_id="p1")
-    firebase(f"/Ticket Panels/{GUILD}/button/p1").set(made.to_dict())
-    firebase(f"/Ticket Panels/{GUILD}/button/p2").set({"name": "Sibling"})
-    it = press(guild)
-    await TicketPanelMainView(None, made, it).delete_panel(it)
-    assert firebase(f"/Ticket Panels/{GUILD}/button").get() == {
-        "p2": {"name": "Sibling"}
-    }
+    assert guild.category.channels == [] and lines(panel)[0] == ON
 
 
 async def test_two_confirmations_close_the_ticket_once(guild):
@@ -1297,7 +1231,7 @@ async def test_two_confirmations_close_the_ticket_once(guild):
     await asyncio.gather(*map(module.perform_ticket_close, presses))
     assert len(guild.log.sent) == 1
     assert channel.topic.count(module.CLOSED_MARK) == 1
-    assert module.closing == set()
+    assert guild.client.tickets_closing == set()
 
 
 async def test_firebase_and_the_ai_are_called_off_the_event_loop(guild, monkeypatch):
@@ -1317,44 +1251,12 @@ async def test_firebase_and_the_ai_are_called_off_the_event_loop(guild, monkeypa
     assert len(threads) == 4 and threading.get_ident() not in threads
 
 
-async def test_saving_a_panel_writes_only_that_panel(guild, firebase):
-    firebase(f"/Ticket Panels/{GUILD}/button/p2").set({"name": "Sibling"})
-    made = button_editor("Help", panel_id="p1")
-    it = press(guild)
-    await typed(module.SaveModal(made), "Front desk").on_submit(it)
-    saved = firebase(f"/Ticket Panels/{GUILD}/button").get()
-    assert saved["p2"] == {"name": "Sibling"}
-    assert saved["p1"]["name"] == "Front desk" and saved["p1"]["type"] == "button"
-    assert [button["label"] for button in saved["p1"]["buttons"]] == ["Help"]
-    assert set(saved) == {"p1", "p2"}
-
-
-async def test_save_as_makes_a_new_panel_up_to_the_limit(guild, firebase):
-    made = button_editor("Help", panel_id="p1")
-    firebase(f"/Ticket Panels/{GUILD}/button/p1").set(made.to_dict())
-    it = press(guild)
-    await typed(module.SaveModal(made, is_save_as=True), "Copy").on_submit(it)
-    saved = firebase(f"/Ticket Panels/{GUILD}/button").get()
-    assert len(saved) == 2 and made.panel_id != "p1"
-    assert saved[made.panel_id]["name"] == "Copy"
-    for number in range(module.PANEL_LIMIT):
-        firebase(f"/Ticket Panels/{GUILD}/button/x{number}").set({"name": "x"})
-    await typed(module.SaveModal(made, is_save_as=True), "More").on_submit(it)
-    assert said(it) == (
-        f"{module.NO} This server already has 25 button panels. Delete one before"
-        " saving a new one."
-    )
-    assert len(firebase(f"/Ticket Panels/{GUILD}/button").get()) == 27
-
-
 async def test_old_records_with_missing_parts_still_work(guild, firebase):
     firebase("/Tickets/broken").set({"Log Channel ID": 61})
     firebase("/Tickets/abc/Cooldown").delete()
     firebase(f"/Ticket Panels/{GUILD}/button/p1").set(
         {"message_id": 4242, "buttons": [{"label": "Open"}]}
     )
-    made = module.TicketPanelEditor(AMY, GUILD, "button", "p1", {"name": "Old"})
-    assert made.to_embed() is not None and made.message_id is None
     click = press(guild, data={"custom_id": "create"})
     click.message.id = 4242
     click.message.embeds = [discord.Embed(title="Support", description="Press")]
@@ -1421,30 +1323,11 @@ async def test_delete_command_leaves_other_channels_alone(guild):
 
 async def test_enabling_redraws_through_the_button_press(firebase):
     guild = Guild(guild_id=77)
-    opened, pressed = press(guild), press(guild)
-    view = TicketSettingsView(None, opened, None)
-    view.fill()
-    await view.children[0].callback(pressed)
+    opened = press(guild)
+    panel = await settings(guild, opened)
+    pressed = await push(guild, panel, "Turn On")
     opened.edit_original_response.assert_not_called()
-    assert pressed.edit_original_response.call_args.kwargs["embed"].fields
-
-
-async def test_deleting_a_panel_whose_message_is_already_gone(
-    guild, firebase, monkeypatch
-):
-    _, answer = agree(monkeypatch, guild)
-    made = button_editor("Help", panel_id="p1")
-    made.message_id, made.channel_id = 4242, LOG
-    firebase(f"/Ticket Panels/{GUILD}/button/p1").set(made.to_dict())
-    gone = discord.NotFound(MagicMock(status=404), "unknown")
-    guild.log.fetch_message = AsyncMock(side_effect=gone)
-    it = press(guild)
-    await TicketPanelMainView(None, made, it).delete_panel(it)
-    assert (
-        edited(answer)
-        == f"{module.YES} Panel deleted. Its posted message was deleted too."
-    )
-    assert firebase(f"/Ticket Panels/{GUILD}/button/p1").get() is None
+    assert pressed.edit_original_response.call_args.kwargs["view"] is panel
 
 
 async def test_a_confirm_prompt_is_not_kept_by_the_bot(guild, firebase):
@@ -1469,7 +1352,7 @@ async def test_staff_cannot_create_one_members_ticket_twice_at_once(guild):
     assert len(guild.category.channels) == 1
     answers = sorted(followed(it) or "" for it in presses)
     assert answers[0] == f"{module.NO} <@{AMY}>'s ticket is already being created."
-    assert module.opening == set()
+    assert guild.client.tickets_opening == set()
 
 
 async def test_a_press_is_acknowledged_before_firebase_is_read(guild, monkeypatch):
@@ -1496,83 +1379,6 @@ def forbidden():
     return discord.Forbidden(MagicMock(status=403), "Missing Permissions")
 
 
-async def test_deleting_a_panel_asks_first_and_cancel_keeps_it(
-    guild, firebase, monkeypatch
-):
-    asked, _ = agree(monkeypatch, guild, answer=False)
-    made = button_editor("Help", panel_id="p1")
-    firebase(f"/Ticket Panels/{GUILD}/button/p1").set(made.to_dict())
-    it = press(guild)
-    await TicketPanelMainView(None, made, it).delete_panel(it)
-    assert asked.call_args.args[1:] == ("Delete this panel?", "Delete Panel")
-    assert firebase(f"/Ticket Panels/{GUILD}/button/p1").get()
-    assert made.panel_id == "p1"
-    it.edit_original_response.assert_not_called()
-
-
-async def test_a_panel_that_cannot_be_deleted_is_kept_and_explained(
-    guild, firebase, monkeypatch, caplog
-):
-    _, answer = agree(monkeypatch, guild)
-    made = button_editor("Help", panel_id="p1")
-    made.message_id, made.channel_id = 4242, LOG
-    firebase(f"/Ticket Panels/{GUILD}/button/p1").set(made.to_dict())
-    it = press(guild)
-    guild.log.fetch_message = AsyncMock(side_effect=forbidden())
-    await TicketPanelMainView(None, made, it).delete_panel(it)
-    assert edited(answer) == (
-        f"{module.NO} I don't have permission to delete the posted panel."
-    )
-    guild.log.fetch_message = AsyncMock(side_effect=RuntimeError("secret detail"))
-    await TicketPanelMainView(None, made, it).delete_panel(it)
-    assert edited(answer) == (
-        f"{module.NO} Something went wrong on our side. Please try again in a moment."
-    )
-    assert "secret detail" in caplog.text
-    assert firebase(f"/Ticket Panels/{GUILD}/button/p1").get()
-    assert made.panel_id == "p1"
-
-
-@pytest.mark.parametrize(
-    "error, answer",
-    [
-        (
-            discord.NotFound(MagicMock(status=404), "Unknown Message"),
-            "I couldn't find the posted panel. It may have been deleted; post it"
-            " again with **Post Panel**.",
-        ),
-        (forbidden(), "I don't have permission to edit the posted panel."),
-        (
-            RuntimeError("secret detail"),
-            "Something went wrong on our side. Please try again in a moment.",
-        ),
-    ],
-)
-async def test_a_posted_panel_that_cannot_be_updated_is_explained(guild, error, answer):
-    made = button_editor("Help")
-    made.message_id, made.channel_id = 4242, LOG
-    guild.log.fetch_message = AsyncMock(side_effect=error)
-    it = press(guild)
-    await TicketPanelMainView(None, made, it).update_posted(it)
-    assert said(it) == f"{module.NO} {answer}"
-
-
-async def test_a_panel_that_cannot_be_posted_is_explained(guild, caplog):
-    it = press(guild)
-    view = PostPanelView(None, button_editor("Help"), it)
-    view.selected_channel = guild.log
-    guild.log.send = AsyncMock(side_effect=forbidden())
-    await view.post_panel(it)
-    assert said(it) == f"{module.NO} I don't have permission to post in that channel."
-    guild.log.send = AsyncMock(side_effect=RuntimeError("secret detail"))
-    await view.post_panel(it)
-    assert "secret detail" not in said(it) and "secret detail" in caplog.text
-    empty = PostPanelView(None, TicketPanelEditor(STAFF, GUILD, "dropdown"), it)
-    empty.selected_channel = guild.log
-    await empty.post_panel(it)
-    assert said(it) == f"{module.NO} Add at least one option before posting this panel."
-
-
 async def test_a_failed_command_is_explained_without_its_error(guild, caplog):
     cog, checks = Ticket(MagicMock()), discord.app_commands
     it = press(guild)
@@ -1593,50 +1399,82 @@ async def test_a_failed_command_is_explained_without_its_error(guild, caplog):
     assert "secret detail" in caplog.text
 
 
-async def test_settings_pickers_explain_a_missing_choice(guild):
-    it = press(guild, data={"values": ["999"]})
-    view = await settings(guild, it)
-    for pick, what in (
-        (view.select_category, "category"),
-        (view.select_log_channel, "channel"),
-        (view.select_ping_role, "role"),
+async def test_settings_pickers_explain_a_missing_choice(guild, firebase):
+    panel = await settings(guild)
+    before = firebase("/Tickets/abc").get()
+    for placeholder, what in (
+        ("Select the ticket category", "category"),
+        ("Select the log channel", "channel"),
+        ("Select a ping role (optional)", "role"),
     ):
-        await pick(it)
-        assert said(it) == f"{module.NO} I couldn't find that {what}. Pick another one."
+        it = await pick(guild, panel, placeholder, 999)
+        assert followed(it) == (
+            f"{module.NO} I couldn't find that {what}. Pick another one."
+        )
+    assert firebase("/Tickets/abc").get() == before
 
 
-async def test_turning_tickets_off_names_what_is_deleted(guild):
-    it = press(guild)
-    view = await settings(guild, it)
-    view.fill()
-    await labelled(view, "Turn Off Tickets").callback(it)
-    asked = it.response.edit_message.call_args.kwargs
-    assert asked["embed"].title == "⚠️ Turn Off Tickets?"
-    assert asked["embed"].description == (
+async def test_turning_tickets_off_names_what_is_deleted(guild, firebase, monkeypatch):
+    panel = await settings(guild)
+    asked, _ = confirming(monkeypatch, guild, False)
+    await push(guild, panel, "Turn Off")
+    assert asked.call_args.args[1:] == (
         "This deletes this server's ticket settings, saved panels, snippets, blacklist"
         " and cooldowns. Posted panels stop working and existing ticket channels stay"
-        " until you delete them.\n\n**This cannot be undone.**"
+        " until you delete them.\n\n**This cannot be undone.**",
+        "Turn Off",
     )
-    assert [item.label for item in asked["view"].children] == [
-        "Turn Off Tickets",
-        "Cancel",
-    ]
+    assert firebase("/Tickets/abc").get() and lines(panel)[0] == ON
 
 
 async def test_snippet_limits_and_empty_boxes_are_explained(guild, firebase):
-    it = press(guild)
-    view = SnippetsView(None, it, await settings(guild, it))
-    await typed(SnippetModal(view), " ", "x").on_submit(it)
-    assert said(it) == f"{module.NO} Enter both an alias and a response."
+    panel = await settings(guild)
+    await push(guild, panel, "Snippets")
+    it = await fill(guild, panel, "Add Snippet", " ", "x")
+    assert followed(it) == f"{module.NO} Enter both an alias and a response."
     for number in range(25):
         firebase(f"/Ticket Snippets/{GUILD}/s{number}").set("text")
-    await view.show_snippets(it)
-    await labelled(view, "Add Snippet").callback(it)
+    await push(guild, panel, "Snippets")
+    it = await push(guild, panel, "Add Snippet")
     assert said(it) == (
         f"{module.NO} A server can have at most 25 snippets. Remove one first."
     )
-    await labelled(view, "Edit Snippet").callback(it)
+    it = await push(guild, panel, "Edit Snippet")
     assert said(it) == f"{module.NO} Select a snippet first."
+    it = await push(guild, panel, "Remove Snippet")
+    assert followed(it) == f"{module.NO} Select a snippet first."
+
+
+async def test_every_settings_page_fits_one_message_with_the_longest_real_data(
+    guild, firebase
+):
+    for number in range(40):
+        role = SimpleNamespace(id=10**18 + number, mention=f"<@&{10**18 + number}>")
+        guild.roles.append(role)
+        firebase(f"/Ticket Blacklist/{GUILD}/{10**18 + number}").set(True)
+    guild.category.permissions_for = lambda role: SimpleNamespace(read_messages=True)
+    for number in range(25):
+        firebase(f"/Ticket Snippets/{GUILD}/{'a' * 48}{number:02}").set("*" * 2000)
+    firebase("/Tickets/abc/Cooldown").set(93784)
+    panel = await settings(guild)
+    sizes = {}
+    for tab in TABS:
+        await push(guild, panel, tab)
+        panel.expired = True
+        panel.draw()
+        parts = list(panel.walk_children())
+        text = sum(
+            len(one.content) for one in parts if isinstance(one, discord.ui.TextDisplay)
+        )
+        sizes[tab] = (len(parts), text)
+        assert all(one.disabled for one in parts if hasattr(one, "disabled"))
+        panel.expired = False
+    assert sizes == {
+        "Settings": (24, 523),
+        "Role Access": (17, 1161),
+        "Blacklist": (17, 633),
+        "Snippets": (18, 1178),
+    }
 
 
 async def test_a_ticket_made_by_staff_is_logged_with_its_owners_avatar(guild):
@@ -1647,3 +1485,170 @@ async def test_a_ticket_made_by_staff_is_logged_with_its_owners_avatar(guild):
     await Ticket.ticket_create.callback(None, it, amy)
     author = guild.log.sent[0].embed.author
     assert (author.name, author.icon_url) == ("amy", "https://cdn.example/amy.png")
+
+
+# The panel builder change
+
+
+def second_copy():
+    """The tickets file loaded once more, as a bot does that imports it and also loads it as an extension."""
+    spec = importlib.util.find_spec("shared.Tickets.tickets")
+    copy = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(copy)
+    return copy
+
+
+async def test_two_copies_of_the_file_open_one_ticket_between_them(guild):
+    copy = second_copy()
+    assert copy.create_ticket is not create_ticket
+    make = guild.create_text_channel
+
+    async def slow(name, category=None):
+        await asyncio.sleep(0.05)
+        return await make(name, category=category)
+
+    guild.create_text_channel = slow
+    first, second = press(guild), press(guild)
+    await asyncio.gather(
+        create_ticket(first, topic="Help"), copy.create_ticket(second, topic="Help")
+    )
+    assert len(guild.category.channels) == 1
+    answers = sorted([followed(first), followed(second)])
+    assert answers[0] == f"{module.NO} Your ticket is already being created."
+    assert guild.client.tickets_opening == set()
+
+
+async def test_two_copies_of_the_file_close_a_ticket_once_between_them(
+    guild, monkeypatch
+):
+    copy = second_copy()
+    monkeypatch.setattr(copy, "ask_groq", lambda prompt: "A short summary.")
+    channel = ticket(guild)
+    staff = member(STAFF, "staff")
+    presses = [press(guild, user=staff, channel=channel) for _ in range(2)]
+    await asyncio.gather(
+        module.perform_ticket_close(presses[0]), copy.perform_ticket_close(presses[1])
+    )
+    assert len(guild.log.sent) == 1
+    assert channel.topic.count(module.CLOSED_MARK) == 1
+
+
+async def test_a_ticket_opens_with_an_opening_message_too_long_for_its_embed(guild):
+    long = "x" * 4000
+    await create_ticket(press(guild), topic="Help", custom_opening_message=long)
+    shown = guild.category.channels[0].sent[0].embed.description
+    assert shown == f"> {'x' * 3900}\n\n{CLOSE_HINT}"
+    assert len(shown) <= 4096
+
+
+async def test_a_ticket_closes_with_a_closing_message_too_long_for_a_field(guild):
+    channel = ticket(guild)
+    it = press(guild, user=member(STAFF, "staff"), channel=channel)
+    await perform_ticket_close(it, "y" * 3000)
+    closed = next(s for s in channel.sent if s.embed.title == "Ticket Closed")
+    assert closed.embed.fields[0].value == "y" * 1021 + "..."
+    assert channel.topic.startswith(module.CLOSED_MARK)
+    owner = await it.client.fetch_user(AMY)
+    assert owner.send.call_args.kwargs["embed"].description.endswith("y" * 3000)
+
+
+async def test_the_settings_screen_names_the_one_builder_command(guild):
+    panel = await settings(guild)
+    assert lines(panel)[-1] == (
+        "*Create, edit and post ticket panels with `/ticket panels`. Need help? Join"
+        " the [support server](https://discord.gg/BXkc8CC4uJ).*"
+    )
+
+
+def with_commands(guild, *found):
+    """Lets the bot ask Discord for its own commands, and gives the stand-in that counts the asking."""
+    found = [SimpleNamespace(name=name, id=number) for name, number in found]
+    guild.client.tree.fetch_commands = AsyncMock(return_value=found)
+    return guild.client.tree.fetch_commands
+
+
+async def test_commands_are_mentioned_with_the_running_bots_own_id(guild):
+    asked = with_commands(guild, ("mora", 5), ("ticket", 4242))
+    await create_ticket(press(guild), topic="Help")
+    first = guild.category.channels[0].sent[0]
+    assert first.embed.description == (
+        "Type your message in this channel.\nYou can use </ticket close:4242> or"
+        " click the red button below to close this ticket."
+    )
+    panel = await settings(guild)
+    assert lines(panel)[-1].startswith(
+        "*Create, edit and post ticket panels with </ticket panels:4242>."
+    )
+    await push(guild, panel, "Snippets")
+    assert "\nPrewritten replies staff can send with </ticket snippet:4242>." in (
+        lines(panel)[0]
+    )
+    assert asked.await_count == 1
+
+
+@pytest.mark.parametrize(
+    "found", [[], RuntimeError("down"), discord.DiscordException()]
+)
+async def test_a_command_that_cannot_be_looked_up_is_named_in_plain_text(guild, found):
+    asked = with_commands(guild)
+    asked.side_effect = found if isinstance(found, Exception) else None
+    for _ in range(3):
+        assert await module.mention(guild.client, "close") == "`/ticket close`"
+    assert asked.await_count == 1
+
+
+async def test_a_use_of_the_command_teaches_its_id_without_asking_discord(guild):
+    asked = with_commands(guild, ("ticket", 4242))
+    it = press(guild)
+    it.data = {"id": "99", "name": "ticket", "type": 1}
+    assert await module.Ticket(guild.client).interaction_check(it) is True
+    assert await module.mention(guild.client, "panels") == "</ticket panels:99>"
+    it.data = {"custom_id": "create", "component_type": 2}
+    module.remember_command(it)
+    assert await module.mention(guild.client, "close") == "</ticket close:99>"
+    assert asked.await_count == 0
+
+
+async def test_the_access_buttons_carry_no_outcome_icons(guild):
+    panel = await settings(guild)
+    await push(guild, panel, "Role Access")
+    found = {
+        one.label: (one.emoji, one.style)
+        for one in panel.walk_children()
+        if isinstance(one, discord.ui.Button)
+    }
+    assert found["Add Access"] == (None, discord.ButtonStyle.success)
+    assert found["Remove Access"] == (None, discord.ButtonStyle.danger)
+
+
+async def test_a_deleted_category_is_named_with_the_command_that_fixes_it(guild):
+    del guild.channels[CATEGORY]
+    it = press(guild)
+    await create_ticket(it, topic="Billing")
+    assert followed(it) == module.NO_CATEGORY
+    assert "/ticket settings" in module.NO_CATEGORY
+    assert it.followup.send.call_args.kwargs == {"ephemeral": True}
+
+
+async def test_a_ticket_still_opens_when_the_log_channel_is_gone(guild):
+    del guild.channels[LOG]
+    it = press(guild)
+    await create_ticket(it, topic="Billing")
+    channel = guild.category.channels[0]
+    assert isinstance(channel.sent[0].view, CloseTicketButton)
+    assert followed(it) == f"{module.YES} Ticket created at <#{channel.id}>."
+
+
+async def test_a_close_that_fails_says_the_ticket_is_still_open(guild, monkeypatch):
+    async def broken(interaction, user):
+        raise RuntimeError("no transcript")
+
+    monkeypatch.setattr(module, "get_transcript", broken)
+    channel = ticket(guild)
+    it = press(guild, user=member(STAFF, "staff"), channel=channel)
+    with pytest.raises(RuntimeError):
+        await module.close_ticket(it)
+    farewell = channel.sent[-1].message
+    shown = farewell.edit.call_args.kwargs["embed"]
+    assert (shown.title, shown.description) == ("Ticket Not Closed", module.NOT_CLOSED)
+    farewell.delete.assert_not_awaited()

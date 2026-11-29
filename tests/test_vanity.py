@@ -9,7 +9,7 @@ from discord.ui import ChannelSelect, RoleSelect, TextDisplay
 from commands.Vanity import vanityCommands, vanityEvent
 from commands.Vanity import vanityStore as store
 from shared.Utility import panels
-from tests.pressing import AMY, control, press, typed, use
+from tests.pressing import AMY, control, entries, notes, press, typed, use
 from utils.replies import NO, NOT_YOURS, WENT_WRONG, YES
 
 GUILD, ROLE, LOG_CHANNEL, THANKS_CHANNEL, USER = 111, 222, 333, 444, 5
@@ -106,7 +106,9 @@ async def test_adding_the_link_gives_the_role_and_logs(env):
     after = member(env.guild, "join gg/traveler now")
     await update(env, {}, after)
     after.add_roles.assert_awaited_once_with(env.guild.role)
-    text = f"🟢 <@{USER}> added the vanity link to their status."
+    text = (
+        f"<:yes:1036811164891480194> <@{USER}> added the vanity link to their status."
+    )
     assert said(env.guild.log) == (None, text, "Role added")
     assert said(env.bot.master)[1:] == (text, "Role added")
     master = env.bot.master.send.call_args.kwargs["embed"]
@@ -118,7 +120,7 @@ async def test_coming_back_online_with_the_link(env):
     after = member(env.guild, "gg/traveler")
     await update(env, {"status": "offline"}, after)
     after.add_roles.assert_awaited_once()
-    text = f"⚪ <@{USER}> came back online."
+    text = f"<:yes:1036811164891480194> <@{USER}> came back online."
     assert said(env.guild.log) == (None, text, "Role added")
 
 
@@ -140,7 +142,7 @@ async def test_removing_the_link_takes_the_role(env):
     after = member(env.guild, "", has_role=True)
     await update(env, {"status_text": "gg/traveler"}, after)
     after.remove_roles.assert_awaited_once_with(env.guild.role)
-    text = f"🔴 <@{USER}> removed the vanity link from their status."
+    text = f"<:no:1036810470860013639> <@{USER}> removed the vanity link from their status."
     assert said(env.guild.log) == (None, text, "Role removed")
 
 
@@ -150,7 +152,7 @@ async def test_going_offline_keeps_the_role(env):
     after.remove_roles.assert_not_awaited()
     assert said(env.guild.log) == (
         None,
-        f"🟡 <@{USER}> went offline.",
+        f"💤 <@{USER}> went offline.",
         "Role kept",
     )
 
@@ -369,10 +371,8 @@ BOT_TOP, AMY_TOP = 10, 5
 HIGH, MANAGED, OTHER, CLOSED, OWNER = 223, 224, 225, 445, 99
 LINK = "discord.gg/traveler"
 INTRO = "Members who put your server's invite link in their status get a role."
-SAVED_INTRO = (
-    f"{INTRO}\nThis server's settings are saved, but vanity roles are turned off."
-    " Press **Turn On** to start giving the role."
-)
+OFF, ON = f"## 🔗 Vanity Roles\n{NO} **Off**", f"## 🔗 Vanity Roles\n{YES} **On**"
+UNWRITTEN = "Members are not thanked until you write the message."
 DELETES = (
     "This deletes the link, role and log channel settings and the thank-you"
     " message. Members keep the roles they already have."
@@ -479,7 +479,9 @@ async def open_panel(env):
 
 
 def texts(panel):
-    return [i.content for i in panel.walk_children() if isinstance(i, TextDisplay)]
+    """Gives what the panel does, its title with On or Off, then a text per line of its settings."""
+    head, intro, *lines = entries(panel)
+    return [intro, head, *lines]
 
 
 def labels(panel):
@@ -589,22 +591,22 @@ async def test_panel_of_a_server_that_was_never_set_up(server):
     await wipe(server)
     panel, _ = await open_panel(server)
     assert texts(panel) == [
-        f"## Vanity Roles\n{INTRO}",
-        "**Status**\nTurned off",
-        "**Invite Link**\nNot set",
-        "**Role**\nNot set",
-        "**Log Channel**\nNot set",
-        "**Thank-You Channel**\nNot set",
-        "**Thank-You by DM**\nOff",
-        "**Thank-You Message**\nNot written yet.",
+        INTRO,
+        OFF,
+        "**Invite Link:** Not set",
+        "**Role:** Not set",
+        "**Log Channel:** Not set",
+        "**Sent:** Not sent",
+        "**Channel:** Not set",
+        "**Message:** Not written yet",
     ]
     assert labels(panel) == [
         "Turn On",
         "Change Link",
-        "Select a role",
-        "Select a channel",
-        "Select a channel",
+        "Select the role",
+        "Select a log channel",
         "Send by DM",
+        "Select a thank-you channel",
         "Edit Message",
     ]
     assert defaults(panel) == [[], [], []]
@@ -625,16 +627,16 @@ async def test_panel_of_a_server_that_is_on(server):
     await store.set_message(server.pool, GUILD, *WRITTEN)
     panel, _ = await open_panel(server)
     assert texts(panel) == [
-        f"## Vanity Roles\n{INTRO}",
-        "**Status**\nTurned on",
-        f"**Invite Link**\n`{LINK}`\nI look for `gg/traveler` in a member's status.",
-        "**Role**\n<@&222>",
-        "**Log Channel**\n<#333>",
-        "**Thank-You Channel**\n<#444>",
-        "**Thank-You by DM**\nOff",
-        "**Thank-You Message**\nOpens with a preview.",
+        INTRO,
+        ON,
+        f"**Invite Link:** `{LINK}`, found as `gg/traveler` in a member's status",
+        "**Role:** <@&222>",
+        "**Log Channel:** <#333>",
+        "**Sent:** In <#444>",
+        "**Channel:** <#444>",
+        "**Message:** Written",
     ]
-    assert labels(panel)[0] == "Turn Off" and "Delete Settings" not in labels(panel)
+    assert labels(panel)[0] == "Turn Off" and "Remove Settings" not in labels(panel)
     assert defaults(panel) == [[ROLE], [LOG_CHANNEL], [THANKS_CHANNEL]]
 
 
@@ -649,25 +651,25 @@ async def test_configured_server_that_was_never_turned_on_opens_off_with_its_val
     before = await rows(server)
     panel, _ = await open_panel(server)
     assert texts(panel) == [
-        f"## Vanity Roles\n{SAVED_INTRO}",
-        "**Status**\nTurned off",
-        f"**Invite Link**\n`{LINK}`\nI look for `gg/traveler` in a member's status.",
-        "**Role**\n<@&222>",
-        "**Log Channel**\n<#333>",
-        "**Thank-You Channel**\nNot used, thank-yous go by DM.",
-        "**Thank-You by DM**\nOn",
-        "**Thank-You Message**\nOpens with a preview.",
-        "**Saved Settings**\nKept while vanity roles are turned off.",
+        INTRO,
+        OFF,
+        f"**Invite Link:** `{LINK}`, found as `gg/traveler` in a member's status",
+        "**Role:** <@&222>",
+        "**Log Channel:** <#333>",
+        "**Sent:** By DM",
+        "**Channel:** Not used, thank-yous go by DM",
+        "**Message:** Written",
+        "Kept while vanity roles are turned off.",
     ]
     assert labels(panel) == [
         "Turn On",
         "Change Link",
-        "Select a role",
-        "Select a channel",
-        "Select a channel",
-        "Stop DMs",
+        "Select the role",
+        "Select a log channel",
+        "Send in Channel",
+        "Select a thank-you channel",
         "Edit Message",
-        "Delete Settings",
+        "Remove Settings",
     ]
     assert defaults(panel) == [[ROLE], [LOG_CHANNEL], []]
     assert await rows(server) == before
@@ -687,13 +689,13 @@ async def test_turn_on_does_what_enable_and_migrate_did(server):
     await rounds()
     assert await rows(server) == {**before, "vanity_enabled": [(GUILD,)]}
     assert GUILD in server.cog.watched
-    assert texts(panel)[:2] == [f"## Vanity Roles\n{INTRO}", "**Status**\nTurned on"]
+    assert texts(panel)[:2] == [INTRO, ON]
     assert labels(panel)[0] == "Turn Off"
     sends = server.guild.log.send.await_args_list
     assert [call.kwargs["embed"].title for call in sends] == ["Vanity Role Log", None]
     assert sends[0].kwargs["embed"].description == INTRO_LOG
     assert sends[1].kwargs["embed"].description == (
-        f"🟢 <@{USER}> already had the vanity link in their status."
+        f"<:yes:1036811164891480194> <@{USER}> already had the vanity link in their status."
     )
     holder.add_roles.assert_awaited_once_with(server.guild.role)
     has_it.add_roles.assert_not_awaited()
@@ -744,7 +746,7 @@ async def test_turn_on_is_refused_until_link_role_and_log_channel_are_usable(
     it = await push(server, panel, "Turn On")
     assert refused(it) == f"{NO} Before I can turn vanity roles on, {problem}"
     assert await rows(server) == before and server.cog.watched == {}
-    assert texts(panel)[1] == "**Status**\nTurned off"
+    assert texts(panel)[1] == OFF
     server.guild.log.send.assert_not_awaited()
 
 
@@ -774,17 +776,15 @@ async def test_legacy_values_that_are_gone_or_unreadable_are_said(server):
     await store.set_thanks(server.pool, GUILD, 997, False)
     panel, _ = await open_panel(server)
     assert texts(panel)[2:7] == [
-        "**Invite Link**\n`bro`\nThis isn't an invite link I can look for. Change it.",
-        "**Role**\nThe saved role was deleted. Pick another one.",
-        "**Log Channel**\nThe saved channel was deleted. Pick another one.",
-        "**Thank-You Channel**\nThe saved channel was deleted. Pick another one.",
-        "**Thank-You by DM**\nOff",
+        "**Invite Link:** `bro` isn't an invite link I can look for. Change it.",
+        "**Role:** The saved role was deleted. Pick another one.",
+        "**Log Channel:** The saved channel was deleted. Pick another one.",
+        "**Sent:** Not sent",
+        "**Channel:** The saved channel was deleted. Pick another one.",
     ]
     assert defaults(panel) == [[], [], []]
-    assert texts(panel)[7] == (
-        "**Thank-You Message**\nNot written yet."
-        " Members are not thanked until you write one."
-    )
+    assert texts(panel)[7] == "**Message:** Not written yet"
+    assert notes(panel) == [UNWRITTEN]
 
 
 async def test_switch_left_on_without_settings_shows_off(server):
@@ -792,9 +792,9 @@ async def test_switch_left_on_without_settings_shows_off(server):
     await server.pool.execute("DELETE FROM vanity_roles")
     panel, _ = await open_panel(server)
     assert texts(panel)[:3] == [
-        f"## Vanity Roles\n{INTRO}",
-        "**Status**\nTurned off",
-        "**Invite Link**\nNot set",
+        INTRO,
+        OFF,
+        "**Invite Link:** Not set",
     ]
 
 
@@ -816,11 +816,11 @@ async def test_first_setup_is_saved_once_all_three_are_chosen_then_turned_on(ser
         "vanity_thanks": [],
     }
     assert texts(panel)[:5] == [
-        f"## Vanity Roles\n{INTRO}",
-        "**Status**\nTurned off",
-        f"**Invite Link**\n`{LINK}`\nI look for `gg/traveler` in a member's status.",
-        "**Role**\n<@&222>",
-        "**Log Channel**\nNot set",
+        INTRO,
+        OFF,
+        f"**Invite Link:** `{LINK}`, found as `gg/traveler` in a member's status",
+        "**Role:** <@&222>",
+        "**Log Channel:** Not set",
     ]
     it = await push(server, panel, "Send by DM")
     assert refused(it) == ROLES_FIRST
@@ -834,7 +834,7 @@ async def test_first_setup_is_saved_once_all_three_are_chosen_then_turned_on(ser
         "vanity_roles": [(GUILD, LINK, ROLE, LOG_CHANNEL)],
         "vanity_thanks": [],
     }
-    assert texts(panel)[0] == f"## Vanity Roles\n{SAVED_INTRO}"
+    assert texts(panel)[0] == INTRO
     server.guild.log.send.assert_not_awaited()
     await push(server, panel, "Turn On")
     assert await store.enabled(server.pool) == [GUILD]
@@ -855,7 +855,7 @@ async def test_setup_of_a_server_switched_on_without_settings_starts_at_once(ser
     assert server.cog.watched == {} and await store.roles(server.pool, GUILD) is None
     await pick(server, panel, 1, LOG_CHANNEL)
     await rounds()
-    assert GUILD in server.cog.watched and texts(panel)[1] == "**Status**\nTurned on"
+    assert GUILD in server.cog.watched and texts(panel)[1] == ON
     assert server.guild.log.send.await_count == 2
     holder.add_roles.assert_awaited_once_with(server.guild.role)
 
@@ -902,9 +902,9 @@ async def test_changing_the_link_role_and_log_channel_while_on_takes_effect_at_o
     assert new_log.await_args.kwargs["embed"].description == INTRO_LOG
     assert new_log.await_count == 1 and holder.add_roles.await_count == 2
     assert texts(panel)[2:5] == [
-        "**Invite Link**\n`discord.gg/fischl`\nI look for `gg/fischl` in a member's status.",
-        "**Role**\n<@&225>",
-        "**Log Channel**\n<#555>",
+        "**Invite Link:** `discord.gg/fischl`, found as `gg/fischl` in a member's status",
+        "**Role:** <@&225>",
+        "**Log Channel:** <#555>",
     ]
     assert defaults(panel)[:2] == [[OTHER], [555]]
     assert await store.enabled(server.pool) == [GUILD]
@@ -992,9 +992,9 @@ async def test_thank_you_channel_dm_and_off(server):
     await store.set_message(server.pool, GUILD, *WRITTEN)
     panel, _ = await open_panel(server)
     assert texts(panel)[5:8] == [
-        "**Thank-You Channel**\nNot set",
-        "**Thank-You by DM**\nOff",
-        "**Thank-You Message**\nOpens with a preview.",
+        "**Sent:** Not sent",
+        "**Channel:** Not set",
+        "**Message:** Written",
     ]
     await pick(server, panel, 2, THANKS_CHANNEL)
     assert tuple(await store.thanks(server.pool, GUILD)) == (
@@ -1003,7 +1003,7 @@ async def test_thank_you_channel_dm_and_off(server):
         False,
         *WRITTEN,
     )
-    assert texts(panel)[5] == "**Thank-You Channel**\n<#444>"
+    assert texts(panel)[5:7] == ["**Sent:** In <#444>", "**Channel:** <#444>"]
     assert defaults(panel)[2] == [THANKS_CHANNEL]
 
     await push(server, panel, "Send by DM")
@@ -1014,21 +1014,21 @@ async def test_thank_you_channel_dm_and_off(server):
         *WRITTEN,
     )
     assert texts(panel)[5:7] == [
-        "**Thank-You Channel**\nNot used, thank-yous go by DM.",
-        "**Thank-You by DM**\nOn",
+        "**Sent:** By DM",
+        "**Channel:** Not used, thank-yous go by DM",
     ]
     assert defaults(panel)[2] == []
 
     await pick(server, panel, 2, None)
     assert (await store.thanks(server.pool, GUILD))["dm"] is True
 
-    await push(server, panel, "Stop DMs")
+    await push(server, panel, "Send in Channel")
     assert await store.thanks(server.pool, GUILD) is None
     assert (await rows(server))["vanity_thanks"] == [(GUILD, None, None, *WRITTEN)]
     assert texts(panel)[5:8] == [
-        "**Thank-You Channel**\nNot set",
-        "**Thank-You by DM**\nOff",
-        "**Thank-You Message**\nOpens with a preview.",
+        "**Sent:** Not sent",
+        "**Channel:** Not set",
+        "**Message:** Written",
     ]
 
     await pick(server, panel, 2, THANKS_CHANNEL)
@@ -1046,10 +1046,8 @@ async def test_thank_you_set_from_the_panel_is_sent_by_the_listener(
     )
     panel, _ = await open_panel(server)
     await pick(server, panel, 2, THANKS_CHANNEL)
-    assert texts(panel)[7] == (
-        "**Thank-You Message**\nNot written yet."
-        " Members are not thanked until you write one."
-    )
+    assert texts(panel)[7] == "**Message:** Not written yet"
+    assert notes(panel) == [UNWRITTEN]
     await store.set_message(server.pool, GUILD, "hi {mention}", "", "", "", "")
     await update(server, {}, member(server.guild, "discord.gg/traveler"))
     assert said(server.guild.channels[THANKS_CHANNEL])[0] == f"hi <@{USER}>"
@@ -1169,7 +1167,7 @@ async def test_designer_save_round_trip(server, monkeypatch):
             "https://i.example/a.png",
         )
     ]
-    assert texts(panel)[7] == "**Thank-You Message**\nOpens with a preview."
+    assert texts(panel)[7] == "**Message:** Written"
 
     monkeypatch.setattr(
         vanityEvent, "embed_color", AsyncMock(return_value=discord.Color(1))
@@ -1200,9 +1198,9 @@ async def test_first_message_is_written_while_thanks_are_off_and_kept(server):
     assert saved[0][:4] == (GUILD, None, None, "Welcome {mention}")
     assert await store.thanks(server.pool, GUILD) is None
     assert texts(panel)[5:8] == [
-        "**Thank-You Channel**\nNot set",
-        "**Thank-You by DM**\nOff",
-        "**Thank-You Message**\nOpens with a preview.",
+        "**Sent:** Not sent",
+        "**Channel:** Not set",
+        "**Message:** Written",
     ]
     await push(server, panel, "Send by DM")
     assert tuple(await store.thanks(server.pool, GUILD))[1:4] == (
@@ -1243,9 +1241,9 @@ async def test_turn_off_asks_first_and_deletes_what_disable_deleted(server, aske
     )
     assert server.cog.watched == {}
     assert texts(panel)[:3] == [
-        f"## Vanity Roles\n{INTRO}",
-        "**Status**\nTurned off",
-        "**Invite Link**\nNot set",
+        INTRO,
+        OFF,
+        "**Invite Link:** Not set",
     ]
     after = member(server.guild, "discord.gg/traveler")
     await update(server, {}, after)
@@ -1258,7 +1256,7 @@ async def test_backing_out_of_turn_off_changes_nothing(server, asked):
     panel, _ = await open_panel(server)
     await push(server, panel, "Turn Off")
     assert await rows(server) == before and GUILD in server.cog.watched
-    assert texts(panel)[1] == "**Status**\nTurned on"
+    assert texts(panel)[1] == ON
 
 
 async def test_turn_off_that_fails_says_so_and_reads_the_settings_again(
@@ -1299,22 +1297,22 @@ async def test_saved_settings_of_a_server_that_is_off_can_be_deleted(
         await server.pool.execute("DELETE FROM vanity_thanks")
     await server.cog.load()
     panel, _ = await open_panel(server)
-    assert texts(panel)[0] == f"## Vanity Roles\n{SAVED_INTRO}"
-    it = await push(server, panel, "Delete Settings")
+    assert texts(panel)[0] == INTRO
+    it = await push(server, panel, "Remove Settings")
     asked.confirm.assert_awaited_once_with(
-        it, f"Delete the saved vanity role settings? {DELETES}", "Delete"
+        it, f"Remove the saved vanity role settings? {DELETES}", "Remove Settings"
     )
     asked.press.response.defer.assert_awaited_once_with()
     asked.press.edit_original_response.assert_awaited_once_with(
-        content=f"{YES} The saved vanity role settings were deleted.", view=None
+        content=f"{YES} The saved vanity role settings were removed.", view=None
     )
     assert await rows(server) == {
         "vanity_enabled": [],
         "vanity_roles": [],
         "vanity_thanks": [],
     }
-    assert "Delete Settings" not in labels(panel)
-    assert texts(panel)[0] == f"## Vanity Roles\n{INTRO}"
+    assert "Remove Settings" not in labels(panel)
+    assert texts(panel)[0] == INTRO
 
 
 async def test_deleting_saved_settings_can_be_backed_out_of_or_fail(
@@ -1324,11 +1322,11 @@ async def test_deleting_saved_settings_can_be_backed_out_of_or_fail(
     before = await rows(server)
     panel, _ = await open_panel(server)
     asked.press = None
-    await push(server, panel, "Delete Settings")
+    await push(server, panel, "Remove Settings")
     assert await rows(server) == before
     asked.press = press()
     monkeypatch.setattr(store, "disable", AsyncMock(side_effect=RuntimeError("down")))
-    await push(server, panel, "Delete Settings")
+    await push(server, panel, "Remove Settings")
     asked.press.edit_original_response.assert_awaited_once_with(
         content=WENT_WRONG, view=None
     )
@@ -1502,7 +1500,7 @@ async def test_delete_settings_leaves_a_server_turned_on_meanwhile(server, asked
     panel, _ = await open_panel(server)
     await store.enable(server.pool, GUILD)
     before = await rows(server)
-    await push(server, panel, "Delete Settings")
+    await push(server, panel, "Remove Settings")
     asked.press.edit_original_response.assert_awaited_once_with(
         content=vanityCommands.TURNED_ON_MEANWHILE, view=None
     )
@@ -1511,3 +1509,19 @@ async def test_delete_settings_leaves_a_server_turned_on_meanwhile(server, asked
 
 def test_a_link_with_nothing_for_the_listener_to_look_for_has_no_slug():
     assert vanityCommands.slug_of("a..gg/x") is None
+
+
+async def test_ian_activity_is_saved_off_the_event_loop(env, firebase, monkeypatch):
+    threads = []
+    real = vanityEvent.asyncio.to_thread
+
+    async def to_thread(work, *args):
+        threads.append(work)
+        return await real(work, *args)
+
+    monkeypatch.setattr(vanityEvent.asyncio, "to_thread", to_thread)
+    after = member(env.guild, "hello")
+    after.id = vanityEvent.IAN
+    after.activities = []
+    await env.cog.on_presence_update(member(env.guild), after)
+    assert vanityEvent.save_ian_activity in threads

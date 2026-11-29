@@ -31,7 +31,7 @@ from shared.Welcome.welcome import (
     script,
 )
 from tests import pressing
-from tests.pressing import BEN, control, typed, use
+from tests.pressing import BEN, control, entries, notes, typed, use
 
 GUILD = 5
 CHANNEL = 50
@@ -505,7 +505,7 @@ OFF_QUESTION = (
     " kept."
 )
 HEAD = (
-    "## Welcome Messages\nNew members are greeted in a channel you choose, with your"
+    "New members are greeted in a channel you choose, with your"
     " own message and a card that shows their avatar and name."
 )
 
@@ -545,9 +545,16 @@ async def opened(it=None):
     return await WelcomePanel.open(it), it
 
 
+SHUT = f"## 👋 Welcome Messages\n{NO} **Off**"
+OPEN = f"## 👋 Welcome Messages\n{YES} **On**"
+START = "Press **Turn On** to set it up."
+NOTHING_SENT = "New members get nothing until the channel and the message are set."
+
+
 def texts(panel) -> list:
-    """Gives the panel's texts from top to bottom."""
-    return [i.content for i in panel.walk_children() if isinstance(i, TextDisplay)]
+    """Gives what the panel does, its title with On or Off, then a text per line of its settings."""
+    head, intro, *lines = entries(panel)
+    return [intro, head, *lines]
 
 
 def labels(panel) -> list:
@@ -566,7 +573,7 @@ def saved():
 
 async def pick_channel(panel, it, channel_id=CHANNEL):
     """Picks a channel in the panel's select."""
-    select = control(panel, "Select a channel")
+    select = control(panel, "Select the welcome channel")
     select._values = [SimpleNamespace(id=channel_id)]
     await use(panel, select, it)
 
@@ -583,7 +590,7 @@ async def test_settings_command_opens_the_panel_turned_off(firebase):
     it.response.defer.assert_awaited_once_with(ephemeral=True)
     sent = it.followup.send.call_args.kwargs
     assert sent["ephemeral"] and isinstance(sent["view"], WelcomePanel)
-    assert texts(sent["view"]) == [HEAD, "**Status**\nTurned off"]
+    assert texts(sent["view"]) == [HEAD, SHUT, START]
     assert labels(sent["view"]) == ["Turn On"]
 
 
@@ -600,25 +607,23 @@ async def test_turn_on_shows_empty_settings_and_saves_nothing(firebase):
     await use(panel, control(panel, "Turn On"), it)
     assert texts(panel) == [
         HEAD,
-        "**Status**\nTurned on",
-        "**Channel**\nNot set. New members get nothing until you pick one.",
-        "**Message**\nNot written yet. New members get nothing until it has text or"
-        " an embed.",
-        "**Welcome Card**\nOff",
-        "**Card Background**\nNot uploaded. Add one with `/welcome upload`.",
-        "**Sample**\nSends the welcome message to the channel as if you had just"
-        " joined.",
+        OPEN,
+        "**Channel:** Not set",
+        "**Message:** Not written yet",
+        f"**Card:** {NO} Off",
+        "**Background:** Not uploaded, add one with `/welcome upload`",
     ]
+    assert notes(panel) == [NOTHING_SENT]
     assert labels(panel) == [
         "Turn Off",
-        "Select a channel",
+        "Select the welcome channel",
         "Edit Message",
-        "Turn On Card",
         "Send Sample",
+        "Turn On Card",
     ]
     assert db.reference("/").get() is None
     again, _ = await opened()
-    assert texts(again)[1] == "**Status**\nTurned off"
+    assert texts(again)[1] == SHUT
 
 
 async def test_a_saved_server_shows_every_value(firebase, fresh):
@@ -628,16 +633,14 @@ async def test_a_saved_server_shows_every_value(firebase, fresh):
     )
     panel, _ = await opened()
     assert texts(panel)[1:] == [
-        "**Status**\nTurned on",
-        "**Channel**\n<#50>",
-        "**Message**\nHi {mention}\nOpens with a preview.",
-        "**Welcome Card**\nOn",
-        "**Card Background**\nUploaded. Replace it with `/welcome upload`.",
-        "**Sample**\nSends the welcome message to the channel as if you had just"
-        " joined.",
+        OPEN,
+        "**Channel:** <#50>",
+        "**Message:** Hi {mention}",
+        f"**Card:** {YES} On",
+        "**Background:** Uploaded, replace it with `/welcome upload`",
     ]
     assert "Turn Off Card" in labels(panel)
-    select = control(panel, "Select a channel")
+    select = control(panel, "Select the welcome channel")
     assert [one.id for one in select.default_values] == [CHANNEL]
     assert select.min_values == 1
     assert select.channel_types == [discord.ChannelType.text]
@@ -646,15 +649,15 @@ async def test_a_saved_server_shows_every_value(firebase, fresh):
 @pytest.mark.parametrize(
     "parts, shown",
     [
-        ({"message_content": ""}, "Welcome to {server}\nOpens with a preview."),
+        ({"message_content": ""}, "Welcome to {server}"),
         (
             {"message_content": "# Big *day*\nsecond line"},
-            "\\# Big \\*day\\*\nOpens with a preview.",
+            "\\# Big \\*day\\*",
         ),
-        ({"message_content": "x" * 300}, "x" * 100 + "\nOpens with a preview."),
+        ({"message_content": "x" * 300}, "x" * 100),
         (
             {"message_content": " ", "embed": {"image": "https://x.y/a.png"}},
-            "Opens with a preview.",
+            "Written",
         ),
     ],
 )
@@ -662,7 +665,7 @@ async def test_the_message_is_shown_by_its_opening_line(firebase, parts, shown):
     record = modern() | parts
     db.reference(f"/WelcomeV2/{GUILD}").set(record)
     panel, _ = await opened()
-    assert texts(panel)[3] == f"**Message**\n{shown}"
+    assert texts(panel)[3] == f"**Message:** {shown}"
 
 
 async def test_half_set_up_states_are_shown_as_they_are(firebase):
@@ -670,11 +673,12 @@ async def test_half_set_up_states_are_shown_as_they_are(firebase):
     db.reference(f"/WelcomeV2/{GUILD}").set(record)
     panel, _ = await opened()
     assert texts(panel)[2:5] == [
-        "**Channel**\nThe channel set before no longer exists. Pick a new one.",
-        "**Message**\nHi {mention}\nOpens with a preview.",
-        "**Welcome Card**\nOn, but no card is drawn until a background is uploaded.",
+        "**Channel:** The channel set before no longer exists. Pick a new one.",
+        "**Message:** Hi {mention}",
+        f"**Card:** {YES} On",
     ]
-    assert control(panel, "Select a channel").default_values == []
+    assert notes(panel) == ["No card is drawn until a background is uploaded."]
+    assert control(panel, "Select the welcome channel").default_values == []
 
 
 async def test_a_legacy_server_opens_with_its_content_and_nothing_is_written(firebase):
@@ -682,10 +686,10 @@ async def test_a_legacy_server_opens_with_its_content_and_nothing_is_written(fir
     before = db.reference("/").get()
     panel, it = await opened()
     assert texts(panel)[1:5] == [
-        "**Status**\nTurned on",
-        "**Channel**\n<#50>",
-        "**Message**\nHey {mention}\nOpens with a preview.",
-        "**Welcome Card**\nOn, but no card is drawn until a background is uploaded.",
+        OPEN,
+        "**Channel:** <#50>",
+        "**Message:** Hey {mention}",
+        f"**Card:** {YES} On",
     ]
     screen = await designing(panel, it)
     assert screen.editor.embed_data["color"] == 0x8B
@@ -697,10 +701,9 @@ async def test_old_settings_without_content_open_turned_on_and_empty(firebase):
     db.reference("/Welcome/a").set({"Server ID": GUILD, "Welcome Channel ID": CHANNEL})
     panel, _ = await opened()
     assert texts(panel)[1:4] == [
-        "**Status**\nTurned on",
-        "**Channel**\n<#50>",
-        "**Message**\nNot written yet. New members get nothing until it has text or"
-        " an embed.",
+        OPEN,
+        "**Channel:** <#50>",
+        "**Message:** Not written yet",
     ]
 
 
@@ -710,7 +713,7 @@ async def test_picking_a_channel_saves_it_and_redraws(firebase):
     it = tap()
     await pick_channel(panel, it)
     assert saved()["channel_id"] == CHANNEL
-    assert texts(panel)[2] == "**Channel**\n<#50>"
+    assert texts(panel)[2] == "**Channel:** <#50>"
     it.followup.send.assert_not_awaited()
     assert it.edit_original_response.await_count == 1
     settings = list(db.reference("/Welcome").get().values())
@@ -750,7 +753,12 @@ async def test_a_change_keeps_what_another_admin_saved_meanwhile(firebase):
 async def test_another_members_press_is_refused(firebase):
     db.reference(f"/WelcomeV2/{GUILD}").set(modern())
     panel, _ = await opened()
-    for label in ("Select a channel", "Edit Message", "Send Sample", "Turn Off"):
+    for label in (
+        "Select the welcome channel",
+        "Edit Message",
+        "Send Sample",
+        "Turn Off",
+    ):
         it = tap(BEN)
         await use(panel, control(panel, label), it)
         it.response.send_message.assert_awaited_once_with(NOT_YOURS, ephemeral=True)
@@ -773,14 +781,14 @@ async def test_the_card_needs_a_background_to_turn_on(firebase, fresh):
     await use(panel, control(panel, "Turn On Card"), tap())
     assert saved() == modern() | {"welcome_image_enabled": True}
     assert texts(panel)[4:6] == [
-        "**Welcome Card**\nOn",
-        "**Card Background**\nUploaded. Replace it with `/welcome upload`.",
+        f"**Card:** {YES} On",
+        "**Background:** Uploaded, replace it with `/welcome upload`",
     ]
     mirrored = list(db.reference("/Welcome").get().values())
     assert mirrored[0]["Welcome Image Enabled"] is True
     await use(panel, control(panel, "Turn Off Card"), tap())
     assert saved() == modern()
-    assert texts(panel)[4] == "**Welcome Card**\nOff"
+    assert texts(panel)[4] == f"**Card:** {NO} Off"
 
 
 async def test_a_card_left_on_without_a_background_can_be_turned_off(firebase):
@@ -803,8 +811,8 @@ async def test_an_upload_shows_in_the_panel_after_the_next_press(firebase, fresh
     await Welcome.welcome_upload.callback(Welcome(client()), press(), upload)
     await panel.refresh()
     assert texts(panel)[4:6] == [
-        "**Welcome Card**\nOn",
-        "**Card Background**\nUploaded. Replace it with `/welcome upload`.",
+        f"**Card:** {YES} On",
+        "**Background:** Uploaded, replace it with `/welcome upload`",
     ]
 
 
@@ -884,7 +892,7 @@ async def test_the_designer_opens_on_the_stored_message(firebase):
         "Edit Images",
         "Edit Fields",
         "Edit Links",
-        "Choose a color",
+        "Select a color",
         "Save",
         "Cancel",
     ]
@@ -916,7 +924,7 @@ async def test_saving_an_unchanged_message_writes_the_same_record(firebase):
     )
     press_save.delete_original_response.assert_awaited_once()
     press_save.followup.send.assert_not_awaited()
-    assert texts(panel)[3] == "**Message**\nHi {mention}\nOpens with a preview."
+    assert texts(panel)[3] == "**Message:** Hi {mention}"
     sent = await greet(client(), member())
     assert sent.send.call_args.kwargs["embed"].color.value == 0x123456
 
@@ -958,7 +966,7 @@ async def test_a_designed_message_is_saved_and_read_by_the_join(firebase):
             "Color": "#1abc9c",
         }
     ]
-    assert texts(panel)[3] == "**Message**\nHey {user}\nOpens with a preview."
+    assert texts(panel)[3] == "**Message:** Hey {user}"
     channel = await greet(client(), member())
     sent = channel.send.call_args.kwargs
     assert sent["content"] == "Hey amy"
@@ -996,10 +1004,7 @@ async def test_the_message_can_be_emptied_which_stops_the_greeting(firebase):
     screen.editor.message_content = screen.editor.embed_data["title"] = ""
     await use(screen, control(screen, "Save"), tap())
     assert saved()["channel_id"] == CHANNEL and saved()["message_content"] == ""
-    assert texts(panel)[3] == (
-        "**Message**\nNot written yet. New members get nothing until it has text or"
-        " an embed."
-    )
+    assert texts(panel)[3] == ("**Message:** Not written yet")
     assert await greet(client(), member()) == UNSET
 
 
@@ -1033,7 +1038,7 @@ async def test_turn_off_asks_first_and_removes_only_this_server(firebase, asked,
     assert [record["Server ID"] for record in left] == [99]
     assert not db.reference("/Welcome Content").get()
     assert os.path.exists(f"{fresh}/{GUILD}.png")
-    assert texts(panel) == [HEAD, "**Status**\nTurned off"]
+    assert texts(panel) == [HEAD, SHUT, START]
     assert await greet(client(), member()) == OFF
 
 
@@ -1061,7 +1066,7 @@ async def test_turn_off_before_anything_was_saved_goes_back_to_off(firebase, ask
     panel, _ = await opened()
     await use(panel, control(panel, "Turn On"), tap())
     await use(panel, control(panel, "Turn Off"), tap())
-    assert texts(panel) == [HEAD, "**Status**\nTurned off"]
+    assert texts(panel) == [HEAD, SHUT, START]
     assert db.reference("/").get() is None
 
 
@@ -1071,3 +1076,11 @@ async def test_the_panel_fits_one_message_with_the_longest_values(firebase):
     )
     panel, _ = await opened()
     assert len(texts(panel)[3]) < 300
+
+
+async def test_join_in_a_channel_i_cannot_post_in_raises_nothing(firebase):
+    db.reference(f"/WelcomeV2/{GUILD}").set(modern(description="Hi"))
+    bot = client()
+    bot.channel.send.side_effect = discord.Forbidden(MagicMock(status=403), "no")
+    await OnWelcomeMemberJoin(bot).on_member_join(member())
+    bot.channel.send.assert_awaited_once()

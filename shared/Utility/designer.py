@@ -15,7 +15,7 @@ from discord.ui import Button, Modal, Select, TextInput
 
 from . import embed as editing
 from . import pickers
-from .replies import CANCELLED, EXPIRED, NO, NOT_YOURS, WENT_WRONG, YES, say
+from .replies import CANCELLED, EXPIRED, NO, NOT_YOURS, WENT_WRONG, YES, say, switch_off
 
 # Seconds a screen waits for a press; Discord lets its message be edited for 900.
 LIFETIME = 840
@@ -339,15 +339,18 @@ class Draft(editing.EmbedEditor):
             self.timer.cancel()
 
     async def expire_later(self) -> None:
-        """Waits while the newest way to edit the message still works, then says the designer expired."""
+        """Waits while the newest way to edit the message still works, then disables the screen's controls and says the designer expired under the preview."""
         await asyncio.sleep(LIFETIME)
-        if self.screen is None:
+        screen = self.screen
+        if screen is None:
             return
+        shown = screen.shown()
         self.end()
+        switch_off(screen)
+        kept = (shown["content"] or "")[: CONTENT_LIMIT - len(EXPIRED) - 2]
+        shown["content"] = f"{kept}\n\n{EXPIRED}".strip()
         with contextlib.suppress(discord.HTTPException):
-            await self.anchor.edit_original_response(
-                content=EXPIRED, embeds=[], view=None
-            )
+            await self.anchor.edit_original_response(**shown)
 
     def end(self) -> None:
         """Ends the designer: no screen is showing, every screen it opened stops listening, and discord.py lets go of what it moved under the message."""
@@ -469,7 +472,6 @@ class Screen:
             return await type(self)(self.editor).update_message(interaction)
         self.editor.screen = self
         await super().update_message(interaction)
-        self.original_interaction = interaction
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         """Lets only the member who opened the designer use it, one press at a time while it saves."""
@@ -628,25 +630,30 @@ class Designer(Screen, editing.EditorView):
         super().__init__(editor, original_interaction)
         parts, time = editor.parts, editor.embed_data["timestamp"]
         offered = (
-            (TEXTS, "Edit Text", self.edit_text),
-            (IMAGES, "Edit Images", self.edit_images),
-            (("fields",), "Edit Fields", self.edit_fields),
-            (("links",), "Edit Links", self.edit_links),
-            (("timestamp",), "Hide Time" if time else "Show Time", self.toggle_time),
+            (TEXTS, "Edit Text", "📝", self.edit_text),
+            (IMAGES, "Edit Images", "🖼️", self.edit_images),
+            (("fields",), "Edit Fields", "📋", self.edit_fields),
+            (("links",), "Edit Links", "🔗", self.edit_links),
+            (
+                ("timestamp",),
+                "Hide Time" if time else "Show Time",
+                "🕒",
+                self.toggle_time,
+            ),
         )
-        for names, label, callback in offered:
+        for names, label, emoji, callback in offered:
             if any(name in parts for name in names):
-                self.press(label, callback, discord.ButtonStyle.secondary, 0)
+                self.press(label, callback, discord.ButtonStyle.secondary, 0, emoji)
         if "color" in parts:
-            menu = Select(placeholder="Choose a color", options=self.colors(), row=1)
+            menu = Select(placeholder="Select a color", options=self.colors(), row=1)
             menu.callback = self.pick_color
             self.add_item(menu)
-        self.press("Save", self.save, discord.ButtonStyle.success, 2)
+        self.press("Save", self.save, discord.ButtonStyle.success, 2, "💾")
         self.press("Cancel", self.cancel, discord.ButtonStyle.secondary, 2)
 
-    def press(self, label: str, callback, style, row: int) -> None:
-        """Adds a button that runs `callback(interaction)`."""
-        button = Button(label=label, style=style, row=row)
+    def press(self, label: str, callback, style, row: int, emoji=None) -> None:
+        """Adds a button that runs `callback(interaction)`; `emoji` pictures what it does, the same one as on the embed editor's button for it."""
+        button = Button(label=label, style=style, row=row, emoji=emoji)
         button.callback = callback
         self.add_item(button)
 

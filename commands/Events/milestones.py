@@ -25,9 +25,15 @@ from commands.Events.shop import (
     ADMINS_ONLY,
     BAD_NAME,
     EMOJIS,
+    GAP,
+    HANG,
+    HIDDEN,
     NAME_SHOWN,
     NO_ROLE,
     TEXT_SHOWN,
+    TITLE_ONLY,
+    UNNAMED,
+    Editor,
     Listing,
     clip,
     currency_menu,
@@ -41,7 +47,8 @@ from commands.Events.shop import (
     wallet_line,
 )
 from shared.Utility import panels
-from utils.replies import NO, WENT_WRONG, YES, failed, say
+from utils.commands import SlashCommand
+from utils.replies import NO, YES, failed, say
 
 # A milestone is [description, reward, threshold, currency]; the reward is a title or a role ID.
 SORTS = {
@@ -53,6 +60,8 @@ SORTS = {
 DEFAULT_SORT = "Amount, High to Low"
 # The longest name, description and amount an admin can type, and the largest amount the database keeps.
 NAME_LIMIT, DESCRIPTION_LIMIT, AMOUNT_LIMIT, LARGEST = 100, 200, 10, 2**63 - 1
+# How much of a description the members' list shows, so eight of the longest fit one message.
+LIST_SHOWN = 140
 NO_DESCRIPTION = "Reached milestone"
 BAD_AMOUNT = (
     f"{NO} The amount must be a whole number above zero. You can write it like"
@@ -69,6 +78,12 @@ KEEP_ROLE = (
 def is_draft(milestone) -> bool:
     """Says whether a milestone is an unnamed leftover of the old editor."""
     return str(milestone[1]).startswith(DRAFT)
+
+
+def summary(milestone) -> str:
+    """Gives a milestone's amount on one line, for the admins' list."""
+    text = f"{get_currency_display(milestone[3])} **{int(milestone[2]):,}**"
+    return f"{text}, {UNNAMED}" if is_draft(milestone) else text
 
 
 def members(count: int) -> str:
@@ -88,12 +103,19 @@ def recheck(result: dict):
     return f"{YES} I rechecked this milestone and {' and '.join(parts)}."
 
 
+def progress(have: int, amount: int) -> str:
+    """Gives how far a balance is towards an amount, as a percentage."""
+    done = max(0, min(have, amount)) * 100 // amount if amount > 0 else 100
+    return f"`{done}%`"
+
+
 class MilestoneView(Listing):
     """The /milestones list: every milestone, its amount and whether the member earned it."""
 
     command = "milestones"
     color = discord.Color.pink()
     edit_label = "Edit Milestones"
+    amount_word = "Threshold"
     sorts = SORTS
     default_sort = DEFAULT_SORT
 
@@ -119,35 +141,50 @@ class MilestoneView(Listing):
         return entry[1]
 
     def heading(self) -> str:
-        """Gives the title, how milestones work and the member's balances."""
+        """Gives the title and the lines under it: how milestones work, the member's balances and how many they earned."""
         lines = [
-            f"## {clip(self.guild.name, NAME_SHOWN)}'s Milestones",
-            "You earn each title or role automatically when your balance reaches its"
-            " amount, and you keep the ones you earned.",
+            f"## {clip(self.guild.name, NAME_SHOWN)}'s Server Milestones",
+            f"{HANG} *Unlike {SlashCommand('shop')} items, all milestones cost `0`.*",
+            f"{HANG} *You earn these roles and titles automatically when you reach"
+            " each threshold, and you keep the earlier ones.*",
         ]
         if self.funds:
-            lines.append(f"{self.member.mention}, you have {wallet_line(self.funds)}.")
+            earned = sum(one[1] in self.owned for one in self.entries)
+            lines.append(
+                f"{HANG} *{self.member.mention}, you have {wallet_line(self.funds)}."
+                f" You earned `{earned}` of `{len(self.entries)}`.*"
+            )
         return "\n".join(lines)
 
     def nothing(self) -> str:
         """Says there are no milestones, or that the filter left none."""
         if self.entries:
-            only = CURRENCY_INFO[self.currency]["filter_label"]
-            return f"No milestone counts {only}. Pick another currency in the filter."
-        if self.admin and not self.expired:
-            return "There are no milestones yet. Add the first one with **Edit Milestones**."
-        return "There are no milestones yet."
+            uses = get_currency_display(self.currency)
+            return (
+                f"### No Milestones Found\nNo milestone uses {uses}. Pick another"
+                " currency in the filter."
+            )
+        if self.admin:
+            return "### No Milestones Yet\nAdd the first one with **Edit Milestones**."
+        return "### No Milestones Yet\nAn admin can add the first one."
 
-    def row(self, milestone):
-        """Gives one milestone: its reward, its description, its amount and whether the member earned it."""
+    def row(self, place, milestone):
+        """Gives one milestone as the old list did, with whether the member earned it or how far they are."""
         description, reward, threshold, currency = milestone
-        text = f"**{shown_name(self.guild, reward)}**"
+        amount = int(threshold)
+        name = plain_name(self.guild, reward).removeprefix("@")
+        lines = [f"**{place}{GAP} {name}**"]
+        if is_role(reward):
+            lines.append(f"> **Role:** {shown_name(self.guild, reward)}")
         if f"{description}".strip():
-            text += f"\n{clip(description, TEXT_SHOWN)}"
-        text += f"\n{get_currency_display(currency)} **{int(threshold):,}**"
+            lines.append(f"> **Description:** {clip(description, LIST_SHOWN)}")
+        lines.append(f"> **Threshold:** {get_currency_display(currency)} `{amount:,}`")
         if reward in self.owned:
-            text += "\n-# Earned"
-        return TextDisplay(text)
+            lines.append(f"> **Earned:** {YES}")
+        else:
+            have = self.funds.get(currency, 0)
+            lines.append(f"> **Progress:** {progress(have, amount)}")
+        return TextDisplay("\n".join(lines))
 
     async def edit(self, interaction: discord.Interaction) -> None:
         """Opens the admin panel for whoever may edit the milestones."""
@@ -156,13 +193,11 @@ class MilestoneView(Listing):
         await MilestoneAdmin.open(interaction)
 
 
-class MilestoneAdmin(panels.Panel):
+class MilestoneAdmin(Editor):
     """The private panel admins edit milestones in: the list of them, and one milestone's settings once it is opened."""
 
-    title = "Milestones"
-    intro = "Members earn these titles and roles when their balance reaches an amount."
-    apology = WENT_WRONG
-    status = False
+    listing = "🏆 Milestones"
+    about = "Members earn these titles and roles when their balance reaches an amount."
 
     def __init__(self, interaction: discord.Interaction):
         super().__init__(interaction)
@@ -178,6 +213,10 @@ class MilestoneAdmin(panels.Panel):
         )
         if self.milestone is None:
             self.opened = None
+        self.title, self.intro = self.listing, self.about
+        if self.milestone:
+            self.title = f"🏆 {plain_name(self.guild, self.milestone[1])}"
+            self.intro = HIDDEN if is_draft(self.milestone) else ""
 
     def settings(self) -> list:
         """Lists the milestones, or the settings of the opened one."""
@@ -193,23 +232,21 @@ class MilestoneAdmin(panels.Panel):
         rows = [
             panels.Setting(
                 "Add Milestone",
-                "A new milestone is a title earned with"
-                f" {CURRENCY_INFO['guild_mora']['label']}, and members who already"
-                " have the amount get it at once. Open it afterwards to give a role"
-                " or to count another currency.",
+                f"A title earned with {CURRENCY_INFO['guild_mora']['label']}",
                 self.form("Add Milestone", "Add Milestone", boxes, self.add),
-            )
+            ),
+            panels.Note(
+                "Members already over the amount get it at once. Edit a milestone to"
+                " give a role or count another currency."
+            ),
         ]
         for milestone in self.milestones:
-            hidden = ", hidden from members until it has a name"
             rows.append(
                 panels.Setting(
                     plain_name(self.guild, milestone[1]),
-                    f"{get_currency_display(milestone[3])} **{int(milestone[2]):,}**"
-                    f"{hidden if is_draft(milestone) else ''}",
+                    summary(milestone),
                     self.button(
-                        "Edit Milestone",
-                        functools.partial(self.open_milestone, milestone[1]),
+                        "Edit", functools.partial(self.open_milestone, milestone[1])
                     ),
                 )
             )
@@ -236,12 +273,7 @@ class MilestoneAdmin(panels.Panel):
             ),
             panels.Setting(
                 "Role",
-                (
-                    "Members who reach the amount get the role."
-                    if is_role(reward)
-                    else "Members get the name as a title. Pick a role to give the"
-                    " role instead."
-                ),
+                shown_name(self.guild, reward) if is_role(reward) else TITLE_ONLY,
                 self.role_select(self.set_role, role and role.id),
             ),
             panels.Setting(
@@ -289,25 +321,16 @@ class MilestoneAdmin(panels.Panel):
             ),
             panels.Setting(
                 "Remove Milestone",
-                "Deletes this milestone and takes it from every member who earned it.",
+                "Members who earned it lose it",
                 self.button(
                     "Remove Milestone", self.remove, discord.ButtonStyle.danger
                 ),
-            ),
-            panels.Setting(
-                "All Milestones",
-                "Go back to the list of milestones.",
-                self.button("Show Milestones", self.close_milestone),
             ),
         ]
 
     async def open_milestone(self, reward, interaction) -> None:
         """Shows one milestone's settings."""
         self.opened = reward
-
-    async def close_milestone(self, interaction) -> None:
-        """Shows the list of milestones again."""
-        self.opened = None
 
     async def current(self, interaction):
         """Gives the opened milestone as stored now, or says it is gone and gives None."""

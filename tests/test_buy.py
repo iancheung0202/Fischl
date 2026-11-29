@@ -322,7 +322,7 @@ async def test_a_purchase_gives_the_item_takes_payment_and_pays_xp(shop):
     embed = outcome.embed
     assert embed.title == f"{config.HAPPY_EMOTE} Purchase Complete"
     assert embed.description == (
-        f"Bought **Sword** for {MORA} **896**.\n-# Earned `8` XP from this purchase."
+        f"**Sword** for {MORA} **896**\n{config.REPLY_EMOTE} *Earned `8` XP from this purchase.*"
     )
     assert embed.color == discord.Color.green()
     assert (embed.author.name, embed.author.icon_url) == ("Bob", "http://avatar")
@@ -383,7 +383,7 @@ async def test_a_role_item_gives_the_role(shop):
     it, outcome = await purchase(shop, "777")
     assert outcome.bought
     it.user.add_roles.assert_awaited_once_with(KNIGHT)
-    assert "Bought **<@&777>** for" in outcome.embed.description
+    assert "**<@&777>** for" in outcome.embed.description
 
 
 async def test_a_role_that_cannot_be_given_costs_nothing(shop):
@@ -538,7 +538,7 @@ async def test_a_purchase_stands_when_its_xp_fails(shop, monkeypatch, caplog):
     with caplog.at_level(logging.ERROR, logger="fischl"):
         it, outcome = await purchase(shop, "Sword")
     assert outcome.bought and outcome.view is None
-    assert outcome.embed.description == f"Bought **Sword** for {MORA} **100**."
+    assert outcome.embed.description == f"**Sword** for {MORA} **100**"
     assert shop.did("stock") == [("stock", "Sword", 1)]
     assert "A purchase was paid but its XP was not" in caplog.text
 
@@ -646,11 +646,12 @@ async def test_the_question_names_the_price_and_what_is_left(shop):
     assert asked["ephemeral"] is True and asked["wait"] is True
     embed = asked["embed"]
     assert embed.title == f"{config.THINK_EMOTE} Confirm Purchase"
-    assert embed.description == (
-        f"Do you want to buy **<@&777>** for {MORA} ~~**1,000**~~ ➜ **900** (-10%)?\n"
-        f"You will have {MORA} **4,100** left.\n"
-        "-# A purchase can't be undone."
-    )
+    assert embed.description == "**<@&777>**\nabout"
+    assert [(one.name, one.value, one.inline) for one in embed.fields] == [
+        ("Price", f"{MORA} ~~**1,000**~~ ➜ **900** (-10%)", True),
+        ("Balance After", f"{MORA} **4,100**", True),
+    ]
+    assert embed.footer.text == "A purchase can't be undone."
     buttons = [(one.label, one.style) for one in view.children]
     assert buttons == [
         ("Buy Item", discord.ButtonStyle.success),
@@ -675,7 +676,7 @@ async def test_only_the_buyer_can_answer_the_question(shop):
     assert await task is False
 
 
-async def test_a_question_left_alone_is_cancelled(shop, monkeypatch):
+async def test_a_question_left_alone_keeps_its_buttons_turned_off(shop, monkeypatch):
     shop.add("Sword", 100)
     it = member(shop)
     task = asyncio.create_task(buy.checkout(it, "Sword"))
@@ -685,8 +686,12 @@ async def test_a_question_left_alone_is_cancelled(shop, monkeypatch):
     view.stop()
     assert await task is False
     it.followup.send.return_value.edit.assert_awaited_once_with(
-        content=replies.CANCELLED, embed=None, view=None
+        content=buy.UNANSWERED, view=view
     )
+    assert [(one.label, one.disabled) for one in view.children] == [
+        ("Buy Item", True),
+        ("Cancel", True),
+    ]
     assert not shop.did("item")
 
 

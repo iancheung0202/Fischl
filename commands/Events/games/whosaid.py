@@ -3,34 +3,45 @@ import random
 
 import discord
 
-from commands.Events.config import MORA_EMOTE, NO_EMOTE, YES_EMOTE
-from commands.Events.games.common import count, earn, prize, user_and_title
+from commands.Events.config import NO_EMOTE, YES_EMOTE
+from commands.Events.games.common import (
+    ONE_GUESS,
+    WON,
+    coins,
+    count,
+    earn,
+    fact,
+    notice,
+    prize,
+    show,
+    timed_out,
+    user_and_title,
+)
 from commands.Events.games.guess import GuessView
+from shared.Utility.replies import switch_off
 
 MAX_SUBMISSIONS = 5
 SUBMISSION_WINDOW = 60
+TITLE = "Who Said That"
 EXPIRED = f"{NO_EMOTE} This game is no longer taking phrases."
-SUBMITTED = f"{NO_EMOTE} You've already submitted a phrase."
-TIMED_OUT = "⌛ This game session has timed out"
+SUBMITTED = f"{NO_EMOTE} You've already sent a phrase."
 
 
 def submission_embed(reward: int, submissions: int) -> discord.Embed:
-    return discord.Embed(
-        title="Who Said That?",
-        description=(
-            f"Click below to submit a phrase! Once **{MAX_SUBMISSIONS} submissions** "
-            f"come in or after **1 minute** passes with 2+ entries, a random phrase gets revealed and the "
-            f"first to guess who said it wins {MORA_EMOTE} `{reward}`!\n\n**Submissions:** `{submissions}`"
-        ),
-        color=0x27F5B4,
+    return notice(
+        TITLE,
+        "Press **Submit Phrase** and write something about yourself. Once"
+        f" **{MAX_SUBMISSIONS} phrases** are in, or after **1 minute** with at"
+        " least 2, I'll show one of them and the first to guess who wrote it"
+        f" wins {coins(reward)}.\n{fact('Phrases', f'`{submissions}`')}",
+        0x27F5B4,
     )
 
 
-class WhoSaidThatModal(discord.ui.Modal, title="Who Said That?"):
+class WhoSaidThatModal(discord.ui.Modal, title=TITLE):
     phrase_input = discord.ui.TextInput(
-        label="Enter a phrase about yourself",
+        label="A Phrase About Yourself",
         style=discord.TextStyle.short,
-        placeholder="e.g. I've never broken a bone in my life",
         max_length=200,
     )
 
@@ -50,14 +61,12 @@ class WhoSaidThatModal(discord.ui.Modal, title="Who Said That?"):
         if full:
             game.close()
         await interaction.response.send_message(
-            f"{YES_EMOTE} Your phrase has been recorded!", ephemeral=True
+            f"{YES_EMOTE} Your phrase is in.", ephemeral=True
         )
         await count(game.client, game.channel, uid, won=False)
-        try:
-            await game.message.edit(
-                embed=submission_embed(game.reward, len(game.submissions))
-            )
-        except discord.NotFound:
+        if not await show(
+            game.message, embed=submission_embed(game.reward, len(game.submissions))
+        ):
             return
         if full:
             await game.reveal()
@@ -80,7 +89,7 @@ class WhoSaidItView(discord.ui.View):
         self.stop()
 
     @discord.ui.button(
-        label="Submit a Phrase", emoji="✍️", style=discord.ButtonStyle.blurple
+        label="Submit Phrase", emoji="✍️", style=discord.ButtonStyle.blurple
     )
     async def submit(self, interaction: discord.Interaction, button):
         if self.closed:
@@ -103,30 +112,38 @@ class WhoSaidItView(discord.ui.View):
         author, phrase = random.choice(list(self.submissions.items()))
         authors = list(self.submissions)
         random.shuffle(authors)
-        embed = discord.Embed(
-            title="Who Said That?",
-            description=f"Someone submitted this phrase:\n\n> {phrase}\n\nFirst to guess who said it wins {MORA_EMOTE} `{self.reward}`!",
-            color=discord.Color.light_grey(),
+        quoted = f"Someone wrote this:\n\n> {phrase}"
+        embed = notice(
+            TITLE,
+            f"{quoted}\n\nFirst to guess who wrote it wins {coins(self.reward)}."
+            f" {ONE_GUESS}",
+            0x27F5B4,
         )
 
         def won(button, name: str, text: str) -> discord.Embed:
-            embed.color = discord.Color.green()
-            embed.description += f"\n\n🏆 {name} guessed **{button.label}** correctly and earned {MORA_EMOTE} `{text}`!"
+            embed.color = WON
+            embed.description += (
+                f"\n\n{name} guessed **{button.label}** and won {coins(text)}."
+            )
             return embed
 
+        lost = timed_out(
+            TITLE, "Nobody guessed right.", fact("Answer", await self.name(author))
+        )
+        lost.description = f"{quoted}\n\n{lost.description}"
         view = GuessView(
             self.client,
             self.channel,
             self.reward,
             won,
+            lost,
             [(uid == author, {"label": await self.name(uid)}) for uid in authors],
             barred=author,
-            barred_text=f"{NO_EMOTE} Your phrase was the one chosen, so you can't guess this round.",
-            timed_out=TIMED_OUT,
+            barred_text=f"{NO_EMOTE} The phrase is yours, so you can't guess this round.",
             fast_win=False,
         )
         view.message = self.message
-        await self.message.edit(embed=embed, view=view)
+        await show(self.message, embed=embed, view=view)
 
     async def window(self) -> None:
         """Waits out the minute for phrases, then ends it."""
@@ -140,26 +157,25 @@ class WhoSaidItView(discord.ui.View):
         self.close()
         if len(self.submissions) >= 2:
             return await self.reveal()
+        switch_off(self)
         if not self.submissions:
-            return await self.message.edit(
-                embed=discord.Embed(
-                    description=TIMED_OUT, color=discord.Color.dark_grey()
-                ),
-                view=None,
+            return await show(
+                self.message,
+                embed=timed_out(TITLE, "Nobody sent a phrase."),
+                view=self,
             )
         (uid,) = self.submissions
         text, earned = await earn(self.client, self.channel, uid, self.reward)
         name = await user_and_title(uid, self.channel.guild.id, self.client.pool)
-        await self.message.edit(
-            embed=discord.Embed(
-                title="Who Said That?",
-                description=(
-                    f"Not enough players joined in time! Since {name} was the only one who submitted "
-                    f"a phrase, they win {MORA_EMOTE} `{text}` by default."
-                ),
-                color=discord.Color.green(),
+        await show(
+            self.message,
+            embed=notice(
+                TITLE,
+                f"⏳ Time's up. Only {name} sent a phrase, so they won"
+                f" {coins(text)} by default.",
+                WON,
             ),
-            view=None,
+            view=self,
         )
         await count(self.client, self.channel, uid, earned)
 

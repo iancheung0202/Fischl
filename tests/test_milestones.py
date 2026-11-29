@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 
 import discord
 import pytest
-from discord.ui import Section, TextDisplay
+from discord.ui import Section, Separator, TextDisplay
 
 from commands.Events import config, milestones, shop
 from shared.Utility import panels, pickers
@@ -15,6 +15,7 @@ from tests.pressing import AMY, BEN, GUILD, control, press, typed, use
 from utils import replies
 
 INFO = config.CURRENCY_INFO
+REPLY = config.REPLY_EMOTE
 MORA = INFO["guild_mora"]["emoji"]
 SIGILS = INFO["guild_sigils"]["emoji"]
 NO, YES = replies.NO, replies.YES
@@ -161,9 +162,10 @@ async def pick(view, placeholder, value):
 
 
 HEAD = (
-    "## Mondstadt's Milestones\n"
-    "You earn each title or role automatically when your balance reaches its"
-    " amount, and you keep the ones you earned."
+    "## Mondstadt's Server Milestones\n"
+    f"{REPLY} *Unlike `/shop` items, all milestones cost `0`.*\n"
+    f"{REPLY} *You earn these roles and titles automatically when you reach each"
+    " threshold, and you keep the earlier ones.*"
 )
 
 
@@ -180,11 +182,14 @@ def test_the_command_keeps_its_name_and_has_no_options():
 async def test_no_milestones(store):
     view, it = await opened(store)
     it.response.defer.assert_awaited_once_with(ephemeral=False, thinking=True)
-    assert texts(view) == [HEAD, "There are no milestones yet."]
+    assert texts(view) == [
+        HEAD,
+        "### No Milestones Yet\nAn admin can add the first one.",
+    ]
     assert labels(view) == []
     view, it = await opened(store, admin=True)
     assert texts(view)[1] == (
-        "There are no milestones yet. Add the first one with **Edit Milestones**."
+        "### No Milestones Yet\nAdd the first one with **Edit Milestones**."
     )
     assert labels(view) == ["Edit Milestones"]
 
@@ -202,14 +207,19 @@ async def test_each_milestone_shows_its_reward_amount_and_whether_it_is_earned(s
     assert sent["ephemeral"] is False
     assert sent["allowed_mentions"].to_dict() == {"parse": []}
     assert texts(view) == [
-        f"{HEAD}\n<@{AMY}>, you have {MORA} **1,200** and {SIGILS} **3**.\n"
-        "-# Sorted by amount, high to low. Page 1 of 1.",
-        f"**Rich**\nEarn a lot\n{MORA} **5,000**",
-        f"**<@&500>**\n{MORA} **100**\n-# Earned",
-        f"**Unknown Role**\nwell done\n{MORA} **50**",
-        f"**Devout**\nwell done\n{SIGILS} **7**",
+        f"{HEAD}\n{REPLY} *<@{AMY}>, you have {MORA} **1,200** and {SIGILS} **3**."
+        " You earned `1` of `4`.*",
+        f"**1ㅤ Rich**\n> **Description:** Earn a lot\n> **Threshold:** {MORA} `5,000`\n"
+        "> **Progress:** `24%`",
+        f"**2ㅤ Knight**\n> **Role:** <@&500>\n> **Threshold:** {MORA} `100`\n"
+        f"> **Earned:** {YES}",
+        "**3ㅤ Unknown Role**\n> **Role:** Unknown Role\n> **Description:** well done\n"
+        f"> **Threshold:** {MORA} `50`\n> **Progress:** `100%`",
+        f"**4ㅤ Devout**\n> **Description:** well done\n> **Threshold:** {SIGILS} `7`\n"
+        "> **Progress:** `42%`",
+        "*Sorted by Threshold in Descending order*",
     ]
-    assert labels(view) == ["Sort the list", "Filter by currency"]
+    assert labels(view) == ["Sort by", "Filter by currency"]
     assert not [one for one in view.walk_children() if isinstance(one, Section)]
 
 
@@ -218,44 +228,48 @@ async def test_the_list_holds_eight_a_page_and_can_be_sorted_and_filtered(store)
         store.add(f"Rank {number:02}", number * 10)
     store.add("Devout", 7, currency="guild_sigils")
     view, it = await opened(store)
-    assert len(texts(view)) == 9 and texts(view)[0].endswith("Page 1 of 2.")
-    menu = control(view, "Sort the list")
+    assert len(texts(view)) == 10 and control(view, "Page 1 of 2").disabled
+    menu = control(view, "Sort by")
     assert [(o.label, str(o.emoji), o.default) for o in menu.options] == [
         ("Amount, Low to High", config.PRICE_UP_EMOTE, False),
         ("Amount, High to Low", config.PRICE_DOWN_EMOTE, True),
         ("Name, A to Z", config.NAME_UP_EMOTE, False),
         ("Name, Z to A", config.NAME_DOWN_EMOTE, False),
     ]
-    await pick(view, "Sort the list", "Name, A to Z")
-    assert texts(view)[1].startswith("**Devout**")
-    assert "Sorted by name, a to z." in texts(view)[0]
+    await pick(view, "Sort by", "Name, A to Z")
+    assert texts(view)[1].startswith("**1ㅤ Devout**")
+    assert texts(view)[-1] == "*Sorted by Name in Ascending order*"
+    assert control(view, "Sort by").options[2].default
     await pick(view, "Filter by currency", "guild_sigils")
-    assert len(texts(view)) == 2 and "Showing Server Sigils only." in texts(view)[0]
+    assert len(texts(view)) == 3
     await pick(view, "Filter by currency", "global_mora")
     assert texts(view)[1] == (
-        "No milestone counts Global Mora. Pick another currency in the filter."
+        f"### No Milestones Found\nNo milestone uses {INFO['global_mora']['emoji']}."
+        " Pick another currency in the filter."
     )
 
 
 async def test_someone_else_gets_their_own_copy(store):
     store.add("Rich")
+    store.add("Richer")
     view, it = await opened(store)
     other = member(BEN)
-    await use(view, control(view, "Sort the list"), other)
+    await use(view, control(view, "Sort by"), other)
     sent = other.followup.send.await_args.kwargs
     assert sent["ephemeral"] is True and sent["view"].owner_id == BEN
     assert isinstance(sent["view"], milestones.MilestoneView)
 
 
-async def test_an_expired_list_has_no_controls_and_names_the_command(store):
+async def test_an_expired_list_keeps_its_controls_turned_off(store):
     store.add("Rich")
     view, it = await opened(store, admin=True)
+    live = texts(view)
     view.retire()
     view.draw()
-    assert labels(view) == []
-    assert texts(view)[-1] == (
-        "-# These controls have timed out. Run `/milestones` again."
-    )
+    assert labels(view) == ["Edit Milestones"]
+    assert all(one.disabled for one in view.walk_children() if hasattr(one, "disabled"))
+    assert texts(view) == [*live, replies.EXPIRED]
+    assert live[-1] == "*Sorted by Threshold in Descending order*"
 
 
 async def test_only_admins_reach_the_editor(store):
@@ -291,7 +305,7 @@ async def test_the_fullest_list_fits_one_message(store):
     view.draw()
     sizes.append(measured(view))
     assert view.pages == 5
-    assert max(parts for parts, _ in sizes) == 22
+    assert max(parts for parts, _ in sizes) == 26
     assert max(text for _, text in sizes) < 3900
 
 
@@ -307,9 +321,10 @@ async def editing(store, name=None):
             section.accessory
             for section in panel.walk_children()
             if isinstance(section, Section)
-            and section.children[0].content.startswith(f"**{name}**")
+            and section.children[0].content.startswith(f"**{name}:**")
         ]
-        await use(panel, found[0], member(admin=True))
+        only = found[0] if found else control(panel, "Edit")
+        await use(panel, only, member(admin=True))
     return panel, it
 
 
@@ -325,10 +340,13 @@ async def fill(panel, label, *values):
 
 def lines(panel) -> dict:
     """Gives the panel's settings as {name: value}."""
-    found = {}
-    for text in texts(panel)[1:]:
-        name, _, value = text.partition("\n")
-        found[name.strip("*")] = value
+    found, name = {}, None
+    for line in "\n".join(texts(panel)[1:]).split("\n"):
+        if line.startswith("**") and ":** " in line:
+            name, _, value = line.removeprefix("**").partition(":** ")
+            found[name] = value
+        else:
+            found[name] = f"{found[name]}\n{line}"
     return found
 
 
@@ -339,19 +357,19 @@ async def test_the_panel_is_private_and_lists_every_milestone(store):
     panel, it = await editing(store)
     assert it.followup.send.await_args.kwargs["ephemeral"] is True
     assert texts(panel)[0] == (
-        "## Milestones\nMembers earn these titles and roles when their balance reaches an amount."
+        "## 🏆 Milestones\nMembers earn these titles and roles when their balance reaches an amount."
     )
     assert lines(panel) == {
-        "Add Milestone": "A new milestone is a title earned with Server Mora, and members"
-        " who already have the amount get it at once. Open it afterwards to give a"
-        " role or to count another currency.",
+        "Add Milestone": "A title earned with Server Mora\n*Members already over the"
+        " amount get it at once. Edit a milestone to give a role or count another"
+        " currency.*",
         "Rich": f"{MORA} **5,000**",
         "@Knight": f"{SIGILS} **100**",
-        "Unfinished": f"{MORA} **0**, hidden from members until it has a name",
+        "Unfinished": f"{MORA} **0**, hidden until it has a name",
     }
-    assert labels(panel) == ["Add Milestone"] + ["Edit Milestone"] * 3
+    assert labels(panel) == ["Add Milestone"] + ["Edit"] * 3
     other = member(BEN, admin=True)
-    await use(panel, control(panel, "Edit Milestone"), other)
+    await use(panel, control(panel, "Edit"), other)
     other.response.send_message.assert_awaited_once_with(
         replies.NOT_YOURS, ephemeral=True
     )
@@ -382,7 +400,6 @@ async def test_adding_a_milestone_gives_it_to_members_who_qualify(store):
         "Amount",
         "Currency",
         "Remove Milestone",
-        "All Milestones",
     ]
 
 
@@ -414,12 +431,11 @@ async def test_an_opened_milestone_shows_every_setting(store):
     panel, it = await editing(store, "Rich")
     assert lines(panel) == {
         "Name": "**Rich**",
-        "Role": "Members get the name as a title. Pick a role to give the role instead.",
+        "Role": "None, the name is the title",
         "Description": "Earn a lot",
         "Amount": f"{SIGILS} **5,000**",
         "Currency": "Server Sigils",
-        "Remove Milestone": "Deletes this milestone and takes it from every member who earned it.",
-        "All Milestones": "Go back to the list of milestones.",
+        "Remove Milestone": "Members who earned it lose it",
     }
     assert labels(panel) == [
         "Change Name",
@@ -428,9 +444,9 @@ async def test_an_opened_milestone_shows_every_setting(store):
         "Change Amount",
         "Select a currency",
         "Remove Milestone",
-        "Show Milestones",
+        "Back",
     ]
-    await use(panel, control(panel, "Show Milestones"), member(admin=True))
+    await use(panel, control(panel, "Back"), member(admin=True))
     assert panel.opened is None
 
 
@@ -451,7 +467,7 @@ async def test_renaming_carries_holders_over_and_rechecks(store):
         " and took it from 2 members under it."
     ]
     assert panel.opened == "500"
-    assert lines(panel)["Role"] == "Members who reach the amount get the role."
+    assert lines(panel)["Role"] == "<@&500>"
     for bad, reason in (
         ("Poor", milestones.TAKEN),
         ("_new_2", shop.BAD_NAME),
@@ -622,3 +638,31 @@ async def test_an_unfinished_milestone_is_not_awarded_in_the_background(pool):
     await helperFunctions.check_milestones(pool, AMY, GUILD, None, client)
     held = await helperFunctions.get_user_inventory(pool, AMY, GUILD)
     assert [item[0] for item in held] == ["Rich"]
+
+
+def test_progress_is_only_the_percentage():
+    assert milestones.progress(0, 100) == "`0%`"
+    assert milestones.progress(99, 100) == "`99%`"
+    assert milestones.progress(250, 100) == "`100%`"
+    assert milestones.progress(-5, 100) == "`0%`"
+    assert milestones.progress(0, 0) == "`100%`"
+
+
+async def test_a_paged_panel_has_the_shared_page_buttons_as_its_last_row(store):
+    for number in range(30):
+        store.add(f"Rank {number:02}", number)
+    panel, it = await editing(store)
+    frame = panel.children[0]
+    assert not [
+        one
+        for one in frame.children
+        if isinstance(one, Separator) and one.spacing is discord.SeparatorSpacing.large
+    ]
+    assert [one.label for one in frame.children[-1].children] == [
+        None,
+        "Previous",
+        f"Page 1 of {panel.pages}",
+        "Next",
+        None,
+    ]
+    json.dumps(panel.to_components())

@@ -9,6 +9,7 @@ from commands.Events.config import (
     BALANCE_COMMAND,
     DEFAULT_CHAT_MSG_RANGE,
     DEFAULT_CHAT_RANGE,
+    REPLY_EMOTE,
     SIGIL_CURRENCY_NAME,
     SIGIL_EMOTE,
     SIGILS_MESSAGE_EMOTE,
@@ -106,9 +107,10 @@ class DailySigilSystem:
         await add_sigils(self.pool, uid, gid, earned, message.channel.id, client)
         try:
             await message.channel.send(
-                f"{SIGILS_MESSAGE_EMOTE} {message.author.mention} earned {SIGIL_EMOTE} **{earned} {SIGIL_CURRENCY_NAME}** "
-                f"for chatting actively! *(Daily Cap: `{had + earned}/{int(cap)}`)*\n"
-                f"> -# <a:clock:1382887924273774754> Resets <t:{get_next_reset_unix()}:R>. Use {SlashCommand(BALANCE_COMMAND)} to check your progress!"
+                f"{SIGILS_MESSAGE_EMOTE} {message.author.mention} earned {SIGIL_EMOTE} `{earned}` {SIGIL_CURRENCY_NAME} "
+                f"for chatting actively!\n"
+                f"{REPLY_EMOTE} *Today you have `{had + earned}/{int(cap)}`, and the cap resets <t:{get_next_reset_unix()}:R>. "
+                f"Use {SlashCommand(BALANCE_COMMAND)} to see your {SIGIL_CURRENCY_NAME}.*"
             )
         except Exception:
             pass

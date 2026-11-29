@@ -14,13 +14,16 @@ from commands.Events.config import (
     DROP_WEIGHTS,
     MORA_EMOTE,
     NO_EMOTE,
+    REPLY_EMOTE,
     XP_BONUS_CHANCE,
+    YES_EMOTE,
 )
 from commands.Events.helperFunctions import (
     TierRewardsView,
     addMora,
     get_channel_mora_multiplier,
 )
+from shared.Utility.replies import switch_off
 
 NOT_YOUR_PACK = f"{NO_EMOTE} This isn't your drop pack. Earn XP to unlock your own."
 
@@ -50,14 +53,17 @@ class DropPackView(View):
         self.total_mora = 0
 
     async def on_timeout(self):
-        for child in self.children:
-            child.disabled = True
+        """Leaves the button in place, turned off, and says the pack expired."""
+        switch_off(self)
         try:
-            await self.message.edit(view=self)
-        except discord.NotFound:
+            await self.message.edit(
+                content=f"⏳ Time's up. <@{self.user_id}> didn't open every drop, so this pack expired.",
+                view=self,
+            )
+        except discord.HTTPException:
             pass
 
-    @discord.ui.button(label="Open Drop", style=discord.ButtonStyle.green, emoji="🎁")
+    @discord.ui.button(label="Open Drop", emoji="🎁", style=discord.ButtonStyle.green)
     async def open_drop(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ):
@@ -78,12 +84,11 @@ class DropPackView(View):
         embed = interaction.message.embeds[0]
         if self.current_index == 1:
             embed.description += "\n"
-        embed.description += f"\n-# **Drop #{self.current_index}:** {drop['type']} - {MORA_EMOTE} `{drop['amount']:,}`"
+        embed.description += f"\n> **Drop {self.current_index}:** {drop['type']}, {MORA_EMOTE} `{drop['amount']:,}`"
 
         if self.current_index < len(self.drops):
-            embed.set_footer(
-                text=f"{len(self.drops) - self.current_index} drops remaining..."
-            )
+            left = len(self.drops) - self.current_index
+            embed.set_footer(text=f"{left} drop{'s' if left != 1 else ''} left.")
             await interaction.response.edit_message(embed=embed)
         else:
             text, addedMora = await addMora(
@@ -94,18 +99,18 @@ class DropPackView(View):
                 self.guild_id,
                 interaction.client,
             )
-            embed.title = "🎉 Drop Pack Summary"
-            embed.description += f"\n\n**Total:** {MORA_EMOTE} `{text}`"
+            embed.description += f"\n> **Total:** {MORA_EMOTE} `{text}`"
 
             if self.xp_bonus:
-                embed.description += f"\n✨ **Bonus Reward:** +{BONUS_XP} XP!"
+                embed.description += f"\n> **Bonus:** ✨ `+{BONUS_XP:,}` XP"
 
             embed.set_footer(text=None)
-            button.label = "Complete"
+            button.label = "Opened"
+            button.emoji = YES_EMOTE
             button.style = discord.ButtonStyle.grey
             button.disabled = True
-            self.add_item(DropPackDelete())
             await interaction.response.edit_message(embed=embed, view=self)
+            self.stop()
 
             from commands.Events.games.common import add_xp
             from commands.Events.quests import update_quest
@@ -141,23 +146,6 @@ class DropPackView(View):
             )
 
 
-class DropPackDelete(discord.ui.Button):
-    """Lets the member who opened a pack delete its message."""
-
-    def __init__(self):
-        super().__init__(
-            style=discord.ButtonStyle.grey,
-            custom_id="persistent_drop_pack_delete",
-            emoji="<a:delete:1372423674640207882>",
-        )
-
-    async def callback(self, interaction: discord.Interaction):
-        if str(interaction.user.id) not in interaction.message.content:
-            await interaction.response.send_message(NOT_YOUR_PACK, ephemeral=True)
-        else:
-            await interaction.message.delete()
-
-
 async def create_drop_pack(
     guild_id, user_id, channel, is_elite, is_bonus, tier, client=None
 ):
@@ -168,20 +156,24 @@ async def create_drop_pack(
     drops = generate_drops(mora_mult)
     xp_bonus = random.random() < XP_BONUS_CHANCE
 
+    title = f"{'Elite ' if is_elite else ''}{'Bonus ' if is_bonus else ''}Drop Pack"
     if is_bonus:
-        title = f"{'Elite ' if is_elite else ''}New Bonus Drop Pack"
         description = (
-            f"<@{user_id}>, you've earned a bonus drop pack for "
-            "earning 2,500 XP beyond tier 31!\nClick below to reveal your drops."
+            f"<@{user_id}>, you earned a bonus drop pack for earning 2,500 XP"
+            " past the last tier!"
         )
     else:
-        title = f"{'Elite Reward: ' if is_elite else ''}New Drop Pack"
-        description = f"<@{user_id}>, you've reached tier `{tier}` and unlocked a drop pack!\nClick below to reveal your drops."
+        description = (
+            f"<@{user_id}>, you reached tier `{tier}` and unlocked a drop pack!"
+        )
+    description += (
+        f"\n{REPLY_EMOTE} *Press **Open Drop** to reveal your drops one by one.*"
+    )
 
     embed = discord.Embed(
         title=title, description=description, color=0xFA0ADD if is_elite else 0xFFD700
     )
-    embed.set_footer(text=f"{len(drops)} drops incoming!")
+    embed.set_footer(text=f"{len(drops)} drops inside.")
 
     view = DropPackView(guild_id, user_id, drops, xp_bonus)
     message = await channel.send(

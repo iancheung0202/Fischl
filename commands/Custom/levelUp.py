@@ -3,7 +3,6 @@ import io
 
 import discord
 from discord.ext import commands
-from PIL import Image, ImageDraw, ImageFont
 
 from commands.Events.helperFunctions import addMora
 
@@ -127,11 +126,15 @@ class ShowPerksBulletin(discord.ui.View):
 
 async def picture(asset):
     """Downloads a Discord avatar or role icon as a still image."""
+    from PIL import Image
+
     return Image.open(io.BytesIO(await asset.with_static_format("png").read()))
 
 
 def write(card, where, text, size, fill):
     """Writes one line of text on a card."""
+    from PIL import ImageDraw, ImageFont
+
     font = ImageFont.truetype(FONT, size)
     ImageDraw.Draw(card).text(where, text, font=font, fill=fill)
 
@@ -149,6 +152,8 @@ def keep_going(level):
 
 def draw(server, member, level, avatar, icon, title, footer):
     """Draws a level-up card and gives it as a file ready to send."""
+    from PIL import Image, ImageDraw
+
     card = Image.open(f"./assets/{server}-levelbg.png")
     mask = Image.new("L", (avatar.size[0] * 2, avatar.size[1] * 2), 0)
     ImageDraw.Draw(mask).ellipse((0, 0) + mask.size, fill=255)
@@ -203,6 +208,8 @@ async def jinhsi_card(member, level):
         avatar = await picture(member.avatar.with_size(256))
     except Exception as e:
         print(f"Error loading user avatar: {e}")
+        from PIL import Image
+
         avatar = Image.open("./assets/DefaultIcon.png")
     try:
         icon = await picture(role.icon)

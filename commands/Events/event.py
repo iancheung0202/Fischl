@@ -2,7 +2,6 @@ import asyncio
 import datetime
 import logging
 import random
-import re
 import time
 
 import discord
@@ -12,9 +11,12 @@ from discord.ext import commands, tasks
 from commands.Events.chat import DailySigilSystem
 from commands.Events.chests import DailyChestSystem
 from commands.Events.config import (
+    BALANCE_COMMAND,
     LETTER_LIST,
+    MINIGAME_TITLES,
     MORA_EMOTE,
     NO_EMOTE,
+    REPLY_EMOTE,
     TIPS,
     YES_EMOTE,
     profile_link_button,
@@ -45,6 +47,7 @@ from commands.Events.helperFunctions import (
 )
 from commands.Events.quests import update_quest
 from commands.Events.trackData import check_tier_rewards
+from utils.commands import SlashCommand
 from utils.replies import WENT_WRONG
 
 # The order is saved data: a channel's list of minigames names them by their letter in LETTER_LIST.
@@ -77,6 +80,12 @@ EVENTS = [
     ticTacTok,
 ]
 LETTER_TO_EVENT = dict(zip(LETTER_LIST, EVENTS))
+# Each minigame's name as members read it everywhere: in its own messages, in the settings and in /summon.
+TITLES = {event.__name__: title for event, title in zip(EVENTS, MINIGAME_TITLES)}
+NO_SUMMONS = (
+    f"{NO_EMOTE} You don't have any minigame summons left. You earn more on the"
+    f" Progression Track, which {SlashCommand(BALANCE_COMMAND)} shows."
+)
 MORA_ADMINS = (OWNER, 1251949796210638989, 885217186468229140)
 IGNORED_MEMBER = 1006694571167719527
 MANUAL_CHANNEL = 10
@@ -91,10 +100,8 @@ active_channels = set()
 
 
 def display_name(event) -> str:
-    """Gives a minigame's name as members read it, such as "Defeat the Boss"."""
-    words = re.sub(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", event.__name__)
-    name = words.replace("The", "the").title().replace("The", "the")
-    return name.replace("Pfp", "PFP").replace("Hsr", "HSR")
+    """Gives a minigame's name as members read it, such as "Boss Battle Blitz"."""
+    return TITLES[event.__name__]
 
 
 class ChannelCache:
@@ -173,7 +180,7 @@ class TheEventItself(commands.Cog):
             MORA_ENTRY, uid, message.guild.id, MANUAL_CHANNEL, int(time.time()), mora
         )
         await message.reply(
-            f"{YES_EMOTE} I added {MORA_EMOTE} `{mora:,}` to <@{uid}>'s inventory.\n-# This is not boosted and doesn't count towards quests."
+            f"{YES_EMOTE} I added {MORA_EMOTE} `{mora:,}` to <@{uid}>'s inventory. It is not boosted and doesn't count towards quests."
         )
 
     async def add_xp(self, message) -> None:
@@ -257,7 +264,7 @@ class TheEventItself(commands.Cog):
             view.add_item(profile_link_button())
             await channel.send(
                 embed=discord.Embed(
-                    description=f"Since chat is relatively active, I'm dropping a random event in `3 seconds`.\n-# ***Tip:** {random.choice(TIPS)}*",
+                    description=f"Chat is active, so a random minigame starts in `3` seconds.\n{REPLY_EMOTE} *Tip: {random.choice(TIPS)}*",
                     color=discord.Color.orange(),
                 ),
                 view=view,
@@ -305,29 +312,31 @@ class Summon(commands.Cog):
     @app_commands.autocomplete(minigame=minigame_autocomplete)
     @app_commands.describe(minigame="The minigame to start")
     async def summon(self, interaction: discord.Interaction, minigame: str):
-        await interaction.response.defer()
         event = self.minigame_mapping.get(minigame)
         if not event:
-            return await interaction.followup.send(
-                f"{NO_EMOTE} That isn't a minigame. Pick one from the list."
+            return await interaction.response.send_message(
+                f"{NO_EMOTE} That isn't a minigame. Pick one from the list.",
+                ephemeral=True,
             )
+        await interaction.response.defer()
         spent = await self.spend(
             interaction.client.pool, interaction.guild.id, interaction.user.id
         )
         if not spent:
-            return await interaction.followup.send(
-                f"{NO_EMOTE} You don't have any minigame summons left. Earn more on the Progression Track."
-            )
+            await interaction.delete_original_response()
+            return await interaction.followup.send(NO_SUMMONS, ephemeral=True)
         left, encore = spent
-        footer = f"You have {left} summon{'s' if left != 1 else ''} left."
+        description = (
+            f"{interaction.user.mention} started **{self.names[minigame]}**.\n"
+            f"> **Summons Left:** `{left:,}`"
+        )
         if encore:
-            footer += " | 🎭 Encore! This summon was not used up."
+            description += f"\n{REPLY_EMOTE} *🎭 Encore! This summon was not used up.*"
         embed = discord.Embed(
             title=":magnet: Minigame Summoned",
-            description=f"{interaction.user.mention} started the **{self.names[minigame]}** minigame.",
+            description=description,
             color=discord.Color.green(),
         )
-        embed.set_footer(text=footer)
         await interaction.followup.send(embed=embed)
         await update_quest(
             interaction.user.id,
@@ -336,7 +345,11 @@ class Summon(commands.Cog):
             {"summon_minigame": 1},
             interaction.client,
         )
-        await event(interaction.channel, interaction.client)
+        try:
+            await event(interaction.channel, interaction.client)
+        except Exception as error:
+            logging.exception("Summoned minigame crashed")
+            await report_crash(interaction.client, interaction.channel, error)
 
 
 async def setup(bot: commands.Bot) -> None:

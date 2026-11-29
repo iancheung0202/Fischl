@@ -30,11 +30,10 @@ async def dm(user, embed):
 def granted(guild, rewards):
     """Gives the DM listing the rewards paid out for earlier tiers."""
     return discord.Embed(
-        title="🎁 Elite Rewards Granted!",
+        title="🎁 Elite Rewards Granted",
         description=(
-            f"Your elite rewards have been processed for **{guild.name}**!\n\n"
-            "***You've received these elite rewards from previous tiers:***\n\n"
-            + "\n".join(rewards)
+            f"Your Elite Track in **{guild.name}** is on. You got the Elite rewards"
+            " of the tiers you had already reached:\n\n" + "\n".join(rewards)
         ),
         color=0xFA0ADD,
     )
@@ -44,16 +43,16 @@ def activated(server, server_id, timestamp, rewards):
     """Gives the DM that says the Elite Track is on and until when."""
     server_name = server.name if server else f"Server {server_id}"
     rewards_message = (
-        "***You've also automatically received these elite rewards from previous tiers:***\n\n"
+        "You also got the Elite rewards of the tiers you had already reached:\n\n"
         + "\n".join(rewards)
         if rewards
-        else "⭐ *No elite rewards from previous tiers are automatically claimed.*"
+        else "There were no Elite rewards from earlier tiers to give you."
     )
     return discord.Embed(
         title=f"{MONEYDANCE_EMOTE} Elite Track Activated!",
         description=(
-            f"🎉 You now have sweet perks in **{server_name}**! Enjoy!\n"
-            f"⏰ Expires on <t:{int(timestamp)}> (<t:{int(timestamp)}:R>)\n\n"
+            f"🎉 You now have Elite perks in **{server_name}**. Enjoy!\n"
+            f"> **Expires:** <t:{int(timestamp)}> (<t:{int(timestamp)}:R>)\n\n"
             f"{rewards_message}"
         ),
         color=0xFA0ADD,

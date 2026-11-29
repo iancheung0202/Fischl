@@ -1,6 +1,7 @@
 """Daily, weekly and monthly quests: handing them out, counting progress and paying XP."""
 
 import asyncio
+import contextlib
 import datetime
 import json
 import random
@@ -231,8 +232,8 @@ async def advance(pool, member, duration, rows, quest_dict, boost):
             reward = boosted(QUEST_XP_REWARDS[duration], boost)
             xp += reward
             lines.append(
-                f"{YES_EMOTE} **{QUEST_DESCRIPTIONS[kind]}** ({duration}): "
-                f"`{quests[kind]['goal']}` ‎ {FORWARD} ‎ `+{reward}` XP"
+                f"{YES_EMOTE} **{QUEST_DESCRIPTIONS[kind]}** ({duration.title()}): "
+                f"`{quests[kind]['goal']:,}` ‎ {FORWARD} ‎ `+{reward:,}` XP"
             )
 
     if changed:
@@ -253,7 +254,7 @@ async def advance(pool, member, duration, rows, quest_dict, boost):
         bonus = boosted(QUEST_BONUS_XP[duration], boost)
         xp += bonus
         lines.append(
-            f"<a:legacy:1345876714240213073> *Completed all {duration} quests* ‎ {FORWARD} ‎ `+{bonus}` XP"
+            f"<a:legacy:1345876714240213073> **All {duration} quests completed** ‎ {FORWARD} ‎ `+{bonus:,}` XP"
         )
         async with pool.acquire() as conn:
             await conn.execute(PAID, *member, duration)
@@ -278,14 +279,15 @@ async def announce(userID, guildID, channelID, total_xp, lines, client):
         client=client,
         pool=client.pool,
     )
-    desc = "\n".join(lines) + f"\n\n**Total XP earned:** `{total_xp}` XP"
-    await channel.send(
-        content=f"<@{userID}>",
-        embed=discord.Embed(
-            title="🎉 Quests Completed!", description=desc, color=0x22D65E
-        ),
-        view=TierRewardsView(free_embed, elite_embed),
-    )
+    desc = "\n".join(lines) + f"\n> **Total:** `+{total_xp:,}` XP"
+    with contextlib.suppress(discord.HTTPException):
+        await channel.send(
+            content=f"<@{userID}>",
+            embed=discord.Embed(
+                title="🎉 Quests Completed!", description=desc, color=0x22D65E
+            ),
+            view=TierRewardsView(free_embed, elite_embed),
+        )
 
 
 async def update_quest(

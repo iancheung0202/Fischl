@@ -1,43 +1,20 @@
+import contextlib
 from typing import List, Optional
 
 import discord
-from discord.ui import Button, Select, View
+from discord.ui import View
 
+from shared.Utility.panels import FIRST_EMOJI as SUPER_PREV_EMOJI
+from shared.Utility.panels import LAST_EMOJI as SUPER_NEXT_EMOJI
+from shared.Utility.panels import NEXT, NEXT_EMOJI, PREVIOUS
+from shared.Utility.panels import PREVIOUS_EMOJI as PREV_EMOJI
+from shared.Utility.panels import page_of, switch_off
 from utils.replies import NOT_YOURS
-
-SUPER_PREV_EMOJI = "<:fastbackward:1351972112696479824>"
-PREV_EMOJI = "<:backarrow:1351972111010369618>"
-NEXT_EMOJI = "<:rightarrow:1351972116819480616>"
-SUPER_NEXT_EMOJI = "<:fastforward:1351972114433048719>"
-
-
-class BaseSortSelect(discord.ui.Select):
-    def __init__(self, options_list, default, initial_author=None, custom_id="sort"):
-        self.initial_author = initial_author
-        options = []
-
-        for label, emoji in options_list:
-            options.append(
-                discord.SelectOption(
-                    label=label,
-                    emoji=emoji,
-                    default=(label == default),
-                )
-            )
-
-        super().__init__(
-            placeholder="Choose the Sorting",
-            max_values=1,
-            min_values=1,
-            options=options,
-            custom_id=custom_id,
-        )
-
-    async def callback(self, interaction: discord.Interaction):
-        raise NotImplementedError("Subclasses must implement callback()")
 
 
 class BasePaginationView(View):
+    """The page buttons under a list of embeds, the same five every list has, left out when there is one page; they stay, greyed out, once the view times out."""
+
     def __init__(
         self,
         pages: List[discord.Embed],
@@ -49,18 +26,9 @@ class BasePaginationView(View):
         self.page = 0
         self.initial_author = initial_author
         self.message: Optional[discord.Message] = None
-        self.original_footers = [
-            page.footer.text if page.footer else None for page in pages
-        ]
-
-        if self.pages:
-            first_page = self.pages[0]
-            footer_text = f"Page 1 of {len(self.pages)}"
-            if self.original_footers[0]:
-                footer_text += f" • {self.original_footers[0]}"
-            first_page.set_footer(text=footer_text)
-
         self._update_button_states()
+        if len(pages) < 2:
+            self.clear_items()
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if self.initial_author and self.initial_author != interaction.user:
@@ -69,113 +37,60 @@ class BasePaginationView(View):
                 ephemeral=True,
             )
             return False
+        if self.message is None:
+            self.message = interaction.message
         return True
 
     def _update_button_states(self) -> None:
-        is_first_page = self.page == 0
-        is_last_page = self.page == len(self.pages) - 1
-        is_single_page = len(self.pages) == 1
-
-        for child in self.children:
-            if isinstance(child, Button):
-                if child.custom_id == "super_prev":
-                    child.disabled = is_first_page or is_single_page
-                elif child.custom_id == "prev":
-                    child.disabled = is_first_page or is_single_page
-                elif child.custom_id == "super_next":
-                    child.disabled = is_last_page or is_single_page
-                elif child.custom_id == "next":
-                    child.disabled = is_last_page or is_single_page
+        """Greys out the ways past either end and writes where the member is on the middle button."""
+        last = max(0, len(self.pages) - 1)
+        self.super_prev_button.disabled = self.prev_button.disabled = self.page == 0
+        self.super_next_button.disabled = self.next_button.disabled = self.page >= last
+        self.here_button.label = page_of(self.page, last + 1)
 
     async def on_timeout(self) -> None:
-        self.clear_items()
-        self.add_item(
-            Button(label="Timed out", style=discord.ButtonStyle.grey, disabled=True)
-        )
-
-        try:
-            message = self.message
-            if isinstance(message, discord.InteractionCallbackResponse):
-                message = message.resource
-            if message:
+        """Greys out every control in place, so the page stays readable and nothing vanishes."""
+        switch_off(self)
+        message = self.message
+        if isinstance(message, discord.InteractionCallbackResponse):
+            message = message.resource
+        if message:
+            with contextlib.suppress(discord.HTTPException):
                 await message.edit(view=self)
-        except discord.NotFound:
-            pass
-
         self.stop()
 
-    @discord.ui.button(
-        style=discord.ButtonStyle.grey,
-        custom_id="super_prev",
-        emoji=SUPER_PREV_EMOJI,
-    )
+    async def show(self, interaction: discord.Interaction, page: int) -> None:
+        """Turns to a page."""
+        self.page = max(0, min(page, len(self.pages) - 1))
+        self._update_button_states()
+        await interaction.response.edit_message(embed=self.pages[self.page], view=self)
+
+    @discord.ui.button(emoji=SUPER_PREV_EMOJI, custom_id="super_prev")
     async def super_prev_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
-        self.page = 0
-        self._update_button_states()
-        embed = self.pages[self.page]
-        footer_text = f"Page {self.page + 1} of {len(self.pages)}"
-        if self.original_footers[self.page]:
-            footer_text += f" • {self.original_footers[self.page]}"
-        embed.set_footer(text=footer_text)
-        await interaction.response.edit_message(embed=embed, view=self)
+        await self.show(interaction, 0)
 
-    @discord.ui.button(
-        style=discord.ButtonStyle.grey,
-        custom_id="prev",
-        emoji=PREV_EMOJI,
-    )
+    @discord.ui.button(label=PREVIOUS, emoji=PREV_EMOJI, custom_id="prev")
     async def prev_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
-        if self.page > 0:
-            self.page -= 1
-        else:
-            self.page = len(self.pages) - 1
+        await self.show(interaction, self.page - 1)
 
-        self._update_button_states()
-        embed = self.pages[self.page]
-        footer_text = f"Page {self.page + 1} of {len(self.pages)}"
-        if self.original_footers[self.page]:
-            footer_text += f" • {self.original_footers[self.page]}"
-        embed.set_footer(text=footer_text)
-        await interaction.response.edit_message(embed=embed, view=self)
+    @discord.ui.button(custom_id="here", disabled=True)
+    async def here_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        """Only shows the page; it cannot be pressed."""
 
-    @discord.ui.button(
-        style=discord.ButtonStyle.grey,
-        custom_id="next",
-        emoji=NEXT_EMOJI,
-    )
+    @discord.ui.button(label=NEXT, emoji=NEXT_EMOJI, custom_id="next")
     async def next_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
-        if self.page < len(self.pages) - 1:
-            self.page += 1
-        else:
-            self.page = 0
+        await self.show(interaction, self.page + 1)
 
-        self._update_button_states()
-        embed = self.pages[self.page]
-        footer_text = f"Page {self.page + 1} of {len(self.pages)}"
-        if self.original_footers[self.page]:
-            footer_text += f" • {self.original_footers[self.page]}"
-        embed.set_footer(text=footer_text)
-        await interaction.response.edit_message(embed=embed, view=self)
-
-    @discord.ui.button(
-        style=discord.ButtonStyle.grey,
-        custom_id="super_next",
-        emoji=SUPER_NEXT_EMOJI,
-    )
+    @discord.ui.button(emoji=SUPER_NEXT_EMOJI, custom_id="super_next")
     async def super_next_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
-        self.page = len(self.pages) - 1
-        self._update_button_states()
-        embed = self.pages[self.page]
-        footer_text = f"Page {self.page + 1} of {len(self.pages)}"
-        if self.original_footers[self.page]:
-            footer_text += f" • {self.original_footers[self.page]}"
-        embed.set_footer(text=footer_text)
-        await interaction.response.edit_message(embed=embed, view=self)
+        await self.show(interaction, len(self.pages) - 1)

@@ -5,7 +5,6 @@ import re
 import discord
 from discord import app_commands
 from discord.ext import commands
-from PIL import Image, ImageChops, ImageColor, ImageDraw, ImageFont
 
 from commands.Utility.color import BAD_HEX
 from utils.replies import NO, say
@@ -18,6 +17,8 @@ TOO_LONG = f"{NO} Your text can be at most 30 characters. Split it up and run th
 
 def draw(colour, phrase):
     """Draws the phrase on a see-through strip and gives it as a file to send."""
+    from PIL import Image, ImageChops, ImageDraw, ImageFont
+
     strip = Image.new("RGB", SIZE, BACKGROUND)
     font = ImageFont.truetype(FONT, 200)
     ImageDraw.Draw(strip).text((20, 0), phrase, font=font, fill=colour)
@@ -57,6 +58,8 @@ class Text(commands.Cog):
             color = "#" + color
         if not re.search(r"^#(?:[0-9a-fA-F]{3}){1,2}$", color):
             return await say(interaction, BAD_HEX)
+
+        from PIL import ImageColor
 
         colour = ImageColor.getcolor(color, "RGB")
         file = await asyncio.to_thread(draw, colour, phrase)

@@ -1,24 +1,32 @@
 import asyncio
+import logging
 import random
 import time
 
 import discord
 
-from commands.Events.config import CURRENCY_EMOTES, MORA_EMOTE, NO_EMOTE, YES_EMOTE
+from commands.Events.config import CURRENCY_EMOTES, NO_EMOTE, YES_EMOTE
 from commands.Events.games.common import (
+    LOST,
+    WON,
+    coins,
     count,
     delete_soon,
     earn,
+    fact,
+    notice,
     prize,
+    show,
+    timed_out,
     took_part,
     user_and_title,
 )
+from shared.Utility.replies import switch_off
 
 SECONDS = 300
-
-
-def notice(title: str, description: str, color) -> discord.Embed:
-    return discord.Embed(title=title, description=description, color=color)
+EGG_WALK = "Egg Walk"
+MYSTERY_NUMBER = "Guess The Mystery Number"
+COUNTING = "Currency Counting"
 
 
 async def eggWalk(channel, client):
@@ -26,8 +34,10 @@ async def eggWalk(channel, client):
     start = time.time()
     message = await channel.send(
         embed=notice(
-            "Eggwalk",
-            f"**Members must alternate!** Start at 1 and count to 10. \nEach number you type will earn you {MORA_EMOTE} `{reward}` if successful.",
+            EGG_WALK,
+            "Count from 1 to 10 in chat, one number per message. **Nobody may"
+            " count twice in a row.**\nEach number you type wins you"
+            f" {coins(reward)} if the count reaches 10.",
             discord.Color.dark_purple(),
         )
     )
@@ -42,7 +52,7 @@ async def eggWalk(channel, client):
             await answer.add_reaction(NO_EMOTE)
         except Exception:
             return False
-        await answer.reply(embed=notice("Eggwalk", description, discord.Color.red()))
+        await answer.reply(embed=notice(EGG_WALK, description, LOST))
         return True
 
     while number <= 10:
@@ -53,27 +63,27 @@ async def eggWalk(channel, client):
                 timeout=max(start + SECONDS - time.time(), 0),
             )
         except asyncio.TimeoutError:
-            return await message.edit(
-                embed=notice(
-                    "Eggwalk - Time Out!",
-                    "⏳ The game is not finished in time!",
-                    discord.Color.light_grey(),
-                )
+            await show(
+                message,
+                embed=timed_out(EGG_WALK, f"The count stopped at `{number - 1}`."),
             )
+            return
         try:
             if not answer.content.isnumeric():
                 continue
             if answer.content.strip() != str(number):
                 if await failed(
                     answer,
-                    f"Wrong number. Next number should be `{number}`! Better luck next time!",
+                    f"Wrong number. The next number was `{number}`, so the count"
+                    " is over.",
                 ):
                     break
                 continue
             if answer.author == previous:
                 if await failed(
                     answer,
-                    f"{answer.author.mention} did not alternate! Good luck next time!",
+                    f"{answer.author.mention} counted twice in a row, so the count"
+                    " is over.",
                 ):
                     break
                 continue
@@ -84,8 +94,8 @@ async def eggWalk(channel, client):
             number += 1
             previous = answer.author
             typed[previous.id] = typed.get(previous.id, 0) + 1
-        except Exception as error:
-            print(f"Eggwalk: {error}")
+        except Exception:
+            logging.exception("Egg Walk stopped")
             return
 
     if number <= 10:
@@ -94,13 +104,9 @@ async def eggWalk(channel, client):
     for uid, numbers in typed.items():
         text, earned[uid] = await earn(client, channel, uid, numbers * reward)
         name = await user_and_title(uid, channel.guild.id, client.pool)
-        lines.append(f"-# - {name}: {numbers} numbers → {MORA_EMOTE} `{text}`")
+        lines.append(f"- {name} typed `{numbers}` and won {coins(text)}")
     await message.reply(
-        embed=notice(
-            "Eggwalk - Success!",
-            "Good job everyone! That is not an easy task!\n\n" + "\n".join(lines),
-            discord.Color.green(),
-        )
+        embed=notice(EGG_WALK, "The count reached 10!\n\n" + "\n".join(lines), WON)
     )
     for uid in typed:
         await count(client, channel, uid, earned[uid], start)
@@ -129,8 +135,7 @@ class GuessNumberButton(discord.ui.Button):
         view.winner_text, view.earned = await earn(
             interaction.client, interaction.channel, view.winner_id, view.reward
         )
-        for child in view.children:
-            child.disabled = True
+        switch_off(view)
         view.stop()
         await interaction.response.defer()
 
@@ -152,9 +157,9 @@ async def guessTheNumber(channel, client):
     reward = await prize(client, channel, 3000, 5000)
     start = time.time()
     embed = notice(
-        "Guess The Mystery Number",
-        "First to guess what number in **between 1 and 10 (inclusive)** I am thinking of "
-        f"will earn {MORA_EMOTE} `{reward}`.",
+        MYSTERY_NUMBER,
+        "I'm thinking of a number from 1 to 10. First to guess it wins"
+        f" {coins(reward)}.",
         discord.Color.dark_purple(),
     )
     view = GuessNumberView(random.randint(1, 10), reward)
@@ -162,20 +167,20 @@ async def guessTheNumber(channel, client):
     await view.wait()
 
     if view.winner_id:
-        embed.color = discord.Color.green()
+        embed.color = WON
         name = await user_and_title(view.winner_id, channel.guild.id, client.pool)
         embed.description += (
-            f"\n\n🏆 {name} got it and earned {MORA_EMOTE} `{view.winner_text}`."
+            f"\n\n{name} guessed `{view.target_number}` and won"
+            f" {coins(view.winner_text)}."
         )
     else:
-        embed = notice(
-            "Guess The Mystery Number",
-            "⏳ Was it really that hard to guess a number between 1 to 10?",
-            discord.Color.light_grey(),
+        embed = timed_out(
+            MYSTERY_NUMBER,
+            "Nobody guessed the number.",
+            fact("Answer", f"`{view.target_number}`"),
         )
-        for child in view.children:
-            child.disabled = True
-    await message.edit(embed=embed, view=view)
+        switch_off(view)
+    await show(message, embed=embed, view=view)
 
     for uid in view.participants:
         if uid == view.winner_id:
@@ -199,8 +204,9 @@ async def countingCurrency(channel, client):
     number = sum(row.count(wanted) for row in grid)
     message = await channel.send(
         embed=notice(
-            "Currency Counting",
-            f"{drawn}\nFirst to count how many {wanted} there are wins {MORA_EMOTE} `{reward}`. Type the number in chat.",
+            COUNTING,
+            f"{drawn}\nFirst to type how many {wanted} there are wins"
+            f" {coins(reward)}.",
             discord.Color.blue(),
         )
     )
@@ -216,14 +222,13 @@ async def countingCurrency(channel, client):
                 timeout=max(start + SECONDS - time.time(), 0),
             )
         except asyncio.TimeoutError:
-            await message.edit(
-                embed=notice(
-                    "Currency Counting - Time Out! ⌛",
-                    f"{drawn}\n**Correct Count:** `{number}` {wanted}\n"
-                    "No one answered in time!",
-                    discord.Color.red(),
-                )
+            lost = timed_out(
+                COUNTING,
+                "Nobody counted right.",
+                fact("Answer", f"`{number}` {wanted}"),
             )
+            lost.description = f"{drawn}\n{lost.description}"
+            await show(message, embed=lost)
             break
         try:
             if not answer.content.isnumeric():
@@ -242,13 +247,13 @@ async def countingCurrency(channel, client):
             name = await user_and_title(winner, channel.guild.id, client.pool)
             await answer.reply(
                 embed=notice(
-                    "Currency Counting",
-                    f"{name} got it and earned {MORA_EMOTE} `{text}`.",
-                    discord.Color.green(),
+                    COUNTING,
+                    f"{name} counted `{number}` {wanted} and won {coins(text)}.",
+                    WON,
                 )
             )
-        except Exception as error:
-            print(f"Currency Counting: {error}")
+        except Exception:
+            logging.exception("Currency Counting stopped")
             return
 
     if winner:

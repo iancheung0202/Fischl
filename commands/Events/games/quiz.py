@@ -9,35 +9,40 @@ import discord
 from commands.Events.config import (
     GENSHIN_EMOJI_RIDDLE_CSV_URL,
     HSR_EMOJI_RIDDLE_CSV_URL,
-    MORA_EMOTE,
-    NO_EMOTE,
 )
 from commands.Events.games.common import (
     ALREADY_GUESSED,
+    ONE_GUESS,
+    WON,
+    WRONG,
+    coins,
     count,
     earn,
+    fact,
+    notice,
     prize,
     report_crash,
+    show,
+    timed_out,
     took_part,
     user_and_title,
 )
+from shared.Utility.replies import switch_off
 
 RIDDLES = {
     "hsr": {
         "url": HSR_EMOJI_RIDDLE_CSV_URL,
-        "title": "Galaxy *Emojified* Riddles | HSR Character",
+        "title": "Galaxy Emoji Riddles",
         "game": "Honkai: Star Rail",
         "credits": "Credits: schaeffly, treble4tea_03755, rubi134",
         "won_credits": "Credits: schaeffly, treble4tea_03755, rubi134, maraudersacrusader, fishyfishery",
-        "timeout": "HSR Emoji Riddle - Time Out! ⌛",
     },
     "genshin": {
         "url": GENSHIN_EMOJI_RIDDLE_CSV_URL,
-        "title": "Teyvat *Emojified* Riddles | Genshin Character",
+        "title": "Teyvat Emoji Riddles",
         "game": "Genshin Impact",
         "credits": "Credits: schaeffly, treble4tea_03755",
         "won_credits": "Credits: schaeffly, treble4tea_03755",
-        "timeout": "Genshin Emoji Riddle - Time Out! ⌛",
     },
 }
 
@@ -57,9 +62,7 @@ class QuizButton(discord.ui.Button):
             )
         view.participants.add(uid)
         if self.label != view.answer:
-            return await interaction.response.send_message(
-                f"Wrong! {NO_EMOTE}", ephemeral=True
-            )
+            return await interaction.response.send_message(WRONG, ephemeral=True)
         view.winner_id = uid
         await interaction.response.defer()
         for child in view.children:
@@ -72,7 +75,7 @@ class QuizButton(discord.ui.Button):
         view.stop()
         text, earned = await earn(view.client, view.channel, uid, view.reward)
         name = await user_and_title(uid, view.channel.guild.id, view.client.pool)
-        await view.game_msg.edit(embed=view.won(name, text), view=view)
+        await show(view.game_msg, embed=view.won(name, text), view=view)
         await count(view.client, view.channel, uid, earned, view.start_time)
 
 
@@ -96,10 +99,8 @@ class QuizView(discord.ui.View):
             self.add_item(QuizButton(option))
 
     async def on_timeout(self):
-        for item in self.children:
-            item.disabled = True
-        if self.game_msg:
-            await self.game_msg.edit(embed=self.lost, view=self)
+        switch_off(self)
+        await show(self.game_msg, embed=self.lost, view=self)
 
 
 async def characters(url: str):
@@ -132,34 +133,25 @@ async def riddle(channel, client, kind: str) -> None:
     )
 
     def won(name: str, text: str) -> discord.Embed:
-        embed = discord.Embed(
-            title=words["title"],
-            description=(
-                f"```{shown}```\n"
-                f"{name} answered `{character}` and won {MORA_EMOTE} `{text}`."
-            ),
-            color=discord.Color.brand_green(),
+        embed = notice(
+            words["title"],
+            f"```{shown}```\n{name} picked **{character}** and won {coins(text)}.",
+            WON,
         )
         return embed.set_footer(text=words["won_credits"])
 
-    lost = discord.Embed(
-        title=words["timeout"],
-        description=(
-            f"**Emojis:** ```{shown}```\n"
-            f"**Correct Answer:** `{character}`\n"
-            "No one guessed in time!"
-        ),
-        color=discord.Color.light_grey(),
+    lost = timed_out(
+        words["title"], "Nobody picked the right name.", fact("Answer", character)
     )
-    embed = discord.Embed(
-        title=words["title"],
-        description=(
-            f"The following emojis describe a **{words['game']}** character. "
-            f"First to guess wins {MORA_EMOTE} `{reward}`.\n\n```{shown}```"
-        ),
-        color=0xFFEB20,
+    lost.description = f"```{shown}```\n{lost.description}"
+    lost.set_footer(text=words["won_credits"])
+    embed = notice(
+        words["title"],
+        f"These emojis describe a **{words['game']}** character. First to pick"
+        f" the right name wins {coins(reward)}. {ONE_GUESS}\n\n```{shown}```",
+        0xFFEB20,
     )
-    embed.set_footer(text=f"{words['credits']} • 5-minute time limit")
+    embed.set_footer(text=words["credits"])
     view = QuizView(character, options, reward, client, channel, won, lost)
     view.game_msg = await channel.send(embed=embed, view=view)
     await view.wait()

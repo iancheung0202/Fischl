@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
-from discord.ui import Button, TextDisplay
+from discord.ui import Button, Separator, TextDisplay
 
 from commands.Events import chat, config, eventSystem, helperFunctions
 from shared.Utility import panels
@@ -46,10 +46,11 @@ SERVER_DEFAULTS = {
     "chat_max_cap": 60,
 }
 OTHERS = {
-    "minigames": ("Minigames", "Show Minigames"),
-    "chests": ("Chests", "Show Chests"),
-    "sigils": (SIGILS, f"Show {SIGILS}"),
+    "minigames": ("Minigames", "Minigames"),
+    "chests": ("Chests", "Chests"),
+    "sigils": (SIGILS, SIGILS),
 }
+ON, OFF = panels.ON_DOT, panels.OFF_DOT
 HIGHEST = "Highest (leave empty for an exact number)"
 
 
@@ -91,13 +92,15 @@ async def opened(server, channel=None, **more):
 
 
 def look(panel) -> list:
-    """Gives a panel as it reads from top to bottom: its texts, [buttons] and <selects>."""
+    """Gives a panel as it reads from top to bottom: its lines of text, [buttons] with their emoji and <selects>."""
     lines = []
     for item in panel.walk_children():
         if isinstance(item, TextDisplay):
-            lines.append(item.content)
+            lines += item.content.split("\n")
         elif isinstance(item, Button):
-            lines.append(f"[{item.label}]")
+            lines.append(f"[{item.emoji or ''} {item.label}]".replace("[ ", "["))
+        elif isinstance(item, Separator):
+            lines.append("=====" if item.spacing.value == 2 else "-----")
         elif hasattr(item, "placeholder"):
             lines.append(f"<{item.placeholder}>")
     return lines
@@ -175,36 +178,41 @@ async def saved(server, **values):
     await helperFunctions.upsert_channel_settings(server.pool, CHANNEL, **values)
 
 
-def nav(*sections):
-    """Gives the lines that lead to the other sections, as (key, "on" or "off")."""
-    lines = []
-    for key, state in sections:
-        title, label = OTHERS[key]
-        lines += [f"**{title}**\nTurned {state} in this channel.", f"[{label}]"]
-    return lines
+def nav(*states, opened="minigames"):
+    """Gives the bottom of the panel: the divider and the three tabs, each with the dot for "on" or "off"."""
+    dots = {"on": ON, "off": OFF}
+    names = [title for title, _ in OTHERS.values()]
+    return ["=====", *(f"[{dots[state]} {name}]" for state, name in zip(states, names))]
 
 
-def game_lines(first=13, second=13):
-    hint = "-# Only the selected games start in this channel."
+def head(title, state, intro):
+    """Gives the top of a page: its title, On or Off in the channel beside the switch, and what it does."""
+    dot, word, switch = (ON, "On", "Off") if state == "on" else (OFF, "Off", "On")
     return [
-        f"**Games 1 to 13**\n{first} of 13 selected\n{hint}",
-        "<Select games>",
-        f"**Games 14 to 26**\n{second} of 13 selected\n{hint}",
-        "<Select games>",
+        f"## {title}",
+        f"{dot} **{word}** in <#{CHANNEL}>",
+        f"[{OFF if state == 'on' else ON} Turn {switch}]",
+        intro,
+        "-----",
     ]
 
 
-def games(state, rate="Uncommon, about 1 in 50 messages", times="x1", picked=(0, 0)):
-    switch = "[Turn Off]" if state == "on" else "[Turn On]"
+GAME_MENUS = ["<Select games 1 to 13>", "<Select games 14 to 26>"]
+
+
+def games(state, rate="Uncommon, about 1 in 50 messages", times="x1", picked=0):
     return [
-        f"## Minigames\nGames start in <#{CHANNEL}> as members chat, and the winners earn Mora.",
-        f"**Status**\nTurned {state}",
-        switch,
-        f"**Spawn Rate**\n{rate}\n-# How often a game starts while members chat.",
+        *head(
+            "🎮 Minigames",
+            state,
+            "Games start in this channel as members chat, and the winners earn Mora.",
+        ),
+        f"**Spawn Rate:** {rate}",
+        f"**Mora Multiplier:** {times}",
+        f"**Games:** {picked} of 26 selected",
         "<Select a spawn rate>",
-        f"**Mora Multiplier**\n{times}\n-# Mora earned from games in this channel is multiplied by this.",
         "[Change Multiplier]",
-        *game_lines(*picked),
+        *GAME_MENUS,
     ]
 
 
@@ -257,8 +265,8 @@ async def test_the_command_is_for_managers_and_reports_its_error(caplog):
 async def test_a_new_channel_opens_turned_off_and_nothing_is_saved_by_looking(server):
     panel = await opened(server)
     assert isinstance(panel, eventSystem.MinigamePanel)
-    assert look(panel) == games("off") + nav(("chests", "off"), ("sigils", "off"))
-    for label in ("Show Chests", f"Show {SIGILS}", "Show Minigames"):
+    assert look(panel) == games("off") + nav("off", "off", "off")
+    for label in ("Chests", SIGILS, "Minigames"):
         await push(server, panel, label)
     assert await row(server) is None and await server_row(server) is None
     assert server.cleared == 0
@@ -269,7 +277,7 @@ async def test_the_channel_option_picks_the_channel_else_it_is_where_the_command
 ):
     assert (await opened(server)).channel_id == CHANNEL
     panel = await opened(server, OTHER)
-    assert panel.channel_id == OTHER and f"<#{OTHER}>" in look(panel)[0]
+    assert panel.channel_id == OTHER and f"<#{OTHER}>" in look(panel)[1]
     await push(server, panel, "Turn On")
     assert await row(server) is None
     assert (await row(server, OTHER))["minigames_enabled"] is True
@@ -285,9 +293,7 @@ async def test_turn_on_starts_with_every_game_and_turn_off_asks_and_keeps_them(s
         "minigames_list": LETTERS,
     }
     assert server.cleared == 1
-    assert look(panel) == games("on", picked=(13, 13)) + nav(
-        ("chests", "off"), ("sigils", "off")
-    )
+    assert look(panel) == games("on", picked=26) + nav("on", "off", "off")
 
     await choose(server, panel, 1, "A", "C")
     await choose(server, panel, 2)
@@ -311,7 +317,8 @@ async def test_turn_on_starts_with_every_game_and_turn_off_asks_and_keeps_them(s
         "view": None,
     }
     assert await row(server) == {**kept, "minigames_enabled": False}
-    assert look(panel)[1:3] == ["**Status**\nTurned off", "[Turn On]"]
+    assert look(panel)[1:3] == [f"{OFF} **Off** in <#{CHANNEL}>", f"[{ON} Turn On]"]
+    assert look(panel)[-3:] == nav("off", "off", "off")[1:]
     await push(server, panel, "Turn On")
     assert await row(server) == kept
 
@@ -329,7 +336,8 @@ async def test_games_are_selected_by_name_in_two_menus(server):
         "B",
         "Z",
     ]
-    assert look(panel)[7:11] == game_lines(2, 1)
+    assert look(panel)[7] == "**Games:** 3 of 26 selected"
+    assert look(panel)[-6:-4] == GAME_MENUS
 
     await choose(server, panel, 1, "C", "A")
     assert (await row(server))["minigames_list"] == ["A", "C", "Z", "?"]
@@ -337,7 +345,7 @@ async def test_games_are_selected_by_name_in_two_menus(server):
     assert (await row(server))["minigames_list"] == ["A", "C", "N", "Y", "Z", "?"]
     await choose(server, panel, 1)
     assert (await row(server))["minigames_list"] == ["N", "Y", "Z", "?"]
-    assert look(panel)[7:11] == game_lines(0, 3)
+    assert look(panel)[7] == "**Games:** 3 of 26 selected"
     assert server.cleared == 3
     assert type((await row(server))["minigames_list"]) is list
 
@@ -366,7 +374,7 @@ async def test_the_spawn_rate_menu_saves_how_many_messages_apart_games_start(
     ]
     await choose(server, panel, 0, f"{every}")
     assert (await row(server))["minigames_frequency"] == every
-    assert look(panel)[3].split("\n")[1] == shown
+    assert look(panel)[5] == f"**Spawn Rate:** {shown}"
     assert [one.value for one in selects(panel)[0].options if one.default] == [
         f"{every}"
     ]
@@ -375,14 +383,16 @@ async def test_the_spawn_rate_menu_saves_how_many_messages_apart_games_start(
 async def test_a_spawn_rate_the_menu_does_not_have_is_shown_and_not_saved(server):
     await saved(server, minigames_frequency=7, mora_multiplier=2.5)
     panel = await opened(server)
-    assert look(panel)[3].split("\n")[1] == "About 1 in 7 messages"
-    assert look(panel)[5].split("\n")[1] == "x2.5"
+    assert look(panel)[5:7] == [
+        "**Spawn Rate:** About 1 in 7 messages",
+        "**Mora Multiplier:** x2.5",
+    ]
     assert not any(one.default for one in selects(panel)[0].options)
     await choose(server, panel, 0, "7")
     assert (await row(server))["minigames_frequency"] == 7 and server.cleared == 0
     await saved(server, minigames_frequency=0)
     await panel.refresh()
-    assert look(panel)[3].split("\n")[1] == "Never"
+    assert look(panel)[5] == "**Spawn Rate:** Never"
 
 
 # Every typed setting
@@ -422,7 +432,9 @@ async def test_each_typed_setting_opens_a_filled_form_and_saves(
     before = look(panel)
     form, sent = await fill(server, panel, button, *values)
     assert form.title == title
-    assert [(box.label, box.default or "") for box in form.children] == boxes
+    assert [(one.text, one.component.default or "") for one in form.children] == boxes
+    hints = [one.description for one in form.children]
+    assert hints[0].endswith(".") and not any(hints[1:])
     assert told(sent) == [] and server.cleared == 1
     if table == "channel":
         assert await row(server) == {
@@ -498,30 +510,34 @@ async def test_the_chests_section_shows_the_servers_settings_in_every_channel(se
     panel = await at(server, "chests")
     emotes, icons = SERVER_DEFAULTS["chests_emotes"], SERVER_DEFAULTS["chests_icons"]
     assert look(panel) == [
-        f"## Chests\nA member who chats in <#{CHANNEL}> earns a chest of Mora once a day. Everything below Status applies to the whole server.",
-        "**Status**\nTurned off",
-        "[Turn On]",
-        "**Messages for a Chest**\n5 messages\n-# How many effortful messages a member sends before their chest appears.",
+        *head(
+            "🎁 Chests",
+            "off",
+            "A member who chats in this channel earns a chest of Mora once a day.",
+        ),
+        "**Messages for a Chest:** 5 messages",
+        "**Upgrade Tries:** 4",
+        f"**Streak Bonus:** {MORA} +100 a day, up to 10,000",
+        "*These settings apply to every channel of the server.*",
         "[Change Messages]",
-        "**Upgrade Tries**\n4\n-# How many chances every chest gets to upgrade to the next tier.",
         "[Change Tries]",
-        f"**Streak Bonus**\n{MORA} +100 for each day of a streak, up to 10,000\n-# Added to the chest of a member who claims one every day.",
         "[Change Bonus]",
-        "**Tier Names**\nA, B, C\n-# The tiers a chest goes through, from the first to the best.",
+        "### Chest Tiers",
+        "**Names:** A, B, C",
+        "**Rewards:** `2,500` `7,500` `15,000` `30,000`",
+        "**Upgrade Chances:** `0.50`",
+        f"**Emotes:** {' '.join(emotes)}",
+        "**Icons:** " + ", ".join(f"[{n}]({link})" for n, link in enumerate(icons, 1)),
         "[Change Names]",
-        "**Tier Rewards**\n2500, 7500, 15000, 30000\n-# The Mora in a chest of each tier, in the order of the names.",
         "[Change Rewards]",
-        "**Tier Upgrade Chances**\n0.50\n-# The chance, from 0 to 1, that a chest of each tier upgrades to the next.",
         "[Change Chances]",
-        f"**Tier Emotes**\n{', '.join(emotes)}\n-# The emote shown for each tier.",
         "[Change Emotes]",
-        f"**Tier Icons**\n{', '.join(icons)}\n-# The picture shown on a chest of each tier.",
         "[Change Icons]",
-        *nav(("minigames", "off"), ("sigils", "off")),
+        *nav("off", "off", "off"),
     ]
     other = await opened(server, OTHER)
-    await push(server, other, "Show Chests")
-    assert look(other)[3:19] == look(panel)[3:19]
+    await push(server, other, "Chests")
+    assert look(other)[5:] == look(panel)[5:]
 
 
 @pytest.mark.parametrize(
@@ -549,8 +565,9 @@ async def test_chests_and_sigils_turn_on_alone_and_off_after_a_question(
     on = {**CHANNEL_DEFAULTS, "minigames_enabled": False, column: True}
     assert await row(server) == on
     assert await server_row(server) is None
-    assert look(panel)[1:3] == ["**Status**\nTurned on", "[Turn Off]"]
-    assert look(panel)[-4] == "**Minigames**\nTurned off in this channel."
+    assert look(panel)[1:3] == [f"{ON} **On** in <#{CHANNEL}>", f"[{OFF} Turn Off]"]
+    states = ["on" if section == key else "off" for key in OTHERS]
+    assert look(panel)[-4:] == nav(*states)
 
     await use(panel, control(panel, "Turn Off"), it := answering(server))
     assert (it.question, it.button) == (question, "Turn Off")
@@ -574,26 +591,30 @@ async def test_a_channel_set_up_before_keeps_its_row_as_it_is(server):
         "chat_enabled": True,
         "chat_msg_range": [3],
     }
-    await push(server, panel, "Show Minigames")
-    assert look(panel)[1] == "**Status**\nTurned on"
-    assert look(panel)[7:11] == game_lines(0, 0)
+    await push(server, panel, "Minigames")
+    assert look(panel)[1] == f"{ON} **On** in <#{CHANNEL}>"
+    assert look(panel)[7] == "**Games:** 0 of 26 selected"
+    assert look(panel)[-4:] == nav("on", "on", "on")
 
 
 def sigils(state, *boosts):
-    switch = "[Turn Off]" if state == "on" else "[Turn On]"
     return [
-        f"## {SIGILS}\nMembers earn {SIGILS} for chatting in <#{CHANNEL}>, up to a daily cap.",
-        f"**Status**\nTurned {state}",
-        switch,
-        f"**{SIGILS} per Payout**\n7 {SIGIL} {SIGILS}\n-# What a member earns each time they have chatted enough in this channel.",
+        *head(
+            f"{SIGIL} {SIGILS}",
+            state,
+            f"Members earn {SIGILS} for chatting in this channel, up to a daily cap.",
+        ),
+        f"**{SIGILS} per Payout:** {SIGIL} 7",
+        "**Messages per Payout:** 15 to 20 messages",
+        f"**Daily Cap:** {SIGIL} 60",
+        "*The daily cap applies to every channel of the server.*",
         f"[Change {SIGILS}]",
-        "**Messages per Payout**\n15 to 20 messages\n-# How many effortful messages in this channel earn one payout.",
         "[Change Messages]",
-        f"**Daily Cap**\n{SIGIL} 60 {SIGILS}\n-# The most a member earns in a day. It applies to the whole server.",
         "[Change Cap]",
-        "**Boosted Roles**\n" + "\n".join(boosts or ["None"]),
+        "### Boosted Roles",
+        *(boosts or ["No role has a boost in this channel."]),
         "<Select a role to set or remove its boost>",
-        *nav(("minigames", "off"), ("chests", "off")),
+        *nav("off", "off", state),
     ]
 
 
@@ -616,19 +637,15 @@ async def test_the_sigils_section_shows_amounts_cap_and_boosted_roles(server):
 
 
 def boost_page(role, value, remove=True):
-    lines = [
-        f"## {SIGILS[:-1]} Boost\nMembers with <@&{role}> can earn more {SIGILS} a day in <#{CHANNEL}>.",
-        f"**Boost**\n{value}\n-# A boost adds to the server's daily cap, or raises it to a number.",
+    return [
+        f"## {SIGIL} {SIGILS[:-1]} Boost",
+        f"Members with <@&{role}> can earn more {SIGILS} a day in <#{CHANNEL}>.",
+        "-----",
+        f"**Boost:** {value}",
         "[Change Boost]",
-    ]
-    if remove:
-        lines += [
-            "**Remove Boost**\nDeletes this role's boost in this channel.",
-            "[Remove Boost]",
-        ]
-    return lines + [
-        f"**All {SIGILS[:-1]} Settings**\nGo back to the {SIGILS[:-1]} settings of this channel.",
-        f"[Show {SIGILS}]",
+        *(["[Remove Boost]"] if remove else []),
+        "=====",
+        "[↩️ Back]",
     ]
 
 
@@ -653,9 +670,17 @@ async def test_a_roles_boost_is_set_changed_and_removed(server):
         form, sent = await fill(server, panel, "Change Boost", *values)
         assert told(sent) == [f"{NO} {problem}"]
     assert form.title == "Boost"
-    assert [(box.label, box.default, box.required) for box in form.children] == [
-        ("Add to the Daily Cap", None, False),
-        ("Or Raise the Daily Cap To", None, False),
+    assert [
+        (one.text, one.description, one.component.default, one.component.required)
+        for one in form.children
+    ] == [
+        (
+            "Add to the Daily Cap",
+            "A boost adds to the server's daily cap, or raises it to a number.",
+            None,
+            False,
+        ),
+        ("Or Raise the Daily Cap To", None, None, False),
     ]
     assert (await row(server))["chat_boosted_roles"] == ["502:+5"]
     assert server.cleared == 0
@@ -665,14 +690,14 @@ async def test_a_roles_boost_is_set_changed_and_removed(server):
     assert look(panel) == boost_page(ROLE, "Adds 20 to the daily cap")
 
     form, _ = await fill(server, panel, "Change Boost", "", "80")
-    assert [box.default for box in form.children] == ["20", None]
+    assert [box.default for box in form.boxes] == ["20", None]
     assert (await row(server))["chat_boosted_roles"] == ["502:+5", "501:80"]
     assert look(panel) == boost_page(ROLE, "Raises the daily cap to 80")
     it = await push(server, panel, "Change Boost")
     form = it.response.send_modal.await_args.args[0]
-    assert [box.default for box in form.children] == [None, "80"]
+    assert [box.default for box in form.boxes] == [None, "80"]
 
-    await push(server, panel, f"Show {SIGILS}")
+    await push(server, panel, "Back")
     assert look(panel) == sigils("off", "<@&502> adds 5", "<@&501> raises to 80")
     await pick_role(server, panel, ROLE)
     kept = await row(server)
@@ -704,7 +729,7 @@ async def test_what_the_panel_saves_is_what_the_chat_and_the_chests_read(server)
     for role, values in ((ROLE, ("20", "")), (SECOND, ("", "90"))):
         await pick_role(server, panel, role)
         await fill(server, panel, "Change Boost", *values)
-        await push(server, panel, f"Show {SIGILS}")
+        await push(server, panel, "Back")
     read = await helperFunctions.get_channel_settings(server.pool, CHANNEL)
     assert chat.between(read["chat_range"], config.DEFAULT_CHAT_RANGE) == 7
     assert chat.between(read["chat_msg_range"], config.DEFAULT_CHAT_MSG_RANGE) == 2
@@ -713,7 +738,7 @@ async def test_what_the_panel_saves_is_what_the_chat_and_the_chests_read(server)
         member = SimpleNamespace(roles=[SimpleNamespace(id=role) for role in roles])
         assert await payer.calculate_max_sigils(member, 60, read) == cap
 
-    await push(server, panel, "Show Chests")
+    await push(server, panel, "Chests")
     await fill(server, panel, "Change Messages", "3", "")
     chests = await helperFunctions.get_channel_chest_config(server.pool, GUILD, CHANNEL)
     assert chests["chests_spawn_req"] == [3] and chests["chests_enabled"] is False
@@ -722,7 +747,7 @@ async def test_what_the_panel_saves_is_what_the_chat_and_the_chests_read(server)
 async def test_the_tables_keep_their_columns_and_types(server):
     panel = await opened(server)
     await push(server, panel, "Turn On")
-    await push(server, panel, "Show Chests")
+    await push(server, panel, "Chests")
     await fill(server, panel, "Change Tries", "5")
     columns = await server.pool.fetch(
         "SELECT table_name, column_name, udt_name FROM information_schema.columns"
@@ -786,7 +811,7 @@ async def test_a_second_press_while_the_first_saves_is_dropped(server, monkeypat
     second.response.send_message.assert_awaited_once_with(
         panels.STILL_WORKING, ephemeral=True
     )
-    await use(panel, control(panel, f"Show {SIGILS}"), third := staff(server))
+    await use(panel, control(panel, "Back"), third := staff(server))
     third.response.send_message.assert_awaited_once_with(
         panels.STILL_WORKING, ephemeral=True
     )
@@ -831,7 +856,7 @@ async def test_an_expired_panel_says_so_and_a_late_form_opens_it_where_it_was(
     assert (await row(server))["chat_boosted_roles"] == ["502:70"]
     fresh = late.followup.send.await_args.kwargs["view"]
     assert fresh is not panel and not fresh.expired
-    assert (fresh.channel_id, fresh.tab, fresh.role) == (CHANNEL, "sigils", SECOND)
+    assert (fresh.channel_id, fresh.section, fresh.role) == (CHANNEL, "sigils", SECOND)
     assert look(fresh) == boost_page(SECOND, "Raises the daily cap to 70")
 
 
@@ -912,13 +937,13 @@ async def test_every_page_fits_one_message_with_the_longest_real_data(server):
         for option in menu.options:
             assert len(option.label) <= 100 and len(option.value) <= 100
     it = staff(server, member=2**64 - 1)
-    await use(panel, control(panel, "Show Chests"), it)
+    await use(panel, control(panel, "Chests"), it)
     sizes["chests"] = await sized(panel)
-    await use(panel, control(panel, f"Show {SIGILS}"), it)
+    await use(panel, control(panel, SIGILS), it)
     sizes["sigils"] = await sized(panel)
-    boosted = look(panel)[9].split("\n")
-    assert len(boosted) == 7 and boosted[-1] == "And 295 more."
-    assert boosted[1] == f"<@&{2**64 - 1}> adds 2,147,483,647"
+    boosted = look(panel)[look(panel).index("### Boosted Roles") + 1 :]
+    assert len(boosted) == 11 and boosted[5] == "*And 295 more.*"
+    assert boosted[0] == f"<@&{2**64 - 1}> adds 2,147,483,647"
     select = selects(panel)[-1]
     select._values = [SimpleNamespace(id=2**64 - 1)]
     await use(panel, select, it)
@@ -926,10 +951,10 @@ async def test_every_page_fits_one_message_with_the_longest_real_data(server):
 
     assert all(count <= 40 and text <= 4000 for count, text in sizes.values())
     assert sizes == {
-        "minigames": (26, 594),
-        "chests": (38, 2209),
-        "sigils": (26, 911),
-        "boost": (14, 397),
+        "minigames": (22, 300),
+        "chests": (25, 1609),
+        "sigils": (21, 735),
+        "boost": (12, 232),
     }
 
 
@@ -957,12 +982,14 @@ async def test_every_form_fits_what_discord_takes(server):
     for form in forms:
         wire.check_modal(form.to_dict())
         assert len(form.title) <= 45 and 1 <= len(form.children) <= 5
-        for box in form.children:
-            assert len(box.label) <= 45 and ":" not in box.label
+        assert 1 <= len(form.children[0].description) <= 100
+        for one in form.children:
+            box = one.component
+            assert len(one.text) <= 45 and ":" not in one.text
             assert box.placeholder is None and len(box.default or "") <= 4000
     names = next(form for form in forms if form.title == "Tier Names")
-    assert names.children[0].default is None  # too long for a box, so it opens empty
-    assert [box.default for box in forms[-1].children] == [None, None]
+    assert names.boxes[0].default is None  # too long for a box, so it opens empty
+    assert [box.default for box in forms[-1].boxes] == [None, None]
     assert all(len(label) <= 80 for label in labels)
     command = eventSystem.EventSystem.events_settings
     assert len(command.description) <= 100
@@ -1012,21 +1039,19 @@ async def test_the_panel_works_through_discord_py_at_the_wire(server, monkeypatc
     try:
         redrawn = [("POST", "callback", 6), ("PATCH", "@original", None)]
         assert await step("Turn On") == redrawn
-        assert await choose("Select games", "A", "C") == redrawn
+        assert await choose("Select games 1 to 13", "A", "C") == redrawn
         assert (await row(server))["minigames_list"] == ["A", "C", *LETTERS[13:]]
-        picked = [o["value"] for o in made.find(message, "Select games")["options"] if o.get("default")]  # fmt: skip
+        picked = [o["value"] for o in made.find(message, "Select games 1 to 13")["options"] if o.get("default")]  # fmt: skip
         assert picked == ["A", "C"]
         assert await choose("Select a spawn rate", "10") == redrawn
         assert (await row(server))["minigames_frequency"] == 10
-        assert await step(f"Show {SIGILS}") == redrawn
+        assert await step(SIGILS) == redrawn
 
         low = {"roles": {f"{wire.LOW_ROLE}": wire.role(wire.LOW_ROLE, 1)}}
         select = "Select a role to set or remove its boost"
         assert await step(select, [wire.LOW_ROLE], resolved=low) == redrawn
         assert await step("Change Boost", requests=1) == [("POST", "callback", 9)]
-        assert [
-            box["components"][0]["label"] for box in made.modal()["components"]
-        ] == [  # fmt: skip
+        assert [box["label"] for box in made.modal()["components"]] == [
             "Add to the Daily Cap",
             "Or Raise the Daily Cap To",
         ]

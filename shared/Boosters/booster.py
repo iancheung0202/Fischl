@@ -16,10 +16,8 @@ from discord.ui import Button, Modal, TextInput, View
 from firebase_admin import db
 
 from ..Utility import designer, panels
-from ..Utility.replies import confirm, failed, say, trouble
+from ..Utility.replies import NO, YES, confirm, failed, say, switch_off, trouble
 
-YES = "<:yes:1036811164891480194>"
-NO = "<:no:1036810470860013639>"
 ROOT = "Booster Role"
 # Fischl's channel for files that need a lasting link; other bots cannot see it.
 MEDIA_CHANNEL = 1026968305208131645
@@ -280,7 +278,7 @@ class AutoResponseSetupModal(Modal, title="Auto Response Setup"):
     """Asks a booster for their auto response."""
 
     response = TextInput(
-        label="Response Content",
+        label="Response",
         style=discord.TextStyle.paragraph,
         placeholder="Text, an image link or a GIF link",
         required=True,
@@ -398,7 +396,7 @@ class AutoResponsePanelView(View):
         )
         status = {
             "not_set": f"{NO} Not set up",
-            "pending": "🟡 Pending approval",
+            "pending": "⏳ Pending approval",
             "active": f"{YES} Active",
         }[self.status]
         embed.add_field(name="Current Status", value=status, inline=False)
@@ -415,7 +413,7 @@ class AutoResponsePanelView(View):
                 ),
                 inline=False,
             )
-        embed.set_footer(text="This panel closes after 3 minutes.")
+        embed.set_footer(text="The buttons turn off after 3 minutes.")
         return embed
 
     async def redraw(self, status: str, config: dict) -> None:
@@ -460,7 +458,7 @@ class AutoResponsePanelView(View):
     async def reset_button(self, interaction: discord.Interaction, button: Button):
         press = await confirm(
             interaction,
-            "Reset your auto response? Your saved response will be deleted.",
+            "Reset your auto response? Your saved response will be removed.",
             "Reset",
         )
         if not press:
@@ -475,8 +473,10 @@ class AutoResponsePanelView(View):
             await self.redraw("not_set", {})
 
     async def on_timeout(self) -> None:
+        """Greys out the buttons in place, so the panel stays readable."""
+        switch_off(self)
         with contextlib.suppress(discord.HTTPException, AttributeError):
-            await self.message.delete()
+            await self.message.edit(view=self)
 
 
 def pending_embed(pending: dict) -> discord.Embed:
@@ -617,10 +617,17 @@ def listing(lines: list, limit: int = 4000) -> str:
     return "\n".join(shown)
 
 
+BELOW = (
+    "My highest role is not above this one, so I can't create custom roles. Move my"
+    " role above it."
+)
+
+
 class BoosterPanel(panels.Panel):
     """The /boosterrole settings panel."""
 
     title = "Booster Roles"
+    emoji = "💎"
     intro = (
         "I thank members who boost the server. Boosters can ask for a role of their"
         " own and for an auto response, and staff approve every request."
@@ -646,30 +653,28 @@ class BoosterPanel(panels.Panel):
                     config["base_role"],
                     assignable=False,
                     clearable=False,
+                    placeholder="Select the role custom roles go above",
                 ),
             ),
+            *([panels.Note(BELOW)] if self.below() else []),
+            panels.Heading("Channels"),
             self.channel_line(
                 "Discord's Boost Messages",
                 "system_channel",
-                "Pick the channel where Discord posts its own boost messages.",
+                "Where Discord posts its own boost messages",
                 READS,
             ),
             self.channel_line(
-                "Thank-You Channel",
-                "channel",
-                "Pick where I post the thank-you message.",
-                POSTS,
-            ),
-            panels.Setting(
-                "Thank-You Message",
-                "Opens with a preview." if config.get("embed") else "Not set",
-                self.button("Edit Message", self.edit_message),
+                "Thank-You", "channel", "Where I post the thank-you message", POSTS
             ),
             self.channel_line(
-                "Staff Channel",
-                "log",
-                "Pick where staff approve requests and read the booster log.",
-                POSTS,
+                "Staff", "log", "Where staff approve requests and read the log", POSTS
+            ),
+            panels.Heading("Thank-You and Requests"),
+            panels.Setting(
+                "Thank-You Message",
+                "Written" if config.get("embed") else "Not set",
+                self.button("Edit Message", self.edit_message),
             ),
             panels.Setting(
                 "Custom Roles",
@@ -683,23 +688,21 @@ class BoosterPanel(panels.Panel):
             ),
         ]
 
-    def anchor(self) -> str:
-        """Gives the role custom roles are created above, and says when that cannot work."""
+    def below(self) -> bool:
+        """Says whether the role custom roles go above is not under my highest role, so none can be created."""
         role = self.guild.get_role(self.config["base_role"])
-        if not role:
-            return "The role was deleted. Pick another one."
-        if role >= self.guild.me.top_role:
-            return (
-                f"{role.mention}\nMy highest role is not above this one, so I can't"
-                " create custom roles. Move my role above it."
-            )
-        return role.mention
+        return bool(role) and role >= self.guild.me.top_role
+
+    def anchor(self) -> str:
+        """Gives the role custom roles are created above, or says it was deleted."""
+        role = self.guild.get_role(self.config["base_role"])
+        return role.mention if role else "The role was deleted. Pick another one."
 
     def channel_line(self, name: str, key: str, hint: str, needs) -> panels.Setting:
-        """Gives the line of one channel setting with its select."""
+        """Gives the line of one channel setting with its select, which says what the channel is for."""
         channel_id = self.config.get(key)
         if not channel_id:
-            value = f"Not set. {hint}"
+            value = "Not set"
         elif self.guild.get_channel(channel_id):
             value = f"<#{channel_id}>"
         else:
@@ -709,6 +712,7 @@ class BoosterPanel(panels.Panel):
             channel_id,
             needs=needs,
             types=CHANNEL_KINDS,
+            placeholder=hint,
         )
         return panels.Setting(name, value, select)
 

@@ -605,7 +605,7 @@ async def test_only_the_parts_the_caller_allows_can_be_edited():
         "Save",
         "Cancel",
     ]
-    assert menu(screen).placeholder == "Choose a color"
+    assert menu(screen).placeholder == "Select a color"
     screen, _, _ = await opened(parts=("content",))
     assert labels(screen) == ["Edit Text", "Save", "Cancel"]
     assert not [item for item in screen.children if isinstance(item, Select)]
@@ -1053,9 +1053,11 @@ async def test_the_designer_expires_through_the_newest_answer_that_redrew_it(
     fields = turn.response.edit_message.await_args.kwargs["view"]
     assert isinstance(fields, FieldsScreen) and screen.editor.screen is fields
     await asyncio.sleep(0.1)
-    turn.edit_original_response.assert_awaited_once_with(
-        content=EXPIRED, embeds=[], view=None
-    )
+    sent = turn.edit_original_response.await_args.kwargs
+    turn.edit_original_response.assert_awaited_once()
+    assert sent["view"] is fields and sent["content"] == EXPIRED
+    assert len(sent["embeds"]) == 2 and len(fields.children) > 1
+    assert all(item.disabled for item in fields.children)
     it.edit_original_response.assert_not_awaited()
     assert fields.is_finished() and screen.editor.screen is None
 
@@ -1071,9 +1073,10 @@ async def test_presses_that_do_not_redraw_do_not_put_the_expiry_off(monkeypatch)
     await use(screen, control(screen, "Save"), press(user=BEN))
     assert screen.editor.timer is timer and screen.editor.anchor is it
     await asyncio.sleep(0.06)
-    it.edit_original_response.assert_awaited_once_with(
-        content=EXPIRED, embeds=[], view=None
-    )
+    it.edit_original_response.assert_awaited_once()
+    sent = it.edit_original_response.await_args.kwargs
+    assert sent["view"] is screen and sent["content"] == EXPIRED
+    assert all(item.disabled for item in screen.children)
     opening.edit_original_response.assert_not_awaited()
     refused.edit_original_response.assert_not_awaited()
 
@@ -1225,7 +1228,7 @@ async def test_the_embed_editor_itself_still_goes_home_to_its_own_first_screen()
     fields = embed.FieldsEditorView(editor, it)
     assert fields.home() is embed.EmbedMainView
     assert set(fields.shown()) == {"content", "embed", "view"}
-    assert fields.shown()["embed"].title == "Hello" and fields.timeout == 3600
+    assert fields.shown()["embed"].title == "Hello" and fields.timeout == 840
     await fields.go_back.callback(turn := press())
     shown = turn.response.edit_message.await_args.kwargs
     assert type(shown["view"]) is embed.EmbedMainView and set(shown) == {

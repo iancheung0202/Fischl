@@ -354,3 +354,14 @@ async def test_a_command_with_its_own_handler_is_not_answered_twice(monkeypatch)
     await onCommand.OnCommand(bot()).on_app_command_error(it, RuntimeError("x"))
     it.response.send_message.assert_not_awaited()
     it.followup.send.assert_not_awaited()
+
+
+async def test_user_in_a_direct_message_is_refused_in_private():
+    it = press(user=someone())
+    it.guild = None
+    cog = user.User(bot())
+    await cog.user.callback(cog, it)
+    it.response.send_message.assert_awaited_once_with(
+        "<:no:1036810470860013639> This only works in a server. Use it there.",
+        ephemeral=True,
+    )

@@ -2,9 +2,18 @@ import random
 
 import discord
 
-from commands.Events.config import MORA_EMOTE, NO_EMOTE
-from commands.Events.games.common import ALREADY_GUESSED, prize
+from commands.Events.games.common import (
+    ONE_GUESS,
+    WON,
+    coins,
+    fact,
+    notice,
+    prize,
+    timed_out,
+)
 from commands.Events.games.guess import GuessView
+
+TITLE = "Simple Math Game"
 
 SIGNS = "+-*/"
 
@@ -50,30 +59,31 @@ async def simpleMathGame(channel, client):
     options = list(wrong_answers(numbers, answer)) + [answer]
     random.shuffle(options)
     shown = [sign.replace("*", "×").replace("/", "÷") for sign in signs]
-    asked = f"Calculate the result:\n# {numbers[0]} {shown[0]} {numbers[1]} {shown[1]} {numbers[2]}"
+    asked = f"# {numbers[0]} {shown[0]} {numbers[1]} {shown[1]} {numbers[2]}"
 
     def won(button, name: str, text: str) -> discord.Embed:
-        return discord.Embed(
-            title="Simple Math Game 🧮",
-            description=f"{asked}\n:nerd: <@{view.winner}> solved it correctly and earned {MORA_EMOTE} `{text}`!",
-            color=discord.Color.green(),
+        return notice(
+            TITLE,
+            f"{asked} = {answer}\n{name} picked **{answer}** and won {coins(text)}.",
+            WON,
         )
 
+    lost = timed_out(TITLE, "Nobody picked the right answer.", fact("Answer", answer))
+    lost.description = f"{asked}\n{lost.description}"
     view = GuessView(
         client,
         channel,
         reward,
         won,
+        lost,
         [(option == answer, {"label": str(option)}) for option in options],
-        wrong=f"Wrong! {NO_EMOTE}",
-        already=ALREADY_GUESSED,
-        keep_buttons=True,
     )
     view.message = await channel.send(
-        embed=discord.Embed(
-            title="Simple Math Game 🧮",
-            description=f"{asked}\nFirst to answer correctly wins {MORA_EMOTE} `{reward}`. One try per person!",
-            color=discord.Color.gold(),
+        embed=notice(
+            TITLE,
+            f"{asked}\nFirst to pick the right answer wins {coins(reward)}."
+            f" {ONE_GUESS}",
+            discord.Color.gold(),
         ),
         view=view,
     )

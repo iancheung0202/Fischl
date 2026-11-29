@@ -1,18 +1,28 @@
-import random
 import time
 
 import discord
 
-from commands.Events.config import MORA_EMOTE, NO_EMOTE
+from commands.Events.config import NO_EMOTE, YES_EMOTE
 from commands.Events.games.common import (
+    LOST,
     NOT_PLAYING,
-    TOO_FEW,
+    OVER,
+    WON,
+    coins,
     count,
     earn,
+    fact,
+    notice,
     prize,
+    show,
+    timed_out,
+    too_few,
     user_and_title,
 )
+from shared.Utility.replies import switch_off
 
+SPLIT_OR_STEAL = "Split or Steal"
+RPS = "Rock Paper Scissors Duel"
 BEATS = {"Rock": "Scissors", "Scissors": "Paper", "Paper": "Rock"}
 RPS_EMOJIS = {"Rock": "🪨", "Paper": "📄", "Scissors": "✂️"}
 
@@ -31,8 +41,8 @@ async def last_two(channel, messages: int) -> list:
 class DuelView(discord.ui.View):
     """Two members each make one hidden choice; the game settles when both have chosen."""
 
-    changed = f"{NO_EMOTE} You've already made your choice."
-    timed_out = "⌛ This game session has timed out"
+    title = ""
+    changed = f"{NO_EMOTE} You've already chosen. You can't change your choice."
 
     def __init__(self, client, channel, players, reward):
         super().__init__(timeout=300)
@@ -59,13 +69,22 @@ class DuelView(discord.ui.View):
         return await user_and_title(player.id, self.channel.guild.id, self.client.pool)
 
     async def choose(self, interaction: discord.Interaction, choice: str) -> bool:
-        """Records a choice; True when it was the second one, after taking the buttons off."""
+        """Records a choice; True when it was the second one, after turning the buttons off."""
         self.choices[interaction.user.id] = choice
         if len(self.choices) < 2:
+            other = next(
+                player for player in self.players if player.id != interaction.user.id
+            )
+            await interaction.response.send_message(
+                f"{YES_EMOTE} You chose **{choice}**. Waiting for"
+                f" {other.mention} to choose.",
+                ephemeral=True,
+            )
             return False
         self.stop()
+        switch_off(self)
         await interaction.response.defer()
-        await self.message.edit(view=None)
+        await show(self.message, view=self)
         return True
 
     async def paid(self, player, amount: int) -> tuple:
@@ -79,36 +98,36 @@ class DuelView(discord.ui.View):
     async def lost(self, player) -> None:
         await count(self.client, self.channel, player.id, won=False)
 
+    async def pick(self, interaction: discord.Interaction, choice: str) -> None:
+        """Takes a member's choice and settles the game once both are in."""
+        if await self.choose(interaction, choice):
+            await self.settle()
+
     async def on_timeout(self):
-        await self.message.edit(
-            embed=discord.Embed(
-                description=self.timed_out, color=discord.Color.dark_grey()
+        """Leaves the buttons in place, turned off, and says who did not choose."""
+        switch_off(self)
+        missing = " and ".join(
+            player.mention for player in self.players if player.id not in self.choices
+        )
+        await show(
+            self.message,
+            embed=timed_out(
+                self.title, f"{missing} didn't choose, so nobody wins Mora."
             ),
-            view=None,
+            view=self,
         )
 
 
 class SplitOrStealView(DuelView):
-    changed = f"{NO_EMOTE} You can't change your choice."
-    timed_out = "🕒 This game session has timed out"
-
-    async def choose(self, interaction: discord.Interaction, choice: str) -> None:
-        if await super().choose(interaction, choice):
-            return await self.settle()
-        other = next(
-            player for player in self.players if player.id != interaction.user.id
-        )
-        await interaction.response.send_message(
-            f"Waiting for {await self.name(other)} to choose...", ephemeral=True
-        )
+    title = SPLIT_OR_STEAL
 
     @discord.ui.button(label="Split", emoji="🤝", style=discord.ButtonStyle.green)
     async def split(self, interaction: discord.Interaction, button):
-        await self.choose(interaction, "Split")
+        await self.pick(interaction, "Split")
 
     @discord.ui.button(label="Steal", emoji="🤑", style=discord.ButtonStyle.red)
     async def steal(self, interaction: discord.Interaction, button):
-        await self.choose(interaction, "Steal")
+        await self.pick(interaction, "Steal")
 
     async def both_split(self) -> None:
         a, b = self.players
@@ -117,14 +136,14 @@ class SplitOrStealView(DuelView):
         text_b, earned_b = await self.paid(b, half)
         name_a, name_b = await self.name(a), await self.name(b)
         if earned_a == earned_b:
-            each = f"You each won {MORA_EMOTE} `{text_a}`!"
+            each = f"You each won {coins(text_a)}!"
         else:
-            each = f"{name_a} won {MORA_EMOTE} `{text_a}` and {name_b} won {MORA_EMOTE} `{text_b}`!"
+            each = f"{name_a} won {coins(text_a)} and {name_b} won {coins(text_b)}!"
         await self.message.reply(
-            embed=discord.Embed(
-                title="Split Success! 🎉",
-                description=f"Congrats, both {name_a} and {name_b} chose Split. {each}",
-                color=discord.Color.green(),
+            embed=notice(
+                SPLIT_OR_STEAL,
+                f"🤝 {name_a} and {name_b} both chose **Split**. {each}",
+                WON,
             )
         )
         await self.won(a, earned_a)
@@ -133,15 +152,11 @@ class SplitOrStealView(DuelView):
     async def both_steal(self) -> None:
         a, b = self.players
         await self.message.reply(
-            embed=discord.Embed(
-                title=random.choice(
-                    [
-                        "Both Got Nothing :person_shrugging:",
-                        "Greed Leaves You With Nothing 💸",
-                    ]
-                ),
-                description=f"Both {await self.name(a)} and {await self.name(b)} chose Steal. No money for either of you.",
-                color=discord.Color.red(),
+            embed=notice(
+                SPLIT_OR_STEAL,
+                f"🤑 {await self.name(a)} and {await self.name(b)} both chose"
+                " **Steal**, so nobody wins Mora.",
+                LOST,
             )
         )
         await self.lost(a)
@@ -150,10 +165,12 @@ class SplitOrStealView(DuelView):
     async def one_stole(self, stealer, other) -> None:
         text, earned = await self.paid(stealer, self.reward)
         await self.message.reply(
-            embed=discord.Embed(
-                title="It's a Steal! 💰",
-                description=f"{await self.name(stealer)} stole all the money and won {MORA_EMOTE} `{text}`!",
-                color=discord.Color.yellow(),
+            embed=notice(
+                SPLIT_OR_STEAL,
+                f"🤑 {await self.name(stealer)} chose **Steal** and"
+                f" {other.mention} chose **Split**. {stealer.mention} takes it all"
+                f" and won {coins(text)}!",
+                WON,
             )
         )
         await self.won(stealer, earned)
@@ -176,37 +193,37 @@ async def splitOrSteal(channel, client):
     reward = await prize(client, channel, 10000, 14000)
     players = await last_two(channel, 10)
     if len(players) < 2:
-        return await channel.send(
-            embed=discord.Embed(description=f"{NO_EMOTE} {TOO_FEW}")
-        )
+        return await too_few(channel)
     view = SplitOrStealView(client, channel, players, reward)
     view.message = await channel.send(
         content=f"{players[0].mention} vs {players[1].mention}",
-        embed=discord.Embed(
-            title=f"Choose to **Split or Steal** {MORA_EMOTE} `{reward}`!",
-            color=0x7F00FF,
+        embed=notice(
+            SPLIT_OR_STEAL,
+            f"You two found {coins(reward)}. Each of you secretly picks **Split**"
+            " or **Steal**.\n"
+            f"{fact('Both Split', 'you get half each')}\n"
+            f"{fact('One Steals', 'the one who steals takes it all')}\n"
+            f"{fact('Both Steal', 'nobody gets anything')}",
+            0x7F00FF,
         ),
         view=view,
     )
 
 
 class RPSView(DuelView):
-    async def choose(self, interaction: discord.Interaction, choice: str) -> None:
-        if await super().choose(interaction, choice):
-            return await self.settle()
-        await interaction.response.defer()
+    title = RPS
 
-    @discord.ui.button(label="Rock", emoji="🪨", style=discord.ButtonStyle.red)
+    @discord.ui.button(label="Rock", emoji="🪨", style=discord.ButtonStyle.grey)
     async def rock(self, interaction: discord.Interaction, button):
-        await self.choose(interaction, "Rock")
+        await self.pick(interaction, "Rock")
 
-    @discord.ui.button(label="Paper", emoji="📄", style=discord.ButtonStyle.green)
+    @discord.ui.button(label="Paper", emoji="📄", style=discord.ButtonStyle.grey)
     async def paper(self, interaction: discord.Interaction, button):
-        await self.choose(interaction, "Paper")
+        await self.pick(interaction, "Paper")
 
     @discord.ui.button(label="Scissors", emoji="✂️", style=discord.ButtonStyle.grey)
     async def scissors(self, interaction: discord.Interaction, button):
-        await self.choose(interaction, "Scissors")
+        await self.pick(interaction, "Scissors")
 
     async def tie(self, choice: str) -> None:
         share = int(self.reward / 7)
@@ -214,12 +231,13 @@ class RPSView(DuelView):
         for player in self.players:
             text, earned = await self.paid(player, share)
             await count(self.client, self.channel, player.id, earned, won=False)
-            parts.append(f"{player.mention} earned {MORA_EMOTE} `{text}`")
+            parts.append(f"{player.mention} won {coins(text)}")
         await self.message.reply(
-            embed=discord.Embed(
-                title=f"Both of you chose {RPS_EMOJIS[choice]}!",
-                description=f"It's a tie! {' and '.join(parts)}!",
-                color=discord.Color.yellow(),
+            embed=notice(
+                RPS,
+                f"You both chose {RPS_EMOJIS[choice]} **{choice}**, so it's a tie."
+                f" {' and '.join(parts)}.",
+                OVER,
             )
         )
 
@@ -231,13 +249,12 @@ class RPSView(DuelView):
         winner, loser = (a, b) if BEATS[choice_a] == choice_b else (b, a)
         text, earned = await self.paid(winner, self.reward)
         await self.message.reply(
-            embed=discord.Embed(
-                description=(
-                    f"### {await self.name(winner)} wins {MORA_EMOTE} `{text}`!\n"
-                    f"-# {a.mention} chose {RPS_EMOJIS[choice_a]}\n"
-                    f"-# {b.mention} chose {RPS_EMOJIS[choice_b]}"
-                ),
-                color=discord.Color.green(),
+            embed=notice(
+                RPS,
+                f"{await self.name(winner)} won {coins(text)}!\n"
+                f"> {a.mention} chose {RPS_EMOJIS[choice_a]} **{choice_a}**\n"
+                f"> {b.mention} chose {RPS_EMOJIS[choice_b]} **{choice_b}**",
+                WON,
             )
         )
         await self.won(winner, earned)
@@ -248,14 +265,15 @@ async def rockPaperScissors(channel, client):
     reward = await prize(client, channel, 5000, 7000)
     players = await last_two(channel, 50)
     if len(players) < 2:
-        return await channel.send(f"{NO_EMOTE} {TOO_FEW}")
+        return await too_few(channel)
     view = RPSView(client, channel, players, reward)
     view.message = await channel.send(
         content=f"{players[0].mention} vs {players[1].mention}",
-        embed=discord.Embed(
-            title="Choose **Rock, Paper, or Scissors!**",
-            description=f"Winner gets {MORA_EMOTE} `{reward}`.",
-            color=0xFF5349,
+        embed=notice(
+            RPS,
+            "Each of you secretly picks **Rock**, **Paper** or **Scissors**. The"
+            f" winner gets {coins(reward)}.",
+            0xFF5349,
         ),
         view=view,
     )

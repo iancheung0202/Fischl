@@ -192,10 +192,10 @@ async def test_completing_quests_pays_xp_and_the_cycle_bonus(game, xp, monkeypat
         "title": "🎉 Quests Completed!",
         "color": 0x22D65E,
         "description": (
-            f"{config.YES_EMOTE} **{config.QUEST_DESCRIPTIONS['win_minigames']}** (daily): `5` ‎ {FORWARD} ‎ `+250` XP\n"
-            f"<a:legacy:1345876714240213073> *Completed all daily quests* ‎ {FORWARD} ‎ `+500` XP\n"
-            f"{config.YES_EMOTE} **{config.QUEST_DESCRIPTIONS['hug_user']}** (weekly): `1` ‎ {FORWARD} ‎ `+500` XP\n\n"
-            "**Total XP earned:** `1250` XP"
+            f"{config.YES_EMOTE} **{config.QUEST_DESCRIPTIONS['win_minigames']}** (Daily): `5` ‎ {FORWARD} ‎ `+250` XP\n"
+            f"<a:legacy:1345876714240213073> **All daily quests completed** ‎ {FORWARD} ‎ `+500` XP\n"
+            f"{config.YES_EMOTE} **{config.QUEST_DESCRIPTIONS['hug_user']}** (Weekly): `1` ‎ {FORWARD} ‎ `+500` XP\n"
+            "> **Total:** `+1,250` XP"
         ),
     }
     # A paid bonus and finished quests are not paid again.
@@ -234,7 +234,7 @@ async def test_library_levels_boost_quest_xp(game, xp):
     await quests.update_quest(USER, GUILD, CHANNEL, {"hug_user": 1}, game)
     xp.assert_awaited_once_with(USER, GUILD, 2250 + 6750, game)
     lines = game.channel.send.call_args[1]["embed"].description.split("\n")
-    assert lines[0].endswith("`+2250` XP") and lines[1].endswith("`+6750` XP")
+    assert lines[0].endswith("`+2,250` XP") and lines[1].endswith("`+6,750` XP")
 
 
 async def test_xp_is_paid_without_a_message_when_the_channel_is_unknown(game, xp):
@@ -371,21 +371,23 @@ async def test_returned_expeditions_are_dmed_once(game, monkeypatch):
         {
             "type": "rich",
             "flags": 0,
-            "title": "🧭 Your expedition has returned!",
+            "title": "🧭 Expedition Returned",
             "color": 0xFA0ADD,
             "description": (
-                f"**Fischl, Oz** came back from **Castle** with {config.MORA_EMOTE} **2,000** Mora and **2** summons waiting.\n"
-                "[Collect rewards & send them out again](https://fischl.app/profile/5)"
+                "**Fischl, Oz** came back from **Castle**.\n"
+                f"> **Mora:** {config.MORA_EMOTE} `2,000`\n> **Summons:** `2`\n"
+                "[Collect your rewards and send them out again](https://fischl.app/profile/5)"
             ),
         },
         {
             "type": "rich",
             "flags": 0,
-            "title": "🧭 Your expedition has returned!",
+            "title": "🧭 Expedition Returned",
             "color": 0xFA0ADD,
             "description": (
-                f"**Mona** came back from **your realm** with {config.MORA_EMOTE} **7** Mora and **1** summon waiting.\n"
-                "[Collect rewards & send them out again](https://fischl.app/profile/6)"
+                "**Mona** came back from **your realm**.\n"
+                f"> **Mora:** {config.MORA_EMOTE} `7`\n> **Summons:** `1`\n"
+                "[Collect your rewards and send them out again](https://fischl.app/profile/6)"
             ),
         },
     ]
@@ -577,12 +579,13 @@ async def test_hug_and_hug_back(game, monkeypatch):
         )
         assert sent["embed"].image.url == "attachment://hug.gif"
         assert sent["embed"].color.value == 0xD596C4
-        hug.response.send_message.assert_awaited_once_with(
-            content="<:yes:1036811164891480194> Hug sent.", ephemeral=True
+        hug.response.defer.assert_awaited_once_with(ephemeral=True)
+        hug.followup.send.assert_awaited_once_with(
+            "<:yes:1036811164891480194> Hug sent.", ephemeral=True
         )
         quest.assert_awaited_with(1, GUILD, CHANNEL, {"hug_user": 1}, game)
     view = sent["view"]
-    assert view.timeout == 120 and view.message is hug.original_response.return_value
+    assert view.timeout == 120 and view.message is game.channel.send.return_value
 
     stranger = press(game, 1)
     await view.hug_back.callback(stranger)
@@ -598,11 +601,15 @@ async def test_hug_and_hug_back(game, monkeypatch):
         sent["embed"].description
         == ":people_hugging: <@2> hugged <@1>! That's the first time!"
     )
-    back.response.send_message.assert_awaited_once_with(
-        content="<:yes:1036811164891480194> Hug sent back.", ephemeral=True
+    back.followup.send.assert_awaited_once_with(
+        "<:yes:1036811164891480194> Hug sent back.", ephemeral=True
     )
     view.message.edit.assert_awaited_once_with(view=view)
     assert view.hug_back.disabled
+    again = press(game, 2)
+    await view.hug_back.callback(again)
+    again.response.defer.assert_awaited_once_with()
+    assert len(await game.pool.fetch("SELECT * FROM hugs")) == 2
     quest.assert_awaited_with(2, GUILD, CHANNEL, {"hug_user": 1}, game)
     rows = await game.pool.fetch("SELECT * FROM hugs ORDER BY hugger_id")
     assert [tuple(row) for row in rows] == [(2, 1, 2), (1, 2, 1)]
@@ -612,8 +619,32 @@ async def test_hug_and_hug_back(game, monkeypatch):
     await cog.hug.callback(cog, none, member(2))
     none.response.send_message.assert_awaited_once_with(social.NO_GIFS, ephemeral=True)
     none = press(game, 2)
-    await view.hug_back.callback(none)
+    fresh = social.HugBackView(member(1), member(2))
+    await fresh.hug_back.callback(none)
     none.response.send_message.assert_awaited_once_with(social.NO_GIFS, ephemeral=True)
+
+
+async def test_hug_where_the_bot_cannot_post_or_the_hug_is_gone(game, monkeypatch):
+    monkeypatch.setattr(social.os, "listdir", lambda path: ["a.gif"])
+    monkeypatch.setattr(social.discord, "File", lambda path, filename: (path, filename))
+    monkeypatch.setattr(social, "update_quest", AsyncMock())
+    cog = social.Hug(game)
+    muted = press(game, 1)
+    muted.app_permissions.send_messages = False
+    await cog.hug.callback(cog, muted, member(2))
+    muted.response.send_message.assert_awaited_once_with(social.CANT_POST, ephemeral=True)  # fmt: skip
+    game.channel.send.assert_not_awaited()
+
+    game.channel.send.side_effect = discord.Forbidden(MagicMock(status=403), "no")
+    refused = press(game, 1)
+    await cog.hug.callback(cog, refused, member(2))
+    refused.followup.send.assert_awaited_once_with(social.CANT_POST, ephemeral=True)
+
+    view = social.HugBackView(member(1), member(2))
+    gone = discord.NotFound(MagicMock(status=404), "gone")
+    view.message = MagicMock(edit=AsyncMock(side_effect=gone))
+    await view.on_timeout()
+    assert view.hug_back.disabled
 
 
 async def test_upgrading_a_building(game, monkeypatch):
@@ -649,9 +680,9 @@ async def test_upgrading_a_building(game, monkeypatch):
     embed = await domain.get_kingdom_embed(member(USER), GUILD, pool=game.pool)
     assert embed.title == f"🏰 M{USER}'s {config.DOMAIN_NAME}"
     assert embed.description == (
-        f"**Rank**: `Subject`\n**Total Level**: `1`\n-# *{config.DOMAIN_DESCRIPTION}*"
+        f"*{config.DOMAIN_DESCRIPTION}*\n> **Rank:** `Subject`\n> **Total Level:** `1`"
     )
-    assert embed.footer.text == "+1% per level • Max rewards capped at Lv. 50"
+    assert embed.footer.text == "Each level adds 1%, up to Lv. 50."
     assert embed.color == discord.Color.purple()
     assert [field.inline for field in embed.fields] == [False] + [True] * (
         len(config.BUILDINGS) - 1
@@ -659,7 +690,7 @@ async def test_upgrading_a_building(game, monkeypatch):
     does, perk = config.perk_info(castle, 1)
     assert (embed.fields[0].name, embed.fields[0].value) == (
         f"{config.BUILDINGS[castle]['emoji']} {names[0]} `Lv. 1`",
-        f"-# {does}: {perk}\nNext: {config.MORA_EMOTE} `{config.calculate_cost(1):,}`",
+        f"> **{does}:** {perk}\n> **Next Level:** {config.MORA_EMOTE} `{config.calculate_cost(1):,}`",
     )
     blank = await domain.get_kingdom_embed(member(USER), GUILD, custom_color=0x123456)
     assert blank.color.value == 0x123456 and "`0`" in blank.description
@@ -674,7 +705,7 @@ def test_discounted_price():
     assert domain.format_domain_cost(1000, 900, 0) == f"{config.MORA_EMOTE} `1,000`"
 
 
-async def test_leaderboard_pages(game, monkeypatch, capsys):
+async def test_leaderboard_pages(game, monkeypatch, caplog):
     from commands.Events import leaderboard
 
     rows = [(uid, 1000 - uid) for uid in range(1, 13)]
@@ -686,13 +717,18 @@ async def test_leaderboard_pages(game, monkeypatch, capsys):
         ),
     )
     monkeypatch.setitem(leaderboard.BOARDS, "kingdom", board)
-    monkeypatch.setattr(leaderboard, "BasePaginationView", lambda pages: pages)
+    monkeypatch.setattr(
+        leaderboard, "BasePaginationView", lambda pages: SimpleNamespace(pages=pages)
+    )
     cog = leaderboard.Leaderboard(game)
     interaction = press(game, 12)
     choice = lambda value: SimpleNamespace(value=value)
     await cog.lb.callback(cog, interaction, choice("kingdom"), choice("global"))
     interaction.response.defer.assert_awaited_once_with(thinking=True)
-    pages = interaction.followup.send.call_args[1]["view"]
+    view = interaction.followup.send.call_args[1]["view"]
+    pages = view.pages
+    assert view.message is interaction.followup.send.return_value
+    assert interaction.followup.send.call_args[1]["wait"] is True
     assert interaction.followup.send.call_args[1]["embed"] is pages[0]
     assert [page.footer.text for page in pages] == [
         "Your Rank: #12 (Page 2)",
@@ -701,20 +737,19 @@ async def test_leaderboard_pages(game, monkeypatch, capsys):
     assert pages[0].title == "Global Kingdom Rankings"
     assert pages[0].description.startswith(
         "An all-time ranking of members across all servers based on their total Kingdom Level.\n\n"
-        "1. <@1> - 🏰 `999` *(Emperor)*\n"
+        "1. <@1> 🏰 `999` *(Emperor)*\n"
     )
     assert pages[1].description.endswith(
-        "\n\n11. <@11> - 🏰 `989` *(Emperor)*\n12. <@12> - 🏰 `988` *(Emperor)* <:you:1339737311319162890>"
+        "\n\n11. <@11> 🏰 `989` *(Emperor)*\n12. <@12> 🏰 `988` *(Emperor)* <:you:1339737311319162890>"
     )
-    capsys.readouterr()
     await cog.lb.callback(cog, interaction, choice("kingdom"), choice("server"))
-    (page,) = interaction.followup.send.call_args[1]["view"]
+    (page,) = interaction.followup.send.call_args[1]["view"].pages
     assert (page.title, page.description, page.color.value) == (
         "Castle's Kingdom Rankings",
         "Nobody is on this leaderboard yet. Play a minigame to be the first.",
-        0x999999,
+        0x9B59B6,
     )
-    assert capsys.readouterr().out.startswith("[lb error] down\n")
+    assert "Leaderboard could not be read" in caplog.text
 
 
 async def test_add_sub_command(game, monkeypatch):
@@ -768,9 +803,9 @@ async def test_add_sub_command(game, monkeypatch):
         "title": f"{config.MONEYDANCE_EMOTE} Elite Track Activated!",
         "color": 0xFA0ADD,
         "description": (
-            "🎉 You now have sweet perks in **Castle**! Enjoy!\n"
-            "⏰ Expires on <t:1900000000> (<t:1900000000:R>)\n\n"
-            "***You've also automatically received these elite rewards from previous tiers:***\n\nTier 1\nTier 2"
+            "🎉 You now have Elite perks in **Castle**. Enjoy!\n"
+            "> **Expires:** <t:1900000000> (<t:1900000000:R>)\n\n"
+            "You also got the Elite rewards of the tiers you had already reached:\n\nTier 1\nTier 2"
         ),
     }
     game.channel.send.assert_awaited_with(
@@ -816,8 +851,8 @@ async def test_website_subscriptions_are_paid_once(game, monkeypatch, capsys):
         GUILD, USER, allowed, 500, client=game, pool=game.pool
     )
     assert user.send.call_args[1]["embed"].description == (
-        "Your elite rewards have been processed for **Castle**!\n\n"
-        "***You've received these elite rewards from previous tiers:***\n\nTier 1"
+        "Your Elite Track in **Castle** is on. You got the Elite rewards of the"
+        " tiers you had already reached:\n\nTier 1"
     )
     pending = await game.pool.fetch(
         "SELECT user_id FROM minigame_elite WHERE NOT pending_processed"
@@ -971,13 +1006,13 @@ async def test_tiers_passed_fill_both_embeds(track):
     )
     assert free.title == "🏆 Tiers Achieved"
     assert free.description == (
-        f"<@{USER}>, you have reached **`2`** new tiers and unlocked the following rewards!"
+        f"<@{USER}>, you reached `2` new tiers and unlocked these rewards!"
     )
     assert [field.name for field in free.fields] == [
         "New Drop Pack",
         " Shop Discount +10% 🏷️",
     ]
-    assert free.fields[0].value.startswith("-# **Tier `1`:**")
+    assert free.fields[0].value.startswith("**Tier `1`:**")
     assert paid.title == "🏆 Elite Tiers Achieved"
     assert track.quest.await_count == 2
     assert len(paid.fields) == 3
@@ -1004,7 +1039,10 @@ async def test_expired_elite_gets_free_rewards_only(track):
         GUILD, USER, 0, 100, track.channel, client=track, pool=track.pool
     )
     assert (len(free.fields), len(paid.fields)) == (1, 0)
-    assert free.description.startswith(f"<@{USER}>, you have reached **`1`** new tier ")
+    assert (
+        free.description
+        == f"<@{USER}>, you reached `1` new tier and unlocked this reward!"
+    )
     assert await progress(track.pool, "prestige") == 0
 
 
@@ -1034,9 +1072,9 @@ async def test_elite_catch_up_pays_unclaimed_tiers_and_bonus_packs(track):
         GUILD, USER, track.channel, 5300, client=track, pool=track.pool
     )
     assert lines == [
-        "-# - **Tier 2:** Drop Pack",
-        "-# - **Tier 3:** Prestige +1",
-        "-# - `x2` Elite Bonus Drop Pack (dropped at <#30>)",
+        "- **Tier 2:** Drop Pack",
+        "- **Tier 3:** Prestige +1",
+        "- `2` Elite Bonus Drop Packs in <#30>",
     ]
     assert await progress(track.pool, "prestige") == 1
     assert track.packs.await_count == 3
@@ -1208,7 +1246,7 @@ async def test_catch_up_bounds_and_inline_fields(track):
     lines = await track.track.grant_elite_rewards_up_to_tier(
         GUILD, USER, track.channel, 200, client=track, pool=track.pool
     )
-    assert lines == ["-# - **Tier 1:** Prestige +1", "-# - **Tier 2:** Drop Pack"]
+    assert lines == ["- **Tier 1:** Prestige +1", "- **Tier 2:** Drop Pack"]
     assert (
         len(
             await track.track.grant_elite_rewards_up_to_tier(

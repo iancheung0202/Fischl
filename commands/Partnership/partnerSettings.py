@@ -197,6 +197,22 @@ async def finish(press, text) -> None:
     await press.edit_original_response(content=text, view=None)
 
 
+ADD_GROUP = (
+    "The name is for staff: letters, numbers, underscores and hyphens. The panel"
+    " shows the title."
+)
+STAFF_NAME = "Only staff see the name. The panel shows the title."
+NO_GROUPS = "None yet. Add one under **Manage Groups** first."
+PICK_GROUP = "Select a group to add partners to it."
+ADD_ONE = "A server's invite link that never expires, or a bot's application ID."
+ADD_MANY = "One partner on each line, written as [Server Name](invite link)."
+FIND = "Send the form empty to show every partner again."
+STAYS = "A panel sent before stays where it is and no longer updates."
+UPDATES = "The panel updates by itself when partners, groups or these settings change."
+UNWRITTEN = "Not written yet, the panel shows a hint in its place"
+COOLDOWN = "How long a member waits before they can send another request."
+
+
 class SubPanel(panels.Panel):
     """A panel opened from the partnership panel; it lists entries and has no status of its own."""
 
@@ -215,6 +231,7 @@ class GroupsPanel(SubPanel):
     """The partner groups: the list of them, and one group's settings once it is opened."""
 
     title = "Partner Groups"
+    emoji = "🗂️"
     intro = "Each group is one embed on the partner panel, with its own title, color and partners."
 
     def __init__(self, interaction):
@@ -243,10 +260,9 @@ class GroupsPanel(SubPanel):
         ]
         rows = [
             panels.Setting(
-                "Add Group",
-                "A group has a short name for staff, made of letters, numbers,"
-                " underscores and hyphens, and a title that the panel shows.",
-                self.form("Add Group", "Add Group", boxes, self.add_group),
+                "Groups",
+                plural(len(self.groups), "group"),
+                self.form("Add Group", "Add Group", boxes, self.add_group, ADD_GROUP),
             )
         ]
         for name, group in self.groups.items():
@@ -254,12 +270,15 @@ class GroupsPanel(SubPanel):
                 panels.Setting(
                     plain(group.get("title", name)),
                     f"`{cut(name)}`, {plural(self.count(name), 'partner')}",
-                    self.button(
-                        "Manage Group", functools.partial(self.open_group, name)
-                    ),
+                    self.button("Edit", functools.partial(self.open_group, name)),
+                    alone=True,
                 )
             )
         return rows
+
+    def tabs(self):
+        """Gives the way back to the list from an opened group."""
+        return [self.back(self.close_group)] if self.opened else []
 
     def group_settings(self, name, group):
         """Lists one group's name, look, the text around its partners, and the ways out."""
@@ -283,10 +302,11 @@ class GroupsPanel(SubPanel):
         ]
         return [
             panels.Setting(
-                "Group Name",
-                f"`{cut(name)}`\n-# Only staff see the name. The panel shows the title.",
+                "Name",
+                f"`{cut(name)}`",
                 self.form("Change Name", "Group Name", typed, self.rename_group),
             ),
+            panels.Note(STAFF_NAME),
             panels.Setting(
                 "Look",
                 f"Titled **{plain(group.get('title', name))}**, {shade}, {picture}",
@@ -301,16 +321,9 @@ class GroupsPanel(SubPanel):
                 ),
             ),
             panels.Setting(
-                "Remove Group",
-                f"Deletes this group and its {plural(self.count(name), 'partner')}.",
-                self.button(
-                    "Remove Group", self.remove_group, discord.ButtonStyle.danger
-                ),
-            ),
-            panels.Setting(
-                "All Groups",
-                "Go back to the list of groups.",
-                self.button("Show Groups", self.close_group),
+                "Partners",
+                plural(self.count(name), "partner"),
+                self.button("Remove Group", self.remove_group),
             ),
         ]
 
@@ -445,8 +458,8 @@ class GroupsPanel(SubPanel):
         self.partners = await read("partners", self.guild.id) or {}
         press = await self.agreed(
             interaction,
-            f"Delete the group `{cut(name)}` and its {plural(self.count(name), 'partner')}? This can't be undone.",
-            "Delete Group",
+            f"Remove the group `{cut(name)}` and its {plural(self.count(name), 'partner')}? This can't be undone.",
+            "Remove Group",
         )
         if press is None:
             return
@@ -460,11 +473,11 @@ class GroupsPanel(SubPanel):
             await asyncio.to_thread(partners.update, gone)
         await asyncio.to_thread(ref("categories", self.guild.id).child(name).delete)
         await _update_panel(self.guild.id, interaction.client)
-        details = {"Group Name": name, "Partners Deleted": len(gone)}
+        details = {"Group Name": name, "Partners Removed": len(gone)}
         await record(interaction, "Group Removed", details)
         await finish(
             press,
-            f"{YES} Group `{cut(name)}` and its {plural(len(gone), 'partner')} were deleted.",
+            f"{YES} Group `{cut(name)}` and its {plural(len(gone), 'partner')} were removed.",
         )
 
 
@@ -472,6 +485,7 @@ class PartnersPanel(SubPanel):
     """The partners: adding one or many to a group, giving the partner role, and removing."""
 
     title = "Partners"
+    emoji = "🔗"
     intro = "The servers and bots listed on your partner panel, by group."
 
     def __init__(self, interaction):
@@ -504,27 +518,17 @@ class PartnersPanel(SubPanel):
     def settings(self):
         """Lists the group menu, the ways to add, the partner role and the partners shown."""
         if not self.groups:
-            rows = [
-                panels.Setting(
-                    "Group",
-                    "There are no groups yet. A partner goes into a group, so add"
-                    " one under **Manage Groups** first.",
-                )
-            ]
+            rows = [panels.Setting("Group", NO_GROUPS)]
         else:
-            rows = [self.menu_line(), *self.adding()]
+            rows = self.menu_lines()
         if self.role:
             rows.append(
-                panels.Setting(
-                    "Give Partner Role",
-                    f"Select a partner's representative to give them {self.role.mention}.",
-                    self.member_select(),
-                )
+                panels.Setting("Partner Role", self.role.mention, self.member_select())
             )
         return rows + self.entries()
 
-    def menu_line(self):
-        """Gives the line with the menu that chooses the group shown and added to."""
+    def menu_lines(self):
+        """Gives the line with the menu that chooses the group shown and added to, and the ways to add to it."""
         names = list(self.groups)
         self.window %= -(-len(names) // MENU)
         start = self.window * MENU
@@ -537,49 +541,39 @@ class PartnersPanel(SubPanel):
         current = ALL
         if self.chosen in self.offered:
             current = f"{self.offered.index(self.chosen)}"
-        shown = (
-            f"Showing **{plain(self.titled(self.chosen))}**."
-            if self.chosen
-            else "Showing every group. Select one to add partners to it."
-        )
         menu = self.choice(
             self.choose_group, choices, current, placeholder="Select a group"
         )
-        return panels.Setting("Group", shown, menu)
+        if not self.chosen:
+            return [
+                panels.Setting("Group", "All groups", menu),
+                panels.Note(PICK_GROUP),
+            ]
+        shown = plain(self.titled(self.chosen))
+        return [panels.Setting("Group", shown, [menu, *self.adding()])]
 
     def adding(self):
-        """Gives the lines that add one partner or many to the chosen group."""
-        if not self.chosen:
-            return []
+        """Gives the buttons that add one partner or many to the chosen group."""
         one = [
             panels.box("Name"),
             panels.box("Invite Link, or a Bot's Application ID"),
         ]
         many = [panels.box("Partners, One on Each Line", long=True)]
         return [
-            panels.Setting(
-                "Add Partner",
-                "Takes a server's invite link that never expires, or a bot's application ID.",
-                self.gated("Add Partner", "Add Partner", one, self.add_partner),
-            ),
-            panels.Setting(
-                "Add Many Partners",
-                "Takes a list with one partner on each line, written as"
-                " `[Server Name](invite link)`.",
-                self.gated("Add Many", "Add Many Partners", many, self.add_many),
-            ),
+            self.gated("Add Partner", "Add Partner", one, self.add_partner, ADD_ONE),
+            self.gated("Add Many", "Add Many Partners", many, self.add_many, ADD_MANY),
         ]
 
-    def gated(self, label, title, boxes, handler):
+    def gated(self, label, title, boxes, handler, hint):
         """Gives a button that opens a form only for a member who may change partners."""
-        made = discord.ui.Button(label=label, style=discord.ButtonStyle.secondary)
-        made.callback = functools.partial(self.open_form, title, boxes, handler)
+        made = discord.ui.Button(label=label, style=panels.tone(label))
+        made.callback = functools.partial(self.open_form, title, boxes, handler, hint)
         return made
 
-    async def open_form(self, title, boxes, handler, interaction):
+    async def open_form(self, title, boxes, handler, hint, interaction):
         """Opens a form, unless the member lacks Manage Messages."""
         if await may_edit(interaction):
-            await self.show_form(title, boxes, handler, interaction)
+            await self.show_form(title, boxes, handler, interaction, hint)
 
     def finding(self):
         """Gives the line that narrows the partners shown to a name or an invite."""
@@ -587,15 +581,11 @@ class PartnersPanel(SubPanel):
             panels.box("Name or Invite", self.sought, required=False, max_length=100)
         ]
         sought = cut(self.sought).replace("`", "'")
-        shown = (
-            f"Showing partners with `{sought}` in their name or invite."
-            if self.sought
-            else "Shows only the partners with a name or an invite you type."
-        )
+        shown = f"With `{sought}` in the name or invite" if self.sought else "All"
         return panels.Setting(
-            "Find Partner",
-            f"{shown}\n-# Send the form empty to show every partner again.",
-            self.form("Find Partner", "Find Partner", typed, self.find),
+            "Shown",
+            shown,
+            self.form("Find Partner", "Find Partner", typed, self.find, FIND),
         )
 
     async def find(self, interaction, typed):
@@ -618,25 +608,29 @@ class PartnersPanel(SubPanel):
             return []
         shown = [found for found in self.partners.items() if self.found(found[1])]
         shown.sort(key=lambda found: f"{found[1].get('name', '')}".lower())
-        return [self.finding()] + [self.entry(key, one) for key, one in shown]
+        listed = [self.entry(key, one) for key, one in shown]
+        return [panels.Heading("Listed Partners"), self.finding(), *listed]
 
     def entry(self, key, partner):
         """Gives one partner's line: its name, its link and its group."""
         group = partner.get("category")
         place = (
-            f"In {plain(self.titled(group))}"
+            f"in {plain(self.titled(group))}"
             if group in self.groups
-            else "In a group that no longer exists, so it is not on the panel"
+            else "in a group that no longer exists, so it is not on the panel"
         )
         return panels.Setting(
             plain(partner.get("name") or "No name"),
-            f"<{cut(invite_url(partner.get('invite', '')), 120)}>\n-# {place}",
+            f"<{cut(invite_url(partner.get('invite', '')), 120)}>, {place}",
             self.button("Remove Partner", functools.partial(self.remove_partner, key)),
+            alone=True,
         )
 
     def member_select(self):
         """Gives the select that gives the picked member the partner role."""
-        select = discord.ui.UserSelect(placeholder="Select a member")
+        select = discord.ui.UserSelect(
+            placeholder="Select a member to give the partner role"
+        )
         select.callback = functools.partial(self.pick_member, select)
         return select
 
@@ -808,6 +802,7 @@ class PostedPanel(SubPanel):
     """The posted partner panel: sending it, updating it, and its header and footer."""
 
     title = "Partner Panel"
+    emoji = "📋"
     intro = (
         "The message in your panel channel that lists your partners between a"
         " header and a footer, with the **Request Partnership** button under it."
@@ -829,24 +824,17 @@ class PostedPanel(SubPanel):
             else "**Send Panel** needs a panel channel. Select one in"
             f" {SlashCommand('partner settings')} first."
         )
-        rows = [
-            panels.Setting(
-                "Posted Panel",
-                f"{where(self.guild, self.posted)}\n-# {place} A panel sent before"
-                " it stays where it is and no longer updates.",
-                self.button("Send Panel", self.send),
-            )
-        ]
+        buttons = [self.button("Send Panel", self.send)]
         if self.posted:
-            rows.append(
-                panels.Setting(
-                    "Update",
-                    "The panel updates by itself when partners, groups or these"
-                    " settings change. You can also update it now.",
-                    self.button("Update Now", self.update),
-                )
-            )
-        return rows + [self.edge_line("header"), self.edge_line("footer")]
+            buttons.append(self.button("Update Now", self.update))
+        return [
+            panels.Setting("Posted Panel", where(self.guild, self.posted), buttons),
+            panels.Note(f"{place} {STAYS}"),
+            *([panels.Note(UPDATES)] if self.posted else []),
+            panels.Heading("Around the Partners"),
+            self.edge_line("header"),
+            self.edge_line("footer"),
+        ]
 
     def section(self, name):
         """Gives the stored header or footer."""
@@ -858,11 +846,7 @@ class PostedPanel(SubPanel):
         written = stored.get("title") or stored.get("description")
         return panels.Setting(
             name.capitalize(),
-            (
-                "Opens with a preview."
-                if written
-                else "Not written yet. The panel shows a hint in its place."
-            ),
+            "Written" if written else UNWRITTEN,
             self.button(
                 f"Edit {name.capitalize()}", functools.partial(self.edit_edge, name)
             ),
@@ -937,6 +921,7 @@ class BlacklistPanel(SubPanel):
     """The servers that may not request a partnership."""
 
     title = "Partnership Blacklist"
+    emoji = "🚫"
     intro = "A blacklisted server can't send a partnership request here. Staff can still open a thread for it."
 
     def __init__(self, interaction):
@@ -950,28 +935,30 @@ class BlacklistPanel(SubPanel):
     def settings(self):
         """Lists the way to add a server and every blacklisted server."""
         typed = [panels.box("The Server's Invite Link")]
-        rows = [
-            panels.Setting(
-                "Add Server",
-                "Takes an invite link to the server.",
-                self.form("Add Server", "Blacklist a Server", typed, self.add_server),
-            )
-        ]
+        add = self.form(
+            "Add Server",
+            "Blacklist a Server",
+            typed,
+            self.add_server,
+            "An invite link to the server.",
+        )
+        rows = [panels.Setting("Blacklisted", plural(len(self.servers), "server"), add)]
         return rows + [self.entry(*found) for found in enumerate(self.servers, 1)]
 
     def entry(self, number, server_id):
         """Gives one blacklisted server's line: its name when I am in it, else its ID."""
         known = self.bot.get_guild(as_id(server_id) or 0)
         return panels.Setting(
-            f"Blacklisted Server {number}",
+            f"Server {number}",
             (
-                f"**{plain(known.name)}**"
+                plain(known.name)
                 if known
-                else f"I'm not in this server, so I can't see its name. Its ID is `{cut(server_id)}`."
+                else f"`{cut(server_id)}`, a server I'm not in"
             ),
             self.button(
                 "Remove Server", functools.partial(self.remove_server, server_id)
             ),
+            alone=True,
         )
 
     async def add_server(self, interaction, invite):
@@ -1015,6 +1002,7 @@ class PartnerPanel(panels.Panel):
     """The /partner settings panel."""
 
     title = "Partnerships"
+    emoji = "🌐"
     intro = (
         "Other servers ask to partner with the button on your partner panel. Each"
         " request opens a private thread, and the panel lists your partners."
@@ -1043,46 +1031,44 @@ class PartnerPanel(panels.Panel):
     def settings(self):
         """Lists the three channels, the two roles, the cooldown and the four panels this one opens."""
         return [
+            panels.Heading("Channels"),
             self.channel_line(
-                "Request Channel",
+                "Requests",
                 "request_channel",
                 REQUESTS,
-                "Each request opens a private thread here.",
+                "Where each request opens a private thread",
             ),
             self.channel_line(
-                "Panel Channel",
-                "panel_channel",
-                PANEL,
-                "The partner panel is posted here.",
+                "Panel", "panel_channel", PANEL, "Where the partner panel is posted"
             ),
             self.channel_line(
-                "Log Channel",
-                "log_channel",
-                LOG,
-                "Partnership actions are logged here.",
+                "Log", "log_channel", LOG, "Where partnership actions are logged"
             ),
+            panels.Heading("Roles"),
             self.role_line(
-                "Partner Role", "partner_role", "Given to a partner's representative."
+                "Partner", "partner_role", "Given to a partner's representative"
             ),
-            self.role_line("Manager Role", MANAGER, "Pinged in every new request."),
+            self.role_line("Manager", MANAGER, "Pinged in every new request"),
+            panels.Heading("Requests and Partners"),
             self.cooldown_line(),
             *self.opening(),
         ]
 
     def channel_line(self, name, key, needs, hint):
-        """Gives the line of one channel."""
+        """Gives the line of one channel; its select says what the channel is for."""
         channel = self.now(key)
         known = channel and self.guild.get_channel(channel)
         value = f"<#{channel}>" if known else CHANNEL_GONE if channel else "Not set"
         return panels.Setting(
             name,
-            f"{value}\n-# {hint}",
+            value,
             self.channel_select(
                 functools.partial(self.choose, key),
                 channel,
                 needs=needs,
                 clearable=not self.on,
                 types=pickers.TEXT if key == "request_channel" else pickers.POSTABLE,
+                placeholder=hint,
             ),
         )
 
@@ -1093,12 +1079,13 @@ class PartnerPanel(panels.Panel):
         value = f"<@&{role}>" if known else ROLE_GONE if role else "Not set"
         return panels.Setting(
             name,
-            f"{value}\n-# {hint}",
+            value,
             self.role_select(
                 functools.partial(self.choose, key),
                 role,
                 assignable=key != MANAGER,
                 clearable=key == MANAGER or not self.on,
+                placeholder=hint,
             ),
         )
 
@@ -1113,41 +1100,41 @@ class PartnerPanel(panels.Panel):
         )
         return panels.Setting(
             "Request Cooldown",
-            f"{times.format_duration(wait) if wait else 'No wait'}\n-# How long a"
-            " member waits before they can send another request.",
+            times.format_duration(wait) if wait else "No wait",
             self.form(
-                "Change Cooldown", "Request Cooldown", [typed], self.set_cooldown
+                "Change Cooldown",
+                "Request Cooldown",
+                [typed],
+                self.set_cooldown,
+                COOLDOWN,
             ),
         )
 
     def opening(self):
         """Gives the lines that open the panels for groups, partners, the posted panel and the blacklist."""
-        panel = panels.Setting(
-            "Partner Panel",
-            "Turn partnerships on to send it and write its header and footer.",
-        )
+        panel = panels.Setting("Partner Panel", "Turn partnerships on to send it")
         if self.on:
             panel = panels.Setting(
                 "Partner Panel",
                 where(self.guild, self.posted),
-                self.button("Manage Panel", PostedPanel.open),
+                self.opens("Manage Panel", PostedPanel),
             )
         return [
             panels.Setting(
                 "Groups",
                 plural(len(self.groups), "group"),
-                self.button("Manage Groups", GroupsPanel.open),
+                self.opens("Manage Groups", GroupsPanel),
             ),
             panels.Setting(
                 "Partners",
                 plural(len(self.partners), "partner"),
-                self.button("Manage Partners", PartnersPanel.open),
+                self.opens("Manage Partners", PartnersPanel),
             ),
             panel,
             panels.Setting(
                 "Blacklist",
                 plural(len(self.blacklist), "server"),
-                self.button("Manage Blacklist", BlacklistPanel.open),
+                self.opens("Manage Blacklist", BlacklistPanel),
             ),
         ]
 

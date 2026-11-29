@@ -71,7 +71,7 @@ class WebEvent(commands.Cog):
         view = discord.ui.View()
         view.add_item(
             discord.ui.Button(
-                label=title,
+                label=(title or "Open Event")[:80],
                 style=discord.ButtonStyle.link,
                 emoji="<:link:943068848058413106>",
                 url=link,
@@ -79,7 +79,7 @@ class WebEvent(commands.Cog):
         )
         posting.sign(embed, interaction.guild)
 
-        headline = f"**• New {game.name} Web Event**"
+        headline = f"**New {game.name} Web Event**"
         if await posting.post(interaction, headline, role, embed, view):
             await say(interaction, posting.SENT)
 

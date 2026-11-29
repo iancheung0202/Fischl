@@ -17,6 +17,7 @@ from shared.Utility.replies import (  # noqa: F401
     permissions,
     say,
     soon,
+    switch_off,
     trouble,
 )
 

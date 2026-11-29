@@ -117,16 +117,21 @@ async def test_confirm_times_out_on_its_own_message():
     view.stop()
     assert await task is None
     it.edit_original_response.assert_awaited_once_with(
-        content="Cancelled, nothing was changed.", view=None
+        content="⚠️ Delete it?\n\nCancelled, nothing was changed.", view=view
     )
+    assert [(one.label, one.disabled) for one in view.children] == [
+        ("Delete", True),
+        ("Cancel", True),
+    ]
     it = interaction(done=True)
     question = it.followup.send.return_value = MagicMock(edit=AsyncMock())
     task, view = await asked(it)
     view.stop()
     assert await task is None
     question.edit.assert_awaited_once_with(
-        content="Cancelled, nothing was changed.", view=None
+        content="⚠️ Delete it?\n\nCancelled, nothing was changed.", view=view
     )
+    assert all(one.disabled for one in view.children)
     it.edit_original_response.assert_not_called()
 
 

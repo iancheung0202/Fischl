@@ -177,35 +177,31 @@ def build_chest_description(gc: dict = None) -> str:
     spawn_high = spawn_req[1] if len(spawn_req) > 1 else spawn_req[0]
     lines = [
         f"## How the {MORA_CHEST_NAME} Works 🎁",
-        f"{DOT_EMOTE} Earn one chest per day after sending **{spawn_low} to {spawn_high} effortful messages** in minigame channels.",
-        f"{DOT_EMOTE} Messages must be spaced out and not repetitive.",
+        f"- Earn one chest a day by sending **{spawn_low} to {spawn_high} effortful messages** in minigame channels.",
+        "- Messages must be spaced out and not repetitive.",
         (
-            f"{DOT_EMOTE} A chest starts as **{tier_names[0] if tier_names else '?'}**, containing {MORA_EMOTE} `{tier_rewards[0]:,}`."
+            f"- A chest starts as **{tier_names[0] if tier_names else '?'}**, with {MORA_EMOTE} `{tier_rewards[0]:,}` inside."
             if tier_rewards
             else ""
         ),
-        f"{DOT_EMOTE} You get a minimum of **{base_upgrades} chances** to upgrade your chest.",
-        f"{DOT_EMOTE} You must claim your chest within **{MORA_CHEST_TIMEOUT // 60} minutes** or it is lost.",
-        f"{DOT_EMOTE} After claiming, wait until the next **UTC +0 midnight** to earn a new chest.",
-        f"### Rewards (Base {CURRENCY_NAME}) 🏆",
+        f"- You get at least **{base_upgrades} tries** to upgrade your chest.",
+        f"- Claim your chest within **{MORA_CHEST_TIMEOUT // 60} minutes**, or it is lost.",
+        "- After claiming, the next chest can be earned after **midnight UTC**.",
+        "### Rewards 🏆",
     ]
     for i in range(len(tier_names)):
         r = tier_rewards[i] if i < len(tier_rewards) else 0
-        lines.append(f"{DOT_EMOTE} **{tier_names[i]}**:   **`{r:,}`** {CURRENCY_NAME}")
+        lines.append(f"- **{tier_names[i]}:** {MORA_EMOTE} `{r:,}`")
     lines.append("### Upgrade Chances :arrow_up:")
     for i in range(len(tier_names) - 1):
         c = upgrade_chances[i] * 100 if i < len(upgrade_chances) else 0
-        lines.append(
-            f"{DOT_EMOTE} `{tier_names[i]} \u2192 {tier_names[i+1]}: {c:.0f}% chance`"
-        )
+        lines.append(f"- **{tier_names[i]} to {tier_names[i+1]}:** `{c:.0f}%`")
     lines.append(f"### Streak Bonus {EMOTE_STREAK}")
+    lines.append("- Claim a chest every day to build a **daily streak**.")
     lines.append(
-        f"{DOT_EMOTE} You gain a **daily streak** if you claim a chest every day."
+        f"- Each day of your streak adds {MORA_EMOTE} `+{streak_bonus:,}` to the chest, up to {MORA_EMOTE} `+{max_streak:,}`."
     )
-    lines.append(
-        f"{DOT_EMOTE} Each day in your streak adds `+{streak_bonus}` {MORA_EMOTE} (max {max_streak}) to the reward."
-    )
-    lines.append(f"{DOT_EMOTE} Miss a day? Your streak resets to 1.")
+    lines.append("- Miss a day, and your streak starts again at 1.")
     return "\n".join(l for l in lines if l)
 
 
@@ -330,12 +326,12 @@ class PurchaseEliteTrack(discord.ui.Button):
         embed = discord.Embed(
             title=f"{MONEYDANCE_EMOTE} Less than USD $1/month. MASSIVE Upgrades Inside! {MONEYDANCE_EMOTE}",
             description=(
-                f'> -# *"Cheaper than a single Genshin wish, now packed with even more value."*\n\n'
+                f'> *"Cheaper than a single Genshin wish, now packed with even more value."*\n\n'
                 f"**Elite Track** unlocks a premium reward tier alongside every free tier while supporting development work:\n\n"
-                f"-# {DOT_EMOTE}**Ultimate Customization**: Unlock **Custom GIF Backgrounds**, **Fonts**, **Accent Colors**, and **Titles** to make your profile uniquely yours! <:CharlotteHeart:1191594476263702528>\n"
-                f"-# {DOT_EMOTE}**Animated Cosmetics**: Exclusive animated profile frames to allow you to stand out from the crowd! <:KokoWow:1191868161851666583>\n"
-                f"-# {DOT_EMOTE}**Economic Boosts**: Shop & Kingdom Discounts, extra Mora gains, reduced gifting tax, and immediate spawns for daily chests <:PinkCelebrate:1204614140044386314>\n"
-                f"-# {DOT_EMOTE}**Flexing Perks**: Earn **+1 additional Prestige** at the final tier <:LynetteSip:1335609206988079169>\n\n"
+                f"{DOT_EMOTE}**Ultimate Customization**: Unlock **Custom GIF Backgrounds**, **Fonts**, **Accent Colors**, and **Titles** to make your profile uniquely yours! <:CharlotteHeart:1191594476263702528>\n"
+                f"{DOT_EMOTE}**Animated Cosmetics**: Exclusive animated profile frames to allow you to stand out from the crowd! <:KokoWow:1191868161851666583>\n"
+                f"{DOT_EMOTE}**Economic Boosts**: Shop & Kingdom Discounts, extra Mora gains, reduced gifting tax, and immediate spawns for daily chests <:PinkCelebrate:1204614140044386314>\n"
+                f"{DOT_EMOTE}**Flexing Perks**: Earn **+1 additional Prestige** at the final tier <:LynetteSip:1335609206988079169>\n\n"
                 f"**Elite rewards are server-specific, and a season lasts for 3 months.**\n"
                 f"<:reply:1036792837821435976> <:YanfeiNote:1335644122253623458> ***[View Full Track Comparison](https://fischl.app/profile)***"
             ),
@@ -1858,17 +1854,17 @@ XP_QUEST_EMBED = (
     )
     .add_field(
         name="<:NingguangStonks:1265470501707321344> Quests ➜ XP",
-        value="-# Complete daily, weekly, and monthly quests to **earn XP** just by playing, winning, or gifting!",
+        value="Complete daily, weekly, and monthly quests to **earn XP** just by playing, winning, or gifting!",
         inline=True,
     )
     .add_field(
         name="<:CharlotteHeart:1191594476263702528> XP ➜ Rewards",
-        value="-# Earning XP moves you up the Progression Track to **unlock Mora boosts, chest upgrades, animated backgrounds**, and more!",
+        value="Earning XP moves you up the Progression Track to **unlock Mora boosts, chest upgrades, animated backgrounds**, and more!",
         inline=True,
     )
     .add_field(
         name="<:MelonBread_KeqingNote:1342924552392671254> Track in One Place",
-        value=f"-# Use {SlashCommand('mora')} to view **quests, XP, and rewards**. Each season's track lasts **3 months**!",
+        value=f"Use {SlashCommand('mora')} to view **quests, XP, and rewards**. Each season's track lasts **3 months**!",
         inline=True,
     )
 )

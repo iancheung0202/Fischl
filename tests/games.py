@@ -137,6 +137,9 @@ class Press:
             return await self.channel.send(content, **parts)
         self.reply = Message(self.channel, None, content, parts.get("embed"), parts.get("view"))  # fmt: skip
 
+    async def delete_original_response(self):
+        self.deleted = True
+
     async def original_response(self):
         return self.reply
 

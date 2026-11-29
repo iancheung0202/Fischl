@@ -1,6 +1,7 @@
 """The embed editor: /embed, /editembed and the Edit Embed message menu, with saved templates."""
 
 import asyncio
+import contextlib
 import copy
 import datetime
 import re
@@ -12,27 +13,25 @@ from discord.ext import commands
 from discord.ui import Button, ChannelSelect, Modal, Select, TextInput, View
 from firebase_admin import db
 
-from .replies import WENT_WRONG, confirm, failed, trouble
+from .panels import BACK, LIFETIME
+from .replies import EXPIRED, NO, WENT_WRONG, YES, confirm, failed, switch_off, trouble
 
-YES = "<:yes:1036811164891480194>"
-NO = "<:no:1036810470860013639>"
 SERVER_TEMPLATE_LIMIT = 25
 USER_TEMPLATE_LIMIT = 4
-EDITOR_TIMEOUT = 3600
 # One announcement channel where the owner's posts always ping its two roles.
 PING_CHANNEL = 1396565294582857738
 PING_AUTHOR = 692254240290242601
 PING_CONTENT = "<@&1391181456822501426> <@&792207033763758081>"
 POST_PROMPT = (
-    "### 📤 Choose where to post your embed\n<:reply:1036792837821435976> Posting does"
+    "### 📤 Choose Where to Post Your Embed\n<:reply:1036792837821435976> Posting does"
     " not save the embed. To keep it as a template, go back and use **Save**."
 )
 NEW_TEMPLATE_HINT = (
-    "Choose a template below. You can edit your own templates, and open anyone"
+    "Select a template below. You can edit your own templates, and open anyone"
     " else's to save a copy as yours."
 )
 EDIT_TEMPLATE_HINT = (
-    "Choose a template below. Its content replaces the message's content once you"
+    "Select a template below. Its content replaces the message's content once you"
     " press **Update**."
 )
 MESSAGE_LINK = re.compile(
@@ -421,7 +420,7 @@ class SaveModal(Modal):
         ):
             if count >= limit:
                 return await interaction.response.send_message(
-                    f"{NO} {whose} {limit} templates here. Delete one before saving a"
+                    f"{NO} {whose} {limit} templates here. Remove one before saving a"
                     " new one.",
                     ephemeral=True,
                 )
@@ -449,11 +448,20 @@ class WebhookModal(Modal):
         await interaction.response.defer()
 
 
+async def expire(view, anchor, content=None) -> None:
+    """Turns off a timed-out screen's controls where they are and says it expired; `anchor` is the newest interaction that can edit its message."""
+    switch_off(view)
+    with contextlib.suppress(discord.HTTPException):
+        await anchor.edit_original_response(
+            content=f"{content or ''}\n\n{EXPIRED}".strip(), view=view
+        )
+
+
 class EditorView(View):
     """A screen of the editor, shown on the message the editor was opened in."""
 
-    def __init__(self, editor, original_interaction, timeout=EDITOR_TIMEOUT):
-        super().__init__(timeout=timeout)
+    def __init__(self, editor, original_interaction):
+        super().__init__(timeout=LIFETIME)
         self.editor = editor
         self.original_interaction = original_interaction
 
@@ -478,18 +486,33 @@ class EditorView(View):
         shown = self.shown()
         if interaction:
             await interaction.response.edit_message(**shown)
+            self.original_interaction = interaction
         else:
             await self.original_interaction.edit_original_response(**shown)
 
+    async def on_timeout(self) -> None:
+        """Leaves the screen where it is, turned off, and says the editor expired."""
+        await expire(self, self.original_interaction, self.content())
+
     async def ask(self, interaction: discord.Interaction, modal: Modal):
-        """Shows a modal, waits for it and redraws this screen."""
+        """Shows a modal, waits for it and redraws this screen through the sent modal, the newest way to edit the message, unless the screen was left or expired meanwhile."""
+        answer = modal.on_submit
+
+        async def sent(submitted: discord.Interaction):
+            await answer(submitted)
+            self.original_interaction = submitted
+
+        modal.on_submit = sent
         await interaction.response.send_modal(modal)
         await modal.wait()
-        await self.update_message()
+        if not (self.timeout and self.is_finished()):
+            await self.update_message()
 
     async def open(self, screen, interaction: discord.Interaction):
-        """Switches to another screen of the same editor."""
+        """Switches to another screen of the same editor; a screen with a timer of its own ends, so that timer cannot touch the message again."""
         await screen(self.editor, self.original_interaction).update_message(interaction)
+        if self.timeout:
+            self.stop()
 
 
 class EmbedMainView(EditorView):
@@ -501,9 +524,9 @@ class EmbedMainView(EditorView):
             self.save_and_post.label = "Update"
         if editor.template_id and editor.template_owner == editor.user_id:
             delete = Button(
-                label="Delete Template",
-                style=discord.ButtonStyle.danger,
+                label="Remove Template",
                 emoji="🗑️",
+                style=discord.ButtonStyle.danger,
                 row=1,
             )
             delete.callback = lambda interaction: self.delete_template(
@@ -511,30 +534,30 @@ class EmbedMainView(EditorView):
             )
             self.add_item(delete)
 
-    @discord.ui.button(label="Embed", style=discord.ButtonStyle.secondary, emoji="📝")
+    @discord.ui.button(label="Embed", emoji="📝", style=discord.ButtonStyle.secondary)
     async def edit_embed(self, interaction: discord.Interaction, button: Button):
         """Asks for the embed's texts and colour."""
         await self.ask(interaction, EmbedModal(self.editor))
 
-    @discord.ui.button(label="Media", style=discord.ButtonStyle.secondary, emoji="🖼️")
+    @discord.ui.button(label="Media", emoji="🖼️", style=discord.ButtonStyle.secondary)
     async def edit_media(self, interaction: discord.Interaction, button: Button):
         """Asks for the embed's pictures."""
         await self.ask(interaction, MediaModal(self.editor))
 
-    @discord.ui.button(label="Fields", style=discord.ButtonStyle.secondary, emoji="📋")
+    @discord.ui.button(label="Fields", emoji="📋", style=discord.ButtonStyle.secondary)
     async def edit_fields(self, interaction: discord.Interaction, button: Button):
         """Opens the fields screen."""
         await self.open(FieldsEditorView, interaction)
 
     @discord.ui.button(
-        label="Button Links", style=discord.ButtonStyle.secondary, emoji="🔗"
+        label="Button Links", emoji="🔗", style=discord.ButtonStyle.secondary
     )
     async def edit_links(self, interaction: discord.Interaction, button: Button):
         """Opens the link buttons screen."""
         await self.open(ButtonLinksEditorView, interaction)
 
     @discord.ui.button(
-        label="Save", style=discord.ButtonStyle.success, emoji="💾", row=1
+        label="Save", emoji="💾", style=discord.ButtonStyle.success, row=1
     )
     async def save_template(self, interaction: discord.Interaction, button: Button):
         """Updates the member's own template, or asks for a name to save a new one."""
@@ -549,13 +572,13 @@ class EmbedMainView(EditorView):
         )
 
     @discord.ui.button(
-        label="Save As", style=discord.ButtonStyle.success, emoji="📁", row=1
+        label="Save As", emoji="📁", style=discord.ButtonStyle.success, row=1
     )
     async def save_as_template(self, interaction: discord.Interaction, button: Button):
         """Asks for a name to save a new template."""
         await interaction.response.send_modal(SaveModal(self.editor, is_save_as=True))
 
-    @discord.ui.button(label="Post", style=discord.ButtonStyle.green, emoji="📤", row=1)
+    @discord.ui.button(label="Post", emoji="📤", style=discord.ButtonStyle.green, row=1)
     async def save_and_post(self, interaction: discord.Interaction, button: Button):
         """Opens the posting screen, or in edit mode writes the changes to the message."""
         editor = self.editor
@@ -587,9 +610,9 @@ class EmbedMainView(EditorView):
         """Asks, then deletes the template this editor was loaded from and keeps the editor open."""
         press = await confirm(
             interaction,
-            "Delete this template? Its saved copy will be deleted. What is in the"
+            "Remove this template? Its saved copy will be removed. What is in the"
             " editor stays.",
-            "Delete Template",
+            "Remove Template",
         )
         if not press:
             return
@@ -598,7 +621,7 @@ class EmbedMainView(EditorView):
         self.editor.template_id = None
         self.editor.template_owner = None
         self.remove_item(button)
-        await press.response.edit_message(content=f"{YES} Template deleted.", view=None)
+        await press.response.edit_message(content=f"{YES} Template removed.", view=None)
         await self.update_message()
 
 
@@ -664,7 +687,7 @@ class ListEditorView(EditorView):
         await self.update_message(interaction)
 
     @discord.ui.button(
-        label="Add", style=discord.ButtonStyle.success, emoji="➕", row=1
+        label="Add", emoji="➕", style=discord.ButtonStyle.success, row=1
     )
     async def add(self, interaction: discord.Interaction, button: Button):
         """Asks for a new entry and selects the last one."""
@@ -674,7 +697,7 @@ class ListEditorView(EditorView):
         await self.update_message()
 
     @discord.ui.button(
-        label="Edit", style=discord.ButtonStyle.primary, emoji="✏️", row=1
+        label="Edit", emoji="✏️", style=discord.ButtonStyle.secondary, row=1
     )
     async def edit(self, interaction: discord.Interaction, button: Button):
         """Asks for new values of the selected entry."""
@@ -685,7 +708,7 @@ class ListEditorView(EditorView):
         await self.ask(interaction, self.modal(self.editor, self.selected_index))
 
     @discord.ui.button(
-        label="Remove", style=discord.ButtonStyle.danger, emoji="🗑️", row=1
+        label="Remove", emoji="🗑️", style=discord.ButtonStyle.danger, row=1
     )
     async def remove(self, interaction: discord.Interaction, button: Button):
         """Removes the selected entry and selects its neighbour."""
@@ -716,20 +739,20 @@ class ListEditorView(EditorView):
         await self.update_message(interaction)
 
     @discord.ui.button(
-        label="Move Up", style=discord.ButtonStyle.secondary, emoji="⬆️", row=2
+        label="Move Up", emoji="⬆️", style=discord.ButtonStyle.secondary, row=2
     )
     async def move_up(self, interaction: discord.Interaction, button: Button):
         """Moves the selected entry one place earlier."""
         await self.move(interaction, -1)
 
     @discord.ui.button(
-        label="Move Down", style=discord.ButtonStyle.secondary, emoji="⬇️", row=2
+        label="Move Down", emoji="⬇️", style=discord.ButtonStyle.secondary, row=2
     )
     async def move_down(self, interaction: discord.Interaction, button: Button):
         """Moves the selected entry one place later."""
         await self.move(interaction, 1)
 
-    @discord.ui.button(label="Back", style=discord.ButtonStyle.gray, emoji="↩️", row=2)
+    @discord.ui.button(label="Back", style=discord.ButtonStyle.gray, emoji=BACK, row=3)
     async def go_back(self, interaction: discord.Interaction, button: Button):
         """Goes back to the first screen."""
         await self.open(self.home(), interaction)
@@ -788,7 +811,7 @@ class PostEmbedView(EditorView):
     """The screen that posts the embed in a chosen channel, as the bot or through a webhook."""
 
     def __init__(self, editor: EmbedEditor, original_interaction: discord.Interaction):
-        super().__init__(editor, original_interaction, timeout=1800)
+        super().__init__(editor, original_interaction)
         self.selected_channel = None
         self.use_webhook = False
         self.webhook_data = {"username": "", "avatar_url": ""}
@@ -810,7 +833,7 @@ class PostEmbedView(EditorView):
         await interaction.response.defer()
 
     @discord.ui.button(
-        label="Use Webhook", style=discord.ButtonStyle.secondary, emoji="🪝", row=1
+        label="Use Webhook", emoji="🪝", style=discord.ButtonStyle.secondary, row=1
     )
     async def toggle_webhook(self, interaction: discord.Interaction, button: Button):
         """Asks for a webhook name and avatar to post under."""
@@ -844,7 +867,7 @@ class PostEmbedView(EditorView):
             content=content, embed=embed, view=links_view(links) if links else None
         )
 
-    @discord.ui.button(label="Post", style=discord.ButtonStyle.green, emoji="📤", row=1)
+    @discord.ui.button(label="Post", emoji="📤", style=discord.ButtonStyle.green, row=1)
     async def post_embed(self, interaction: discord.Interaction, button: Button):
         """Posts the embed in the picked channel and goes back to the first screen."""
         channel = self.selected_channel
@@ -870,7 +893,7 @@ class PostEmbedView(EditorView):
         )
         await self.open(EmbedMainView, None)
 
-    @discord.ui.button(label="Back", style=discord.ButtonStyle.gray, emoji="↩️", row=1)
+    @discord.ui.button(label="Back", style=discord.ButtonStyle.gray, emoji=BACK, row=2)
     async def go_back(self, interaction: discord.Interaction, button: Button):
         """Goes back to the first screen."""
         await self.open(EmbedMainView, interaction)
@@ -893,6 +916,11 @@ class TemplateSelectView(View):
         self.guild_id = guild_id
         self.target_message = target_message
         self.template_data = {}
+        self.anchor = None
+
+    async def on_timeout(self) -> None:
+        """Leaves the menu where it is, turned off, and says it expired."""
+        await expire(self, self.anchor)
 
     async def load_templates(self, bot):
         """Fills the menu with the server's templates and who made each."""
@@ -923,7 +951,7 @@ class TemplateSelectView(View):
                     placeholder="No templates available", options=none, disabled=True
                 )
             )
-        select = Select(placeholder="Choose a template", options=options)
+        select = Select(placeholder="Select a template", options=options)
         select.callback = self.select_template
         self.add_item(select)
 
@@ -940,6 +968,7 @@ class TemplateSelectView(View):
             editor.edit_mode = True
             editor.message_to_edit = self.target_message
         await EmbedMainView(editor, interaction).update_message(interaction)
+        self.stop()
 
 
 class StartView(View):
@@ -948,13 +977,19 @@ class StartView(View):
     def __init__(self, total_templates: int, target_message=None):
         super().__init__(timeout=60)
         self.target_message = target_message
+        self.anchor = None
         self.from_template.disabled = total_templates == 0
         if target_message:
             self.fresh.label = "Load from Existing Content"
+            self.fresh.style = discord.ButtonStyle.secondary
             self.from_template.label = "Load from Template"
 
+    async def on_timeout(self) -> None:
+        """Leaves the two buttons where they are, turned off, and says the choice expired."""
+        await expire(self, self.anchor)
+
     @discord.ui.button(
-        label="Create New Blank Embed", style=discord.ButtonStyle.primary
+        label="Create New Blank Embed", style=discord.ButtonStyle.success
     )
     async def fresh(self, interaction: discord.Interaction, button: Button):
         """Opens the editor empty, or filled from the message being edited."""
@@ -964,6 +999,7 @@ class StartView(View):
         else:
             editor = EmbedEditor(*ids)
         await EmbedMainView(editor, interaction).update_message(interaction)
+        self.stop()
 
     @discord.ui.button(
         label="Create from Template", style=discord.ButtonStyle.secondary
@@ -973,6 +1009,7 @@ class StartView(View):
         view = TemplateSelectView(
             interaction.user.id, interaction.guild_id, self.target_message
         )
+        view.anchor = interaction
         await view.load_templates(interaction.client)
         hint = EDIT_TEMPLATE_HINT if self.target_message else NEW_TEMPLATE_HINT
         await interaction.response.edit_message(
@@ -983,6 +1020,7 @@ class StartView(View):
             ),
             view=view,
         )
+        self.stop()
 
 
 async def start(interaction: discord.Interaction, message: discord.Message = None):
@@ -1008,11 +1046,13 @@ async def start(interaction: discord.Interaction, message: discord.Message = Non
             "- **Create New Blank Embed** - Start from scratch\n"
             "- **Create from Template** - Use a saved template "
         )
+    view = StartView(total, message)
+    view.anchor = interaction
     await interaction.response.send_message(
         embed=discord.Embed(
             title=title, description=description + counts, color=discord.Color.blue()
         ),
-        view=StartView(total, message),
+        view=view,
         ephemeral=True,
     )
 

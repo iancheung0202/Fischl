@@ -10,18 +10,23 @@ from firebase_admin import db
 from commands.Vanity import vanityStore as store
 from utils.commands import SlashCommand
 from utils.config import MASTER_LOG_CHANNEL, THANKS_COOLDOWN
+from utils.replies import NO, YES
 
 IAN = 692254240290242601
 # A log line: (what happened, what was done with the role, embed colour).
-ADDED = ("🟢 {} added the vanity link to their status.", "Role added", 0x00FF00)
-HELD = ("🟢 {} already had the vanity link in their status.", "Role added", 0x00FF00)
+ADDED = (f"{YES} {{}} added the vanity link to their status.", "Role added", 0x00FF00)
+HELD = (
+    f"{YES} {{}} already had the vanity link in their status.",
+    "Role added",
+    0x00FF00,
+)
 REMOVED = (
-    "🔴 {} removed the vanity link from their status.",
+    f"{NO} {{}} removed the vanity link from their status.",
     "Role removed",
     0xFF0000,
 )
-WENT_OFFLINE = ("🟡 {} went offline.", "Role kept", 0xFFFF00)
-CAME_ONLINE = ("⚪ {} came back online.", "Role added", 0xFFFFFF)
+WENT_OFFLINE = ("💤 {} went offline.", "Role kept", 0xFFFF00)
+CAME_ONLINE = (f"{YES} {{}} came back online.", "Role added", 0xFFFFFF)
 
 
 def log_embed(member, change):
@@ -174,7 +179,7 @@ class OnStatusUpdate(commands.Cog):
     async def on_presence_update(self, before, after):
         """Gives or takes the vanity role as the link enters or leaves a status."""
         if after.id == IAN:
-            save_ian_activity(after)
+            await asyncio.to_thread(save_ian_activity, after)
 
         settings = self.watched.get(after.guild.id) if after.guild else None
         if settings is None:

@@ -2,13 +2,13 @@
 
 import asyncio
 import contextlib
-import copy
 import datetime
+import functools
 import hashlib
+import importlib
 import io
 import re
 import time
-import uuid
 from collections import defaultdict
 
 import discord
@@ -17,9 +17,7 @@ from discord import app_commands
 from discord.ext import commands
 from discord.ui import (
     Button,
-    ChannelSelect,
     Modal,
-    RoleSelect,
     Select,
     TextInput,
     UserSelect,
@@ -27,16 +25,12 @@ from discord.ui import (
 )
 from firebase_admin import db
 
-from ..Utility.replies import CANCELLED, confirm, failed, soon, trouble
+from ..Utility import panels as layout
+from ..Utility import pickers
+from ..Utility.replies import CANCELLED, NO, YES, failed, say, soon
 
-YES = "<:yes:1036811164891480194>"
-NO = "<:no:1036810470860013639>"
 REPLY = "<:reply:1036792837821435976>"
-COMMAND_ID = 1254927191129456641
-CLOSE_COMMAND = f"</ticket close:{COMMAND_ID}>"
-CLOSE_HINT = (
-    f"You can use {CLOSE_COMMAND} or click the red button below to close this ticket."
-)
+CLOSE_HINT = "You can use {} or click the red button below to close this ticket."
 CLOSED_MARK = ":no_entry_sign:"
 # Fischl's own channel that hears about every ticket; other bots cannot see it.
 GLOBAL_LOG = 1417408712980697099
@@ -49,12 +43,18 @@ NOT_SET_UP = (
     " `/ticket settings`."
 )
 NOT_A_TICKET = f"{NO} This only works in a ticket channel."
-PANEL_LIMIT = 25
-OPTION_LIMIT = 25
-BUTTON_LIMIT = 5
+NO_CATEGORY = (
+    f"{NO} The ticket category no longer exists. An admin can pick a new one with"
+    " `/ticket settings`."
+)
+NOT_CLOSED = (
+    "I couldn't save the transcript, so this ticket is still open. Check that I can"
+    " send messages and files in the ticket log channel, then close it again."
+)
 SNIPPET_LIMIT = 25
-EDITOR_TIMEOUT = 3600
-SETTINGS_TIMEOUT = 1800
+# The longest opening message that fits a ticket's first embed with the closing hint under it, and the longest closing message an embed field shows.
+OPENING_LIMIT = 3900
+CLOSING_LIMIT = 1024
 DEFAULT_AVATAR = "https://discord.com/assets/5d6a5e9d7d77ac29116e.png"
 BUTTON_STYLES = {
     "green": discord.ButtonStyle.green,
@@ -74,10 +74,32 @@ CLUB_TOPIC = "Club/Clan Applications"
 CLUB_ROLE = 1429160134084661429
 STAFF_PING_SERVER = 1281655927791030293
 STAFF_PING = "[ <@&1309928108312498227> ]"
-# Members whose ticket is being made right now, so a double press makes one.
-opening = set()
-# Tickets being closed right now, so two confirmations close one once.
-closing = set()
+
+
+def remember_command(interaction: discord.Interaction) -> None:
+    """Keeps the ID of the running bot's own /ticket command, read from a use of it."""
+    data = interaction.data or {}
+    if data.get("name") == "ticket" and f"{data.get('id', '')}".isdigit():
+        vars(interaction.client)["ticket_command"] = int(data["id"])
+
+
+async def mention(client, name: str) -> str:
+    """Gives `/ticket <name>` as a mention of the running bot's own command; as plain text while its ID is not known. Asks Discord at most once."""
+    kept = vars(client)
+    if "ticket_command" not in kept:
+        kept["ticket_command"] = None
+        # A lookup that fails for any reason leaves the plain text; it must never stop a ticket.
+        with contextlib.suppress(Exception):
+            for command in await client.tree.fetch_commands():
+                if command.name == "ticket" and not kept["ticket_command"]:
+                    kept["ticket_command"] = command.id
+    found = kept["ticket_command"]
+    return f"</ticket {name}:{found}>" if found else f"`/ticket {name}`"
+
+
+def underway(client, what: str) -> set:
+    """Gives the tickets being opened or closed right now; kept on the bot, so every copy of this file a bot loads sees the same ones."""
+    return vars(client).setdefault(f"tickets_{what}", set())
 
 
 def now() -> datetime.datetime:
@@ -198,8 +220,8 @@ def ticket_of(category, user_id: int):
 def user_fields(embed: discord.Embed, member, channel) -> discord.Embed:
     """Adds the six facts about a ticket's member to its first embed."""
     facts = {
-        "User Mention": member.mention,
-        "User ID": member.id,
+        "Member": member.mention,
+        "Member ID": member.id,
         "Highest Role": member.roles[-1].mention,
         "Ticket Created": f"<t:{int(channel.created_at.timestamp())}:R>",
         "Server Joined": f"<t:{int(member.joined_at.timestamp())}:R>",
@@ -287,7 +309,7 @@ async def start_ticket(
     _, config = await server_config(guild.id)
     if not config:
         return await interaction.followup.send(NOT_SET_UP, ephemeral=True)
-    key = (guild.id, user.id)
+    key, opening = (guild.id, user.id), underway(interaction.client, "opening")
     if key in opening:
         return await interaction.followup.send(
             f"{NO} Your ticket is already being created.", ephemeral=True
@@ -305,6 +327,8 @@ async def open_ticket(interaction, config, topic, opening_message, closing_messa
     """Checks the member may open a ticket, then makes it and tells everyone."""
     guild, user = interaction.guild, interaction.user
     category = guild.get_channel(config["Category ID"])
+    if category is None:
+        return await interaction.followup.send(NO_CATEGORY, ephemeral=True)
     refused = await refusal(interaction, config, category)
     if refused:
         return await interaction.followup.send(refused, ephemeral=True)
@@ -340,16 +364,19 @@ async def open_ticket(interaction, config, topic, opening_message, closing_messa
         embed.add_field(name="Ticket Topic", value=topic)
     stamped(with_author(embed, user.name, user.avatar))
     embed.set_footer(text=f"Ticket ID: {channel.id}")
-    await log.send(embed=embed, view=ticket_link(channel))
+    if log:
+        with contextlib.suppress(discord.HTTPException):
+            await log.send(embed=embed, view=ticket_link(channel))
     embed.title = f"Ticket Created in {guild.name}"
     await send_global_log(interaction.client, embed)
+    hint = CLOSE_HINT.format(await mention(interaction.client, "close"))
     first = discord.Embed(
         title=topic if topic else "New Ticket",
-        description=f"Type your message in this channel.\n{CLOSE_HINT}",
+        description=f"Type your message in this channel.\n{hint}",
         color=discord.Colour.gold(),
     )
     if opening_message:
-        first.description = f"> {opening_message}\n\n{CLOSE_HINT}"
+        first.description = f"> {opening_message[:OPENING_LIMIT]}\n\n{hint}"
     ping_role = config.get("Ping Role ID")
     ping = f"||<@&{ping_role}>||" if ping_role is not None else ""
     await channel.send(
@@ -369,916 +396,8 @@ async def open_ticket(interaction, config, topic, opening_message, closing_messa
     )
 
 
-def blank_embed() -> dict:
-    """Gives the embed settings a new panel starts with."""
-    return {
-        "title": "",
-        "description": "",
-        "color": discord.Color.blurple().value,
-        "footer": {"text": "", "icon_url": ""},
-        "author": {"name": "", "icon_url": ""},
-        "thumbnail": "",
-        "image": "",
-        "fields": [],
-        "timestamp": False,
-    }
-
-
-class TicketPanelEditor:
-    """One panel being built: its embed and the options or buttons that open tickets."""
-
-    def __init__(
-        self, user_id, guild_id, panel_type, panel_id=None, existing_data=None
-    ):
-        self.user_id = user_id
-        self.guild_id = guild_id
-        self.panel_type = panel_type
-        self.panel_id = panel_id
-        self.embed_data = blank_embed()
-        self.options = []
-        self.buttons = []
-        self.message_id = None
-        self.channel_id = None
-        self.name = ""
-        if existing_data:
-            self.load_from_dict(existing_data)
-
-    @property
-    def path(self) -> str:
-        """Gives where this panel's type is kept for its server."""
-        return f"Ticket Panels/{self.guild_id}/{self.panel_type}"
-
-    @property
-    def choices(self) -> list:
-        """Gives the options of a dropdown panel or the buttons of a button panel."""
-        return self.options if self.panel_type == "dropdown" else self.buttons
-
-    def load_from_dict(self, data):
-        """Fills the editor from a saved panel."""
-        self.embed_data = {**blank_embed(), **data.get("embed", {})}
-        self.options = data.get("options", [])
-        self.buttons = data.get("buttons", [])
-        for choice in self.options + self.buttons:
-            choice.setdefault("closing_message", "")
-        self.message_id = data.get("message_id")
-        self.channel_id = data.get("channel_id")
-        self.name = data.get("name", "")
-
-    def to_dict(self):
-        """Gives the panel the way it is saved."""
-        return {
-            "embed": self.embed_data,
-            "options": self.options,
-            "buttons": self.buttons,
-            "message_id": self.message_id,
-            "channel_id": self.channel_id,
-            "type": self.panel_type,
-        }
-
-    def is_empty(self):
-        """Says whether the embed has nothing to show yet."""
-        data = self.embed_data
-        return not (
-            data["title"]
-            or data["description"]
-            or data["image"]
-            or data["thumbnail"]
-            or data["fields"]
-            or data["author"]["name"]
-            or data["footer"]["text"]
-        )
-
-    def to_embed(self):
-        """Builds the panel's embed."""
-        data = self.embed_data
-        embed = discord.Embed(
-            title=data["title"] or None,
-            description=data["description"] or None,
-            color=data["color"],
-        )
-        if data["footer"]["text"]:
-            embed.set_footer(
-                text=data["footer"]["text"], icon_url=data["footer"]["icon_url"] or None
-            )
-        if data["author"]["name"]:
-            embed.set_author(
-                name=data["author"]["name"], icon_url=data["author"]["icon_url"] or None
-            )
-        if data["thumbnail"]:
-            embed.set_thumbnail(url=data["thumbnail"])
-        if data["image"]:
-            embed.set_image(url=data["image"])
-        for field in data["fields"]:
-            embed.add_field(
-                name=field["name"], value=field["value"], inline=field["inline"]
-            )
-        if data["timestamp"]:
-            embed.timestamp = now()
-        return embed
-
-    def shown(self, title: str, description: str) -> discord.Embed:
-        """Gives the panel's embed, or a grey placeholder while it is empty."""
-        if not self.is_empty():
-            return self.to_embed()
-        return discord.Embed(
-            title=title, description=description, color=discord.Color.light_gray()
-        )
-
-
-def text(label, placeholder, default="", long=False, required=False, max_length=None):
-    """Gives one text box of a modal."""
-    return TextInput(
-        label=label,
-        placeholder=placeholder,
-        default=default,
-        max_length=max_length,
-        required=required,
-        style=discord.TextStyle.paragraph if long else discord.TextStyle.short,
-    )
-
-
-class EditorModal(Modal):
-    """A modal that changes the editor and leaves the redraw to the view that opened it."""
-
-    def __init__(self, title: str, editor: TicketPanelEditor, *boxes):
-        super().__init__(title=title)
-        self.editor = editor
-        for box in boxes:
-            self.add_item(box)
-
-    @property
-    def values(self) -> list:
-        """Gives what was typed into each box, in order."""
-        return [box.value for box in self.children]
-
-
-class EmbedModal(EditorModal):
-    """Edits the embed's texts and colour."""
-
-    def __init__(self, editor: TicketPanelEditor):
-        data = editor.embed_data
-        super().__init__(
-            "Edit Embed",
-            editor,
-            text("Title", "Panel title", data["title"], max_length=256),
-            text(
-                "Description",
-                "Panel description",
-                data["description"],
-                long=True,
-                max_length=4000,
-            ),
-            text("Color (Hex)", "#FF0000", f"#{data['color']:06x}", max_length=7),
-            text("Footer Text", "Footer text", data["footer"]["text"], max_length=2048),
-            text("Author Name", "Author name", data["author"]["name"], max_length=256),
-        )
-
-    async def on_submit(self, interaction: discord.Interaction):
-        data = self.editor.embed_data
-        data["title"], data["description"], color, footer, author = self.values
-        color = color.strip()
-        if color.startswith("#"):
-            try:
-                data["color"] = int(color[1:], 16)
-            except ValueError:
-                pass
-        data["footer"]["text"] = footer
-        data["author"]["name"] = author
-        await interaction.response.defer()
-
-
-class MediaModal(EditorModal):
-    """Edits the embed's image links."""
-
-    def __init__(self, editor: TicketPanelEditor):
-        data = editor.embed_data
-        super().__init__(
-            "Edit Media",
-            editor,
-            text("Image URL", "Main image/banner URL", data["image"]),
-            text("Thumbnail URL", "Thumbnail image URL", data["thumbnail"]),
-            text("Author Icon URL", "Author icon URL", data["author"]["icon_url"]),
-            text("Footer Icon URL", "Footer icon URL", data["footer"]["icon_url"]),
-        )
-
-    async def on_submit(self, interaction: discord.Interaction):
-        data = self.editor.embed_data
-        image, thumbnail, author_icon, footer_icon = self.values
-        data["image"], data["thumbnail"] = image, thumbnail
-        data["author"]["icon_url"] = author_icon
-        data["footer"]["icon_url"] = footer_icon
-        await interaction.response.defer()
-
-
-class ItemModal(EditorModal):
-    """Adds one item to a list of the editor, or replaces the item at `index`."""
-
-    limit = None
-    limit_text = ""
-
-    def __init__(self, title, editor, items, index, *boxes):
-        super().__init__(title, editor, *boxes)
-        self.items = items
-        self.index = index
-
-    def item(self) -> dict:
-        """Gives the item the typed values describe."""
-        raise NotImplementedError
-
-    async def on_submit(self, interaction: discord.Interaction):
-        if self.index is None and self.limit and len(self.items) >= self.limit:
-            return await interaction.response.send_message(
-                self.limit_text, ephemeral=True
-            )
-        if self.index is not None:
-            self.items[self.index] = self.item()
-        else:
-            self.items.append(self.item())
-        await interaction.response.defer()
-
-
-class FieldModal(ItemModal):
-    """Adds or edits one field of the embed."""
-
-    def __init__(self, editor: TicketPanelEditor, field_index=None):
-        fields = editor.embed_data["fields"]
-        field = {"name": "", "value": "", "inline": True}
-        if field_index is not None:
-            field = fields[field_index]
-        super().__init__(
-            "Edit Field" if field_index is not None else "Add Field",
-            editor,
-            fields,
-            field_index,
-            text("Field Name", "Field title", field["name"], False, True, 256),
-            text("Field Value", "Field content", field["value"], True, True, 1024),
-            text(
-                "Inline (Y/N)",
-                "Y for inline, N for not inline",
-                "Y" if field["inline"] else "N",
-                required=True,
-                max_length=1,
-            ),
-        )
-
-    def item(self) -> dict:
-        name, value, inline = self.values
-        return {"name": name, "value": value, "inline": inline.upper() == "Y"}
-
-
-def message_boxes(choice: dict) -> tuple:
-    """Gives the opening and closing message boxes of an option or button."""
-    return (
-        text(
-            "Opening Message",
-            "Message sent when ticket is created",
-            choice["opening_message"],
-            long=True,
-        ),
-        text(
-            "Closing Message",
-            "Message sent when ticket is closed",
-            choice["closing_message"],
-            long=True,
-        ),
-    )
-
-
-EMOJI_HINT = "A unicode emoji or <:name:id>"
-
-
-class DropdownOptionModal(ItemModal):
-    """Adds or edits one option of a dropdown panel."""
-
-    limit = OPTION_LIMIT
-    limit_text = f"{NO} A dropdown panel can have at most {OPTION_LIMIT} options."
-
-    def __init__(self, editor: TicketPanelEditor, option_index=None):
-        option = dict.fromkeys(
-            ["label", "description", "emoji", "opening_message", "closing_message"], ""
-        )
-        if option_index is not None:
-            option = editor.options[option_index]
-        super().__init__(
-            "Edit Option" if option_index is not None else "Add Option",
-            editor,
-            editor.options,
-            option_index,
-            text(
-                "Option Label",
-                "Text shown in dropdown",
-                option["label"],
-                False,
-                True,
-                100,
-            ),
-            text(
-                "Description",
-                "Optional description",
-                option["description"],
-                max_length=100,
-            ),
-            text("Emoji", EMOJI_HINT, option["emoji"]),
-            *message_boxes(option),
-        )
-
-    def item(self) -> dict:
-        label, description, emoji, opening_message, closing_message = self.values
-        return {
-            "label": label,
-            "value": label,
-            "description": description,
-            "emoji": emoji,
-            "opening_message": opening_message,
-            "closing_message": closing_message,
-        }
-
-
-class ButtonOptionModal(ItemModal):
-    """Adds or edits one button of a button panel."""
-
-    limit = BUTTON_LIMIT
-    limit_text = f"{NO} A button panel can have at most {BUTTON_LIMIT} buttons."
-
-    def __init__(self, editor: TicketPanelEditor, button_index=None):
-        button = dict.fromkeys(
-            ["label", "emoji", "opening_message", "closing_message"], ""
-        )
-        button["color"] = "grey"
-        if button_index is not None:
-            button = editor.buttons[button_index]
-        super().__init__(
-            "Edit Button" if button_index is not None else "Add Button",
-            editor,
-            editor.buttons,
-            button_index,
-            text(
-                "Button Label", "Text shown on button", button["label"], False, True, 80
-            ),
-            text("Emoji", EMOJI_HINT, button["emoji"]),
-            text("Color", "green, blue, red, or grey", button["color"], required=True),
-            *message_boxes(button),
-        )
-
-    def item(self) -> dict:
-        label, emoji, color, opening_message, closing_message = self.values
-        color = color.lower()
-        return {
-            "label": label,
-            "emoji": emoji,
-            "color": color,
-            "style": BUTTON_STYLES.get(color, discord.ButtonStyle.grey).value,
-            "opening_message": opening_message,
-            "closing_message": closing_message,
-        }
-
-
-class SaveModal(Modal):
-    """Asks for the panel's name and saves it."""
-
-    def __init__(self, editor: TicketPanelEditor, is_save_as=False):
-        super().__init__(title="Save As New Panel" if is_save_as else "Save Panel")
-        self.editor = editor
-        self.is_new = is_save_as or not editor.panel_id
-        keep_name = editor.panel_id and not is_save_as
-        self.add_item(
-            text(
-                "Panel Name",
-                "Give this panel a name",
-                editor.name if keep_name else "",
-                required=True,
-                max_length=100,
-            )
-        )
-
-    async def refusal(self):
-        """Gives why the panel cannot be saved, or None."""
-        editor = self.editor
-        if editor.panel_type == "dropdown" and len(editor.options) > OPTION_LIMIT:
-            return DropdownOptionModal.limit_text
-        if editor.panel_type == "button" and len(editor.buttons) > BUTTON_LIMIT:
-            return ButtonOptionModal.limit_text
-        if self.is_new and len(await read(editor.path) or {}) >= PANEL_LIMIT:
-            return (
-                f"{NO} This server already has {PANEL_LIMIT} {editor.panel_type}"
-                " panels. Delete one before saving a new one."
-            )
-        return None
-
-    async def on_submit(self, interaction: discord.Interaction):
-        editor = self.editor
-        refused = await self.refusal()
-        if refused:
-            return await interaction.response.send_message(refused, ephemeral=True)
-        panel_id = str(uuid.uuid4())[:8] if self.is_new else editor.panel_id
-        editor.name = self.children[0].value
-        data = {
-            **editor.to_dict(),
-            "name": editor.name,
-            "created_at": now().isoformat(),
-        }
-        await write(f"{editor.path}/{panel_id}", data)
-        editor.panel_id = panel_id
-        await interaction.response.send_message(
-            f"{YES} Panel saved as **{editor.name}**.", ephemeral=True
-        )
-
-
-class EditorView(View):
-    """A screen of the panel editor; it redraws the message the editor was opened in."""
-
-    def __init__(self, cog, editor, original_interaction, timeout=EDITOR_TIMEOUT):
-        super().__init__(timeout=timeout)
-        self.cog = cog
-        self.editor = editor
-        self.original_interaction = original_interaction
-
-    def screen(self) -> dict:
-        """Gives the content and embed this screen shows."""
-        raise NotImplementedError
-
-    async def update_message(self, interaction: discord.Interaction = None):
-        """Redraws the screen, as the answer to a press when one is given."""
-        if interaction:
-            await interaction.response.edit_message(**self.screen(), view=self)
-        else:
-            await self.original_interaction.edit_original_response(
-                **self.screen(), view=self
-            )
-
-    async def ask(self, interaction: discord.Interaction, modal: Modal):
-        """Shows a modal and waits until it is closed."""
-        await interaction.response.send_modal(modal)
-        await modal.wait()
-
-    async def to_main(self, interaction: discord.Interaction):
-        """Goes back to the editor's first screen."""
-        view = TicketPanelMainView(self.cog, self.editor, self.original_interaction)
-        await view.update_message(interaction)
-
-
-def press(view, label, style, emoji, row, callback) -> None:
-    """Adds a button to a view."""
-    button = Button(label=label, style=style, emoji=emoji, row=row)
-    button.callback = callback
-    view.add_item(button)
-
-
-class ItemsView(EditorView):
-    """Lists some items of the editor and lets one be added, edited or removed."""
-
-    noun = ""
-    modal = None
-    nothing_selected = ""
-    follows_changes = True
-    select_id = None
-
-    def __init__(self, cog, editor, original_interaction):
-        super().__init__(cog, editor, original_interaction)
-        self.selected_index = 0 if self.items else None
-        self.build()
-
-    @property
-    def items(self) -> list:
-        """Gives the list this screen manages."""
-        raise NotImplementedError
-
-    def option(self, index: int, item: dict) -> discord.SelectOption:
-        """Gives the select entry of one item."""
-        raise NotImplementedError
-
-    def build(self) -> None:
-        """Puts the select and the buttons on the view."""
-        self.clear_items()
-        if self.items:
-            select = Select(
-                placeholder=f"Select {self.article} {self.noun.lower()} to edit",
-                options=[self.option(i, item) for i, item in enumerate(self.items)],
-                row=0,
-                **({"custom_id": self.select_id} if self.select_id else {}),
-            )
-            select.callback = self.select
-            self.add_item(select)
-        style = discord.ButtonStyle
-        press(self, f"Add {self.noun}", style.success, "➕", 1, self.add)
-        press(self, f"Edit {self.noun}", style.primary, "✏️", 1, self.edit)
-        press(self, f"Remove {self.noun}", style.danger, "🗑️", 1, self.remove)
-        self.more_buttons()
-        press(self, "Back", style.gray, "↩️", 2, self.to_main)
-
-    def more_buttons(self) -> None:
-        """Adds the buttons only some lists have."""
-
-    async def update_message(self, interaction: discord.Interaction = None):
-        self.build()
-        await super().update_message(interaction)
-
-    async def missing(self, interaction: discord.Interaction) -> bool:
-        """Answers and says True when no item is selected."""
-        if self.selected_index is None:
-            await interaction.response.send_message(
-                self.nothing_selected, ephemeral=True
-            )
-        return self.selected_index is None
-
-    async def select(self, interaction: discord.Interaction):
-        self.selected_index = int(interaction.data["values"][0])
-        await self.update_message(interaction)
-
-    async def add(self, interaction: discord.Interaction):
-        await self.ask(interaction, self.modal(self.editor))
-        if self.follows_changes:
-            self.selected_index = len(self.items) - 1 if self.items else None
-        await self.update_message()
-
-    async def edit(self, interaction: discord.Interaction):
-        if await self.missing(interaction):
-            return
-        await self.ask(interaction, self.modal(self.editor, self.selected_index))
-        await self.update_message()
-
-    async def remove(self, interaction: discord.Interaction):
-        if await self.missing(interaction):
-            return
-        self.items.pop(self.selected_index)
-        last = len(self.items) - 1
-        keep = self.follows_changes and self.items
-        self.selected_index = min(self.selected_index, last) if keep else None
-        await self.update_message(interaction)
-
-
-class FieldsEditorView(ItemsView):
-    """Manages the embed's fields."""
-
-    noun, article = "Field", "a"
-    modal = FieldModal
-    nothing_selected = f"{NO} Select a field first."
-    follows_changes = False
-
-    @property
-    def items(self) -> list:
-        return self.editor.embed_data["fields"]
-
-    def option(self, index, field):
-        label = field["name"][:50] if field["name"] else f"Field {index + 1}"
-        return discord.SelectOption(label=label, value=str(index))
-
-    def more_buttons(self) -> None:
-        style = discord.ButtonStyle.secondary
-        press(self, "Move Up", style, "⬆️", 2, self.move_up)
-        press(self, "Move Down", style, "⬇️", 2, self.move_down)
-
-    def screen(self) -> dict:
-        embed = self.editor.shown(
-            "Fields Editor", "Add and manage the embed fields of your ticket panel."
-        )
-        return {"content": None, "embed": embed}
-
-    async def move(self, interaction: discord.Interaction, step: int, end: str):
-        """Swaps the selected field with its neighbour, unless it is at that end."""
-        here = self.selected_index
-        there = None if here is None else here + step
-        if there is None or not 0 <= there < len(self.items):
-            return await interaction.response.send_message(
-                f"{NO} This field is already at the {end}.", ephemeral=True
-            )
-        self.items[here], self.items[there] = self.items[there], self.items[here]
-        self.selected_index = there
-        await self.update_message(interaction)
-
-    async def move_up(self, interaction: discord.Interaction):
-        await self.move(interaction, -1, "top")
-
-    async def move_down(self, interaction: discord.Interaction):
-        await self.move(interaction, 1, "bottom")
-
-
-class ChoicesView(ItemsView):
-    """Manages what a panel offers: its dropdown options or its buttons."""
-
-    article = "an"
-    title = description = field_name = ""
-
-    @property
-    def items(self) -> list:
-        return self.editor.choices
-
-    def line(self, index: int, choice: dict) -> str:
-        """Gives one choice as it is listed in the embed."""
-        raise NotImplementedError
-
-    def screen(self) -> dict:
-        embed = discord.Embed(
-            title=self.title, description=self.description, color=discord.Color.blue()
-        )
-        if self.items:
-            lines = "\n".join(self.line(i, item) for i, item in enumerate(self.items))
-            if len(lines) > 1024:
-                lines = lines[:1021] + "..."
-            embed.add_field(name=self.field_name, value=lines, inline=False)
-        return {"embed": embed}
-
-
-class DropdownOptionsView(ChoicesView):
-    """Manages the options of a dropdown panel."""
-
-    noun = "Option"
-    modal = DropdownOptionModal
-    nothing_selected = f"{NO} Select an option first."
-    select_id = "options_select"
-    title = "Dropdown Options"
-    description = "Manage the options of your dropdown ticket panel."
-    field_name = "Current Options"
-
-    def option(self, index, option):
-        return discord.SelectOption(
-            label=option["label"][:100],
-            value=str(index),
-            description=option["description"][:100] or "No description",
-            default=index == self.selected_index,
-        )
-
-    def line(self, index, option):
-        line = f"**{index + 1}. {option['label']}**\n- Value: `{option['value']}`"
-        if option["description"]:
-            line += f"\n- Description: {option['description']}"
-        if option["emoji"]:
-            line += f"\n- Emoji: {option['emoji']}"
-        return line + f"\n- Opening: {option['opening_message']}"
-
-
-class ButtonOptionsView(ChoicesView):
-    """Manages the buttons of a button panel."""
-
-    noun, article = "Button", "a"
-    modal = ButtonOptionModal
-    nothing_selected = f"{NO} Select a button first."
-    select_id = "buttons_select"
-    title = "Panel Buttons"
-    description = "Manage the buttons of your ticket panel."
-    field_name = "Current Buttons"
-
-    def option(self, index, button):
-        return discord.SelectOption(
-            label=button["label"][:100],
-            value=str(index),
-            description=f"Color: {button['color']}",
-            default=index == self.selected_index,
-        )
-
-    def line(self, index, button):
-        line = f"**{index + 1}. {button['label']}** ({button['color']})"
-        if button["emoji"]:
-            line += f" {button['emoji']}"
-        return line + f"\n- Opening: {button['opening_message']}"
-
-
-class TicketPanelMainView(EditorView):
-    """The editor's first screen: every part of a panel and what to do with it."""
-
-    def __init__(self, cog, editor, original_interaction):
-        super().__init__(cog, editor, original_interaction)
-        style = discord.ButtonStyle
-        manage = (
-            "Manage Options" if editor.panel_type == "dropdown" else "Manage Buttons"
-        )
-        press(self, "Embed", style.secondary, "📝", None, self.edit_embed)
-        press(self, "Media", style.secondary, "🖼️", None, self.edit_media)
-        press(self, "Fields", style.secondary, "📋", None, self.edit_fields)
-        press(self, manage, style.primary, "⚙️", None, self.manage_options)
-        press(self, "Save", style.success, "💾", 1, self.save_panel)
-        press(self, "Save As", style.success, "📁", 1, self.save_as_panel)
-        press(self, "Post Panel", style.green, "📤", 1, self.post_panel)
-        press(self, "Update Posted", style.blurple, "🔄", 1, self.update_posted)
-        if editor.panel_id:
-            press(self, "Delete Panel", style.danger, "🗑️", 1, self.delete_panel)
-
-    def screen(self) -> dict:
-        embed = self.editor.shown(
-            "No Content Yet",
-            "Use the buttons below to start building your ticket panel.",
-        )
-        return {"content": None, "embed": embed}
-
-    async def edit_embed(self, interaction: discord.Interaction):
-        await self.ask(interaction, EmbedModal(self.editor))
-        await self.update_message()
-
-    async def edit_media(self, interaction: discord.Interaction):
-        await self.ask(interaction, MediaModal(self.editor))
-        await self.update_message()
-
-    async def edit_fields(self, interaction: discord.Interaction):
-        view = FieldsEditorView(self.cog, self.editor, self.original_interaction)
-        await view.update_message(interaction)
-
-    async def manage_options(self, interaction: discord.Interaction):
-        dropdown = self.editor.panel_type == "dropdown"
-        screen = DropdownOptionsView if dropdown else ButtonOptionsView
-        view = screen(self.cog, self.editor, self.original_interaction)
-        await view.update_message(interaction)
-
-    async def save_panel(self, interaction: discord.Interaction):
-        await interaction.response.send_modal(SaveModal(self.editor))
-
-    async def save_as_panel(self, interaction: discord.Interaction):
-        await interaction.response.send_modal(SaveModal(self.editor, is_save_as=True))
-
-    async def post_panel(self, interaction: discord.Interaction):
-        view = PostPanelView(self.cog, self.editor, self.original_interaction)
-        await view.update_message(interaction)
-
-    async def posted_message(self, interaction: discord.Interaction):
-        """Fetches the panel's posted message, looking here when its channel is unknown."""
-        channel = interaction.guild.get_channel(self.editor.channel_id or 0)
-        channel = channel or self.original_interaction.channel
-        return await channel.fetch_message(self.editor.message_id)
-
-    async def update_posted(self, interaction: discord.Interaction):
-        if not self.editor.message_id:
-            return await interaction.response.send_message(
-                f"{NO} This panel hasn't been posted yet. Use **Post Panel** first.",
-                ephemeral=True,
-            )
-        try:
-            message = await self.posted_message(interaction)
-            view = panel_view(self.editor)
-            await message.edit(embed=self.editor.to_embed(), view=view)
-            posted[message.id] = copy.deepcopy(self.editor.choices)
-            answer = f"{YES} Posted panel updated."
-        except discord.NotFound:
-            answer = (
-                f"{NO} I couldn't find the posted panel. It may have been deleted;"
-                " post it again with **Post Panel**."
-            )
-        except Exception as error:
-            answer = trouble(error, "edit the posted panel")
-        await interaction.response.send_message(answer, ephemeral=True)
-
-    async def delete_panel(self, interaction: discord.Interaction):
-        editor = self.editor
-        was_posted = bool(editor.message_id)
-        named = f"the saved panel **{editor.name}**" if editor.name else "this panel"
-        question = f"Delete {named}?"
-        if was_posted:
-            question += " Its posted message will be deleted too."
-        press = await confirm(interaction, question, "Delete Panel")
-        if not press:
-            return
-        try:
-            if was_posted:
-                with contextlib.suppress(discord.NotFound):
-                    await (await self.posted_message(interaction)).delete()
-                posted.pop(editor.message_id, None)
-            await remove(f"{editor.path}/{editor.panel_id}")
-        except Exception as error:
-            return await press.response.edit_message(
-                content=trouble(error, "delete the posted panel"), view=None
-            )
-        editor.panel_id = editor.message_id = editor.channel_id = None
-        done = f"{YES} Panel deleted."
-        if was_posted:
-            done += " Its posted message was deleted too."
-        await press.response.edit_message(content=done, view=None)
-        view = TicketPanelMainView(self.cog, editor, self.original_interaction)
-        await view.update_message()
-
-
-class PostPanelView(EditorView):
-    """Asks which channel the panel goes to and posts it there."""
-
-    PROMPT = (
-        f"### 📤 Choose where to post your ticket panel\n{REPLY} Posting does not save"
-        " the panel. To keep it for later, go back and use **Save**."
-    )
-
-    def __init__(self, cog, editor, original_interaction):
-        super().__init__(cog, editor, original_interaction, timeout=1800)
-        self.selected_channel = None
-        self.channel_select = ChannelSelect(placeholder="Select a channel to post in")
-        self.channel_select.callback = self.select_channel
-        self.add_item(self.channel_select)
-        style = discord.ButtonStyle
-        press(self, "Post Panel", style.green, "📤", 1, self.post_panel)
-        press(self, "Back", style.gray, "↩️", 1, self.to_main)
-
-    def screen(self) -> dict:
-        return {"content": self.PROMPT, "embed": self.editor.to_embed()}
-
-    async def select_channel(self, interaction: discord.Interaction):
-        chosen = self.channel_select.values[0]
-        self.selected_channel = interaction.guild.get_channel(chosen.id)
-        await interaction.response.defer()
-
-    async def post_panel(self, interaction: discord.Interaction):
-        editor = self.editor
-        if not self.selected_channel:
-            return await interaction.response.send_message(
-                f"{NO} Select a channel first.", ephemeral=True
-            )
-        view = panel_view(editor)
-        if not view:
-            kind = "option" if editor.panel_type == "dropdown" else "button"
-            return await interaction.response.send_message(
-                f"{NO} Add at least one {kind} before posting this panel.",
-                ephemeral=True,
-            )
-        try:
-            message = await self.selected_channel.send(
-                embed=editor.to_embed(), view=view
-            )
-        except Exception as error:
-            return await interaction.response.send_message(
-                trouble(error, "post in that channel"), ephemeral=True
-            )
-        posted[message.id] = copy.deepcopy(editor.choices)
-        editor.message_id, editor.channel_id = message.id, message.channel.id
-        saved = f"{editor.path}/{editor.panel_id}"
-        if editor.panel_id and await read(saved):
-            where = {"message_id": message.id, "channel_id": message.channel.id}
-            await asyncio.to_thread(db.reference(saved).update, where)
-        await self.to_main(interaction)
-        await interaction.followup.send(
-            f"{YES} Panel posted. [View Message]({message.jump_url})", ephemeral=True
-        )
-
-
-class CreateNewButton(Button):
-    """Starts an empty panel."""
-
-    def __init__(self, cog, panel_type):
-        super().__init__(
-            label="Create New Panel", style=discord.ButtonStyle.primary, emoji="➕"
-        )
-        self.cog = cog
-        self.panel_type = panel_type
-
-    async def callback(self, interaction: discord.Interaction):
-        editor = TicketPanelEditor(
-            interaction.user.id, interaction.guild_id, self.panel_type
-        )
-        view = TicketPanelMainView(self.cog, editor, interaction)
-        await view.update_message(interaction)
-
-
-class PanelSelectView(View):
-    """Lists a server's saved panels of one type, to edit one or start a new one."""
-
-    def __init__(self, cog, panel_type):
-        super().__init__(timeout=60)
-        self.cog = cog
-        self.panel_type = panel_type
-        self.panel_data = {}
-
-    async def load_panels(self, guild_id):
-        """Reads the saved panels and puts the select and button on the view."""
-        try:
-            path = f"Ticket Panels/{guild_id}/{self.panel_type}"
-            self.panel_data = await read(path) or {}
-        except Exception as error:
-            return print(f"Error loading panels: {error}")
-        options = [
-            discord.SelectOption(
-                label=data.get("name", f"Panel {panel_id}")[:100],
-                value=panel_id,
-                description=f"ID: {panel_id}",
-            )
-            for panel_id, data in self.panel_data.items()
-        ]
-        if options:
-            select = Select(placeholder="Choose a panel", options=options)
-            select.callback = self.select_panel
-        else:
-            select = Select(
-                placeholder="No panels available",
-                options=[discord.SelectOption(label="No panels", value="none")],
-                disabled=True,
-            )
-        self.add_item(select)
-        self.add_item(CreateNewButton(self.cog, self.panel_type))
-
-    async def select_panel(self, interaction: discord.Interaction):
-        panel_id = interaction.data["values"][0]
-        editor = TicketPanelEditor(
-            interaction.user.id,
-            interaction.guild_id,
-            self.panel_type,
-            panel_id,
-            self.panel_data[panel_id],
-        )
-        view = TicketPanelMainView(self.cog, editor, interaction)
-        await view.update_message(interaction)
-
-
-# What panels posted since the bot started offer, by message ID; saved panels are read
-# from Firebase when they are not here.
-posted = {}
-
-
 async def panel_choices(guild_id: int, message_id: int) -> list:
-    """Gives the options or buttons of the posted panel with this message ID."""
-    if message_id in posted:
-        return posted[message_id]
+    """Gives the options or buttons of the saved panel posted as this message."""
     saved = await read(f"Ticket Panels/{guild_id}") or {}
     for panels in saved.values():
         for panel in panels.values():
@@ -1399,7 +518,7 @@ class PanelSelect(Select):
         icon = interaction.guild.icon
         embed.set_footer(
             icon_url=icon.url if icon else None,
-            text=f"{interaction.guild.name} • #{interaction.channel.name}",
+            text=f"{interaction.guild.name}, #{interaction.channel.name}",
         )
         view = View(timeout=None)
         view.add_item(ConfirmTicketButton(interaction.message.id))
@@ -1416,27 +535,27 @@ class SelectView(View):
         self.add_item(PanelSelect(placeholder, options or []))
 
 
-def panel_view(editor: TicketPanelEditor):
+def panel_view(panel_type: str, choices: list):
     """Gives the view a posted panel carries, or None with nothing to offer."""
-    if not editor.choices:
+    if not choices:
         return None
-    if editor.panel_type == "dropdown":
+    if panel_type == "dropdown":
         options = [
             discord.SelectOption(
                 label=option["label"][:100],
                 value=option["label"],
-                description=option["description"][:100] or None,
-                emoji=option["emoji"] or None,
+                description=(option.get("description") or "")[:100] or None,
+                emoji=option.get("emoji") or None,
             )
-            for option in editor.options
+            for option in choices
         ]
         return SelectView("Select a ticket category...", options)
     view = View(timeout=None)
-    for index, button in enumerate(editor.buttons):
-        style = BUTTON_STYLES.get(button["color"], discord.ButtonStyle.grey)
+    for index, button in enumerate(choices):
+        style = BUTTON_STYLES.get(button.get("color"), discord.ButtonStyle.grey)
         kind = ExtraTicketButton if index else CreateTicketButton
         extra = (index,) if index else ()
-        view.add_item(kind(button["label"], button["emoji"] or None, style, *extra))
+        view.add_item(kind(button["label"], button.get("emoji") or None, style, *extra))
     return view
 
 
@@ -1534,7 +653,7 @@ class TicketAdminButtons(View):
                 f"Your ticket in **{interaction.guild.name}** was reopened by"
                 f" {staff.mention}."
             ),
-            color=0xE44D41,
+            color=0xFFFF00,
         )
         try:
             view = ticket_link(channel, emoji="🎫")
@@ -1853,7 +972,7 @@ async def tell_owner(interaction, user, closing_message, view) -> None:
 
 async def perform_ticket_close(interaction: discord.Interaction, closing_message=None):
     """Closes the ticket once, however many confirmations arrive together."""
-    channel = interaction.channel
+    channel, closing = interaction.channel, underway(interaction.client, "closing")
     if channel.id in closing or is_closed(channel):
         return
     closing.add(channel.id)
@@ -1873,9 +992,14 @@ async def close_ticket(interaction: discord.Interaction, closing_message=None):
         user = await interaction.client.fetch_user(owner_of(channel))
     except Exception:
         user = None
-    page, involved, counts = await get_transcript(interaction, user)
-    embed = closed_log(interaction, user, involved, counts)
-    url = await log_closure(interaction, embed, page)
+    try:
+        page, involved, counts = await get_transcript(interaction, user)
+        embed = closed_log(interaction, user, involved, counts)
+        url = await log_closure(interaction, embed, page)
+    except Exception:
+        with contextlib.suppress(discord.HTTPException):
+            await farewell.edit(embed=notice("Ticket Not Closed", NOT_CLOSED))
+        raise
     if closing_message is None:
         closing_message = await read(f"/Ticket Closing Messages/{channel.id}")
     if user:
@@ -1892,7 +1016,10 @@ async def close_ticket(interaction: discord.Interaction, closing_message=None):
             color=0xE44D41,
         )
         if closing_message:
-            embed.add_field(name="Closing Message", value=closing_message, inline=False)
+            shown = closing_message
+            if len(shown) > CLOSING_LIMIT:
+                shown = f"{shown[: CLOSING_LIMIT - 3]}..."
+            embed.add_field(name="Closing Message", value=shown, inline=False)
     else:
         embed = discord.Embed(
             title="Ticket Closed",
@@ -1947,7 +1074,7 @@ class SetClosingMessageButton(Button):
     """Lets staff close the ticket with a message of their own."""
 
     def __init__(self):
-        super().__init__(label="Set Closing Message", style=discord.ButtonStyle.blurple)
+        super().__init__(label="Set Closing Message")
 
     async def callback(self, interaction: discord.Interaction):
         await interaction.response.send_modal(ClosingMessageModal())
@@ -1996,18 +1123,6 @@ async def snippet_autocomplete(
     ][:25]
 
 
-async def panel_command(cog, interaction: discord.Interaction, panel_type: str):
-    """Shows the server's saved panels of one type to edit, or start a new one."""
-    view = PanelSelectView(cog, panel_type)
-    await view.load_panels(interaction.guild_id)
-    embed = discord.Embed(
-        title=f"{panel_type.title()} Ticket Panels",
-        description="Choose an existing panel to edit or create a new one.",
-        color=discord.Color.blue(),
-    )
-    await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
-
-
 @app_commands.guild_only()
 class Ticket(commands.GroupCog, name="ticket"):
     """The /ticket commands."""
@@ -2018,6 +1133,11 @@ class Ticket(commands.GroupCog, name="ticket"):
 
     async def cog_app_command_error(self, interaction, error):
         await failed(interaction, error)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        """Lets every use through, after keeping the command's ID for mentions."""
+        remember_command(interaction)
+        return True
 
     @app_commands.command(
         name="notify",
@@ -2085,22 +1205,14 @@ class Ticket(commands.GroupCog, name="ticket"):
         await ask_to_close(interaction, closing_message)
 
     @app_commands.command(
-        name="dropdown",
-        description="Create or edit dropdown ticket panels",
+        name="panels",
+        description="Create, edit and post the panels members open tickets from",
     )
     @app_commands.checks.bot_has_permissions(manage_channels=True)
     @app_commands.checks.has_permissions(manage_channels=True)
-    async def ticket_dropdown(self, interaction: discord.Interaction) -> None:
-        await panel_command(self, interaction, "dropdown")
-
-    @app_commands.command(
-        name="button",
-        description="Create or edit button ticket panels",
-    )
-    @app_commands.checks.bot_has_permissions(manage_channels=True)
-    @app_commands.checks.has_permissions(manage_channels=True)
-    async def ticket_button(self, interaction: discord.Interaction) -> None:
-        await panel_command(self, interaction, "button")
+    async def ticket_panels(self, interaction: discord.Interaction) -> None:
+        builder = importlib.import_module(f"{__package__}.builder")
+        await builder.PanelsPanel.open(interaction)
 
     @app_commands.command(
         name="add", description="Add a member to this ticket (staff only)"
@@ -2159,7 +1271,7 @@ class Ticket(commands.GroupCog, name="ticket"):
                 ),
                 ephemeral=True,
             )
-        key = (guild.id, user.id)
+        key, opening = (guild.id, user.id), underway(interaction.client, "opening")
         if key in opening:
             return await interaction.followup.send(
                 f"{NO} {user.mention}'s ticket is already being created.",
@@ -2190,10 +1302,11 @@ class Ticket(commands.GroupCog, name="ticket"):
             await log.send(embed=embed, view=ticket_link(channel))
         embed.title = f"Ticket Created in {guild.name}"
         await send_global_log(interaction.client, embed)
+        hint = CLOSE_HINT.format(await mention(interaction.client, "close"))
         first = discord.Embed(
             title="New Ticket",
             description=(
-                f"{staff.mention} opened this ticket for {user.mention}.\n{CLOSE_HINT}"
+                f"{staff.mention} opened this ticket for {user.mention}.\n{hint}"
             ),
             color=discord.Colour.gold(),
         )
@@ -2269,28 +1382,52 @@ class Ticket(commands.GroupCog, name="ticket"):
     @app_commands.checks.bot_has_permissions(manage_channels=True)
     @app_commands.checks.has_permissions(manage_guild=True)
     async def ticket_settings(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer(ephemeral=True)
-        _, config = await server_config(interaction.guild.id)
-        view = TicketSettingsView(self.bot, interaction, config)
-        await view.update_message()
+        await TicketPanel.open(interaction)
 
 
 UNITS = (("d", 86400), ("h", 3600), ("m", 60), ("s", 1))
 BAD_KEY = re.compile(r"[.$#\[\]/]")
 FIELD_LIMIT = 1024
-SETTINGS_INTRO = (
-    "Use the menus and buttons below to change how tickets work.\n\n"
-    "**Need help?** Join our [support server](https://discord.gg/BXkc8CC4uJ)."
-)
-DISABLED_INTRO = (
-    "Tickets aren't set up in this server yet. Press **Set Up Tickets** to create a"
-    " ticket category and a log channel. You can change both later."
+START_TICKETS = (
+    "Press **Turn On** to create a ticket category and a log channel. You can change"
+    " both later."
 )
 PANEL_COMMANDS = (
-    "- </ticket dropdown:1254927191129456641> - Create or edit dropdown ticket"
-    " panels\n"
-    "- </ticket button:1254927191129456641> - Create or edit button ticket panels"
+    "Create, edit and post ticket panels with {}. Need help? Join the"
+    " [support server](https://discord.gg/BXkc8CC4uJ)."
 )
+COOLDOWN_HINT = "1d2h30m is 1 day, 2 hours and 30 minutes. Leave empty for none."
+# Each page of the settings panel: its title, its emoji, what it is for and its tab.
+PAGES = {
+    "settings": (
+        "Tickets",
+        "🎫",
+        "Members open a ticket from a panel, and staff answer in a private channel.",
+        "Settings",
+        "⚙️",
+    ),
+    "access": (
+        "Role Access",
+        "👥",
+        "Roles that can see and manage tickets.",
+        "Role Access",
+        "👥",
+    ),
+    "blacklist": (
+        "Blacklist",
+        "🚫",
+        "Members on this list can't open tickets.",
+        "Blacklist",
+        "🚫",
+    ),
+    "snippets": (
+        "Snippets",
+        "📝",
+        "Prewritten replies staff can send with {}.",
+        "Snippets",
+        "📝",
+    ),
+}
 DISABLE_WARNING = (
     "This deletes this server's ticket settings, saved panels, snippets, blacklist"
     " and cooldowns. Posted panels stop working and existing ticket channels stay"
@@ -2326,115 +1463,202 @@ def cooldown_seconds(text: str) -> int:
     return total
 
 
-class TicketSettingsView(View):
-    """The /ticket settings screen."""
+def shortened(lines: str) -> str:
+    """Cuts a list at the last whole line that fits."""
+    if len(lines) <= FIELD_LIMIT:
+        return lines
+    return lines[: lines.rfind("\n", 0, FIELD_LIMIT - 3)] + "\n..."
 
-    def __init__(self, bot, interaction: discord.Interaction, server_config=None):
-        super().__init__(timeout=SETTINGS_TIMEOUT)
-        self.bot = bot
-        self.interaction = interaction
-        self.server_config = server_config
-        config, guild = server_config or {}, interaction.guild
-        self.selected_category = guild.get_channel(config.get("Category ID") or 0)
-        self.selected_log_channel = guild.get_channel(config.get("Log Channel ID") or 0)
-        self.selected_ping_role = guild.get_role(config.get("Ping Role ID") or 0)
 
-    def picker(self, kind, chosen, save, **options):
-        """Adds a channel or role select that shows what is chosen now."""
-        select = kind(**options)
-        if chosen:
-            select.default_values = [chosen]
-        select.callback = save
-        self.add_item(select)
+def push_config(data: dict) -> None:
+    """Stores a new server's settings."""
+    db.reference("/Tickets").push().set(data)
 
-    def fill(self) -> None:
-        """Puts the controls on the view: one button with tickets off, all with them on."""
-        self.clear_items()
-        if not self.server_config:
-            return self.add_item(EnableSystemButton())
-        self.picker(
-            ChannelSelect,
-            self.selected_category,
-            self.select_category,
-            placeholder="Select the ticket category",
-            channel_types=[discord.ChannelType.category],
-            custom_id="category_select",
-        )
-        self.picker(
-            ChannelSelect,
-            self.selected_log_channel,
-            self.select_log_channel,
-            placeholder="Select the log channel",
-            channel_types=[discord.ChannelType.text],
-            custom_id="log_select",
-        )
-        self.picker(
-            RoleSelect,
-            self.selected_ping_role,
-            self.select_ping_role,
-            placeholder="Select a ping role (optional)",
-            custom_id="role_select",
-        )
-        for button in (
-            CooldownButton,
-            RoleAccessButton,
-            BlacklistButton,
-            SnippetsButton,
-            DisableSystemButton,
-        ):
-            self.add_item(button())
 
-    async def update_message(self, interaction: discord.Interaction = None):
-        embed = await self.create_settings_embed()
-        self.fill()
-        if interaction is None:
-            await self.interaction.edit_original_response(embed=embed, view=self)
-        elif interaction.response.is_done():
-            await interaction.edit_original_response(embed=embed, view=self)
-        else:
-            await interaction.response.edit_message(embed=embed, view=self)
+class TicketPanel(layout.Panel):
+    """The /ticket settings panel: the settings, role access, the blacklist and the snippets."""
 
-    async def create_settings_embed(self) -> discord.Embed:
-        """Gives the screen's embed: an invitation with tickets off, the settings with them on."""
-        if not self.server_config:
-            return discord.Embed(
-                title="🎫 Ticket Settings",
-                description=DISABLED_INTRO,
-                color=discord.Color.orange(),
+    start = START_TICKETS
+
+    def __init__(self, interaction: discord.Interaction):
+        super().__init__(interaction)
+        # The page that is open, a key of PAGES.
+        self.shown = "settings"
+        # What the open page's select has picked: a role, a member's ID or a snippet's alias.
+        self.chosen = None
+        self.client = interaction.client
+        # The running bot's own /ticket commands as mentions, once `load` asked for them.
+        self.commands = {}
+
+    title = property(lambda self: PAGES[self.shown][0])
+    emoji = property(lambda self: PAGES[self.shown][1])
+    intro = property(
+        lambda self: PAGES[self.shown][2].format(self.commands.get("snippet"))
+    )
+    status = property(lambda self: self.shown == "settings")
+
+    async def load(self):
+        """Reads the server's settings, panels, blacklist and snippets; tickets are on once the server has settings."""
+        guild_id = self.guild.id
+        (self.key, self.config), self.panels, self.blacklisted, self.snippets = (
+            await asyncio.gather(
+                server_config(guild_id),
+                read(f"/Ticket Panels/{guild_id}"),
+                read(f"/Ticket Blacklist/{guild_id}"),
+                read(self.path()),
             )
-        embed = discord.Embed(
-            title="🎫 Ticket Settings",
-            description=SETTINGS_INTRO,
-            color=discord.Color.blue(),
         )
-        guild_id = self.interaction.guild.id
-        panels = await read(f"/Ticket Panels/{guild_id}") or {}
-        blacklisted = await read(f"/Ticket Blacklist/{guild_id}") or {}
-        category, log = self.selected_category, self.selected_log_channel
-        role = self.selected_ping_role
-        cooldown = self.format_cooldown(self.server_config.get("Cooldown", 0))
-        embed.add_field(
-            name="📁 Current Settings",
-            value=(
-                f"-# - **Category:** {category.name if category else 'Not set'}\n"
-                f"-# - **Log Channel:** {log.mention if log else 'Not set'}\n"
-                f"-# - **Ping Role:** {role.mention if role else 'Not set'}\n"
-                f"-# - **Cooldown:** {cooldown}"
+        self.on = bool(self.config)
+        if not self.on:
+            self.shown = "settings"
+        for name in ("panels", "snippet"):
+            self.commands[name] = await mention(self.client, name)
+
+    def settings(self):
+        """Lists the open page."""
+        return getattr(self, f"{self.shown}_page")() if self.on else []
+
+    def tabs(self):
+        """Gives the four pages, once tickets are on."""
+        if not self.on:
+            return []
+        return [
+            self.tab(
+                page[3],
+                functools.partial(self.show, name),
+                name == self.shown,
+                emoji=page[4],
+            )
+            for name, page in PAGES.items()
+        ]
+
+    async def show(self, name, interaction):
+        """Opens a page with nothing picked."""
+        self.shown, self.chosen = name, None
+
+    def off_warning(self):
+        """Names what turning off deletes."""
+        return DISABLE_WARNING
+
+    async def turn_on(self, interaction):
+        """Makes the ticket category and log channel and stores the server's settings."""
+        guild, me = self.guild, interaction.client.user
+        _, data = await server_config(guild.id)
+        if data:
+            return
+        category = await guild.create_category("Tickets")
+        log = await guild.create_text_channel("ticket-logs", category=category)
+        for channel in (category, log):
+            await channel.set_permissions(me, read_messages=True, manage_channels=True)
+        for channel in (category, log):
+            await channel.set_permissions(guild.default_role, read_messages=False)
+        data = {
+            "Server Name": guild.name,
+            "Server ID": guild.id,
+            "Category ID": category.id,
+            "Log Channel ID": log.id,
+            "Ping Role ID": None,
+            "Cooldown": 0,
+        }
+        await asyncio.to_thread(push_config, data)
+
+    async def turn_off(self, interaction):
+        """Deletes the server's settings, panels, snippets, blacklist and cooldowns."""
+        guild_id = self.guild.id
+        key, _ = await server_config(guild_id)
+        paths = [f"/{path}/{guild_id}" for path in SERVER_PATHS]
+        if key:
+            paths.append(f"/Tickets/{key}")
+        await asyncio.gather(*map(remove, paths))
+
+    def settings_page(self):
+        """Lists the category, the log channel, the ping role and the cooldown, then the counts."""
+        config, guild = self.config, self.guild
+        category = guild.get_channel(config.get("Category ID") or 0)
+        log = guild.get_channel(config.get("Log Channel ID") or 0)
+        role = guild.get_role(config.get("Ping Role ID") or 0)
+        seconds = config.get("Cooldown", 0)
+        typed = layout.box(
+            "Cooldown Duration",
+            "".join(cooldown_parts(seconds)),
+            required=False,
+            placeholder="1d2h30m",
+        )
+        saved = self.panels or {}
+        return [
+            layout.Setting(
+                "Category",
+                category.mention if category else "Not set",
+                self.picker(
+                    pickers.channel_select(
+                        category,
+                        types=(discord.ChannelType.category,),
+                        clearable=False,
+                        placeholder="Select the ticket category",
+                        custom_id="category_select",
+                    ),
+                    "Category ID",
+                    "category",
+                ),
             ),
-            inline=True,
-        )
-        embed.add_field(
-            name="📊 Stats",
-            value=(
-                f"-# - **Dropdown Panels:** `{len(panels.get('dropdown') or {})}`\n"
-                f"-# - **Button Panels:** `{len(panels.get('button') or {})}`\n"
-                f"-# - **Access Roles:** `{len(self.get_access_roles())}`\n"
-                f"-# - **Blacklisted Members:** `{len(blacklisted)}`"
+            layout.Setting(
+                "Log Channel",
+                log.mention if log else "Not set",
+                self.picker(
+                    pickers.channel_select(
+                        log,
+                        clearable=False,
+                        placeholder="Select the log channel",
+                        custom_id="log_select",
+                    ),
+                    "Log Channel ID",
+                    "channel",
+                ),
             ),
-            inline=True,
-        )
-        embed.add_field(name="🔧 Panel Commands", value=PANEL_COMMANDS, inline=False)
-        return embed
+            layout.Setting(
+                "Ping Role",
+                role.mention if role else "Not set",
+                self.picker(
+                    pickers.role_select(
+                        role,
+                        clearable=False,
+                        placeholder="Select a ping role (optional)",
+                        custom_id="role_select",
+                    ),
+                    "Ping Role ID",
+                    "role",
+                ),
+            ),
+            layout.Setting(
+                "Cooldown",
+                self.format_cooldown(seconds),
+                self.form(
+                    "Change Cooldown",
+                    "Set Cooldown",
+                    [typed],
+                    self.set_cooldown,
+                    COOLDOWN_HINT,
+                ),
+            ),
+            layout.Heading("Overview"),
+            layout.Setting("Dropdown Panels", f"`{len(saved.get('dropdown') or {})}`"),
+            layout.Setting("Button Panels", f"`{len(saved.get('button') or {})}`"),
+            layout.Setting("Access Roles", f"`{len(self.get_access_roles())}`"),
+            layout.Setting("Blacklisted Members", f"`{len(self.blacklisted or {})}`"),
+            layout.Note(PANEL_COMMANDS.format(self.commands["panels"])),
+        ]
+
+    def picker(self, select, name: str, what: str):
+        """Makes a select save what is picked under this setting, unless the server no longer has it."""
+        find = self.guild.get_role if what == "role" else self.guild.get_channel
+
+        def problem(chosen):
+            if not find(chosen.id):
+                return f"{NO} I couldn't find that {what}. Pick another one."
+
+        save = functools.partial(self.save, name)
+        select.callback = functools.partial(self.pick, select, problem, save)
+        return select
 
     def format_cooldown(self, seconds) -> str:
         """Gives a cooldown as words."""
@@ -2442,7 +1666,8 @@ class TicketSettingsView(View):
 
     def get_access_roles(self) -> list:
         """Gives the roles that can read the ticket category."""
-        category, guild = self.selected_category, self.interaction.guild
+        guild = self.guild
+        category = guild.get_channel((self.config or {}).get("Category ID") or 0)
         if not category:
             return []
         return [
@@ -2452,253 +1677,51 @@ class TicketSettingsView(View):
             and category.permissions_for(role).read_messages
         ]
 
-    async def select_category(self, interaction: discord.Interaction):
-        chosen = interaction.guild.get_channel(int(interaction.data["values"][0]))
-        if not chosen:
-            return await interaction.response.send_message(
-                f"{NO} I couldn't find that category. Pick another one.",
-                ephemeral=True,
-            )
-        self.selected_category = chosen
-        await self.update_database_setting("Category ID", chosen.id)
-        await self.update_message(interaction)
-
-    async def select_log_channel(self, interaction: discord.Interaction):
-        chosen = interaction.guild.get_channel(int(interaction.data["values"][0]))
-        if not chosen:
-            return await interaction.response.send_message(
-                f"{NO} I couldn't find that channel. Pick another one.",
-                ephemeral=True,
-            )
-        self.selected_log_channel = chosen
-        await self.update_database_setting("Log Channel ID", chosen.id)
-        await self.update_message(interaction)
-
-    async def select_ping_role(self, interaction: discord.Interaction):
-        chosen = interaction.guild.get_role(int(interaction.data["values"][0]))
-        if not chosen:
-            return await interaction.response.send_message(
-                f"{NO} I couldn't find that role. Pick another one.", ephemeral=True
-            )
-        self.selected_ping_role = chosen
-        await self.update_database_setting("Ping Role ID", chosen.id)
-        await self.update_message(interaction)
-
-    async def update_database_setting(self, name, value) -> None:
-        """Saves one setting, here and in the database."""
-        if not self.server_config:
-            return
-        self.server_config[name] = value
-        key, _ = await server_config(self.interaction.guild.id)
+    async def save(self, name, interaction, chosen):
+        """Saves one setting: a picked channel or role by its ID, anything else as it is."""
+        key, _ = await server_config(self.guild.id)
         if key:
-            await write(f"/Tickets/{key}/{name}", value)
-        else:
-            self.server_config = None
+            await write(f"/Tickets/{key}/{name}", getattr(chosen, "id", chosen))
 
+    async def set_cooldown(self, interaction, typed):
+        """Saves how long a member waits between two tickets."""
+        await self.save("Cooldown", interaction, cooldown_seconds(typed.strip()))
 
-def push_config(data: dict) -> None:
-    """Stores a new server's settings."""
-    db.reference("/Tickets").push().set(data)
+    async def choose(self, interaction, chosen):
+        """Keeps what the open page's select picked, for its buttons to act on."""
+        self.chosen = chosen
 
+    async def chosen_or_ask(self, interaction, what: str):
+        """Gives what was picked in the select; asks for a choice when nothing was."""
+        if not self.chosen:
+            await say(interaction, f"{NO} Select a {what} first.")
+        return self.chosen
 
-class EnableSystemButton(Button):
-    """Makes the ticket category and log channel and turns tickets on."""
+    def access_page(self):
+        """Lists the roles that see tickets, and gives or takes that access."""
+        roles = self.get_access_roles()
+        picked = self.chosen.id if self.chosen else None
+        controls = [
+            self.role_select(self.choose, picked, assignable=False),
+            self.button("Add Access", self.grant),
+            self.button("Remove Access", self.revoke),
+        ]
+        listed = shortened("\n".join(f"- {role.mention}" for role in roles))
+        return [
+            layout.Setting("Access Roles", f"`{len(roles)}`", controls),
+            listed or "No roles yet",
+        ]
 
-    def __init__(self):
-        super().__init__(
-            label="Set Up Tickets", style=discord.ButtonStyle.green, emoji="🎫"
-        )
-
-    async def callback(self, interaction: discord.Interaction):
-        await interaction.response.defer()
-        guild, me = interaction.guild, interaction.client.user
-        _, data = await server_config(guild.id)
-        if not data:
-            category = await guild.create_category("Tickets")
-            log = await guild.create_text_channel("ticket-logs", category=category)
-            for channel in (category, log):
-                await channel.set_permissions(
-                    me, read_messages=True, manage_channels=True
-                )
-            for channel in (category, log):
-                await channel.set_permissions(guild.default_role, read_messages=False)
-            data = {
-                "Server Name": guild.name,
-                "Server ID": guild.id,
-                "Category ID": category.id,
-                "Log Channel ID": log.id,
-                "Ping Role ID": None,
-                "Cooldown": 0,
-            }
-            await asyncio.to_thread(push_config, data)
-        view = TicketSettingsView(self.view.bot, self.view.interaction, data)
-        await view.update_message(interaction)
-
-
-class CooldownModal(Modal):
-    """Asks how long a member waits between two tickets."""
-
-    def __init__(self, settings):
-        super().__init__(title="Set Cooldown")
-        self.settings = settings
-        current = settings.server_config.get("Cooldown", 0)
-        self.add_item(
-            TextInput(
-                label="Cooldown Duration",
-                placeholder="1d2h30m is 1 day, 2 hours and 30 minutes. Leave empty for none",
-                default="".join(cooldown_parts(current)),
-                required=False,
-            )
-        )
-
-    async def on_submit(self, interaction: discord.Interaction):
-        seconds = cooldown_seconds(self.children[0].value.strip())
-        await self.settings.update_database_setting("Cooldown", seconds)
-        await self.settings.update_message(interaction)
-
-
-class CooldownButton(Button):
-    """Opens the cooldown question."""
-
-    def __init__(self):
-        super().__init__(
-            label="Cooldown", style=discord.ButtonStyle.secondary, emoji="⏰", row=3
-        )
-
-    async def callback(self, interaction: discord.Interaction):
-        await interaction.response.send_modal(CooldownModal(self.view))
-
-
-class DisableSystemButton(Button):
-    """Asks before turning tickets off."""
-
-    def __init__(self):
-        super().__init__(label="Turn Off Tickets", style=discord.ButtonStyle.red, row=4)
-
-    async def callback(self, interaction: discord.Interaction):
-        embed = discord.Embed(
-            title="⚠️ Turn Off Tickets?",
-            description=DISABLE_WARNING,
-            color=discord.Color.red(),
-        )
-        view = ConfirmDisableView(self.view)
-        await interaction.response.edit_message(embed=embed, view=view)
-
-
-class ConfirmDisableView(View):
-    """Turns tickets off for the server, or goes back."""
-
-    def __init__(self, parent_view):
-        super().__init__(timeout=60)
-        self.parent_view = parent_view
-
-    @discord.ui.button(label="Turn Off Tickets", style=discord.ButtonStyle.danger)
-    async def confirm_disable(self, interaction: discord.Interaction, button: Button):
-        parent, guild_id = self.parent_view, interaction.guild.id
-        key, _ = await server_config(guild_id)
-        paths = [f"/{path}/{guild_id}" for path in SERVER_PATHS]
-        if key:
-            paths.append(f"/Tickets/{key}")
-        await asyncio.gather(*map(remove, paths))
-        view = TicketSettingsView(parent.bot, parent.interaction, None)
-        await view.update_message(interaction)
-
-    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
-    async def cancel_disable(self, interaction: discord.Interaction, button: Button):
-        await self.parent_view.update_message(interaction)
-
-
-class BackToSettingsButton(Button):
-    """Goes back to the settings screen."""
-
-    def __init__(self):
-        super().__init__(
-            label="Back to Settings", style=discord.ButtonStyle.gray, emoji="↩️"
-        )
-
-    async def callback(self, interaction: discord.Interaction):
-        await self.view.parent_view.update_message(interaction)
-
-
-class SubSettingsView(View):
-    """A screen reached from the settings screen."""
-
-    def __init__(self, bot, interaction, parent_view):
-        super().__init__(timeout=SETTINGS_TIMEOUT)
-        self.bot = bot
-        self.interaction = interaction
-        self.parent_view = parent_view
-
-
-async def chosen_or_ask(interaction, chosen, what: str):
-    """Gives what was chosen in the select; asks for a choice when nothing was."""
-    if not chosen:
-        await interaction.response.send_message(
-            f"{NO} Select a {what} first.", ephemeral=True
-        )
-    return chosen
-
-
-class RoleAccessView(SubSettingsView):
-    """Shows which roles see tickets, and gives or takes that access."""
-
-    selected_role = None
-
-    async def show_role_access(self, interaction: discord.Interaction):
-        roles = self.parent_view.get_access_roles()
-        embed = discord.Embed(
-            title="👥 Role Access",
-            description="Choose which roles can see and manage tickets.",
-            color=discord.Color.blue(),
-        )
-        listed = "\n".join(f"- {role.mention}" for role in roles)
-        embed.add_field(
-            name="Current Access Roles",
-            value=shortened(listed) or "No roles yet",
-            inline=False,
-        )
-        self.clear_items()
-        select = RoleSelect(placeholder="Select a role")
-        select.callback = self.select_role
-        self.add_item(select)
-        self.add_item(GrantAccessButton())
-        self.add_item(RemoveAccessButton())
-        self.add_item(BackToSettingsButton())
-        await interaction.response.edit_message(embed=embed, view=self)
-
-    async def select_role(self, interaction: discord.Interaction):
-        role_id = int(interaction.data["values"][0])
-        self.selected_role = interaction.guild.get_role(role_id)
-        await interaction.response.defer()
-
-    async def set_access(self, interaction: discord.Interaction, **permissions):
-        """Changes what the chosen role may do in the ticket category."""
-        role = await chosen_or_ask(interaction, self.selected_role, "role")
-        if not role:
-            return
-        category = self.parent_view.selected_category
-        if category:
+    async def set_access(self, interaction, **permissions):
+        """Changes what the picked role may do in the ticket category."""
+        role = await self.chosen_or_ask(interaction, "role")
+        category = self.guild.get_channel(self.config.get("Category ID") or 0)
+        if role and category:
             await category.set_permissions(role, **permissions)
-        await self.show_role_access(interaction)
 
-
-def shortened(lines: str) -> str:
-    """Cuts a list at the last whole line that fits in an embed field."""
-    if len(lines) <= FIELD_LIMIT:
-        return lines
-    return lines[: lines.rfind("\n", 0, FIELD_LIMIT - 3)] + "\n..."
-
-
-class GrantAccessButton(Button):
-    """Lets the chosen role see and manage tickets."""
-
-    def __init__(self):
-        super().__init__(
-            label="Grant Access", style=discord.ButtonStyle.green, emoji="✅"
-        )
-
-    async def callback(self, interaction: discord.Interaction):
-        await self.view.set_access(
+    async def grant(self, interaction):
+        """Lets the picked role see and manage tickets."""
+        await self.set_access(
             interaction,
             read_messages=True,
             send_messages=True,
@@ -2706,303 +1729,172 @@ class GrantAccessButton(Button):
             read_message_history=True,
         )
 
+    async def revoke(self, interaction):
+        """Takes the picked role's ticket access away."""
+        await self.set_access(interaction, read_messages=None, send_messages=None)
 
-class RemoveAccessButton(Button):
-    """Takes the chosen role's ticket access away."""
-
-    def __init__(self):
-        super().__init__(
-            label="Remove Access", style=discord.ButtonStyle.red, emoji="❌"
-        )
-
-    async def callback(self, interaction: discord.Interaction):
-        await self.view.set_access(interaction, read_messages=None, send_messages=None)
-
-
-class RoleAccessButton(Button):
-    """Opens the role access screen."""
-
-    def __init__(self):
-        super().__init__(
-            label="Role Access", style=discord.ButtonStyle.secondary, emoji="👥", row=3
-        )
-
-    async def callback(self, interaction: discord.Interaction):
-        view = RoleAccessView(self.view.bot, interaction, self.view)
-        await view.show_role_access(interaction)
-
-
-class BlacklistView(SubSettingsView):
-    """Shows who may not open tickets, and adds or removes members."""
-
-    selected_user = None
-
-    async def show_blacklist(self, interaction: discord.Interaction):
-        blacklisted = await read(f"/Ticket Blacklist/{interaction.guild.id}") or {}
-        embed = discord.Embed(
-            title="🚫 Blacklist",
-            description="Members on this list can't open tickets.",
-            color=discord.Color.blue(),
-        )
-        users = [f"- <@{user_id}> ({user_id})" for user_id in blacklisted]
-        embed.add_field(
-            name="Blacklisted Members",
-            value="\n".join(users[:10]) or "No one is blacklisted",
-            inline=False,
-        )
+    def blacklist_page(self):
+        """Lists who may not open tickets, and adds or removes members."""
+        users = [f"- <@{user_id}> ({user_id})" for user_id in self.blacklisted or {}]
+        select = UserSelect(placeholder="Select a member", min_values=0)
+        if self.chosen:
+            kind = discord.SelectDefaultValueType.user
+            select.default_values = [
+                discord.SelectDefaultValue(id=self.chosen, type=kind)
+            ]
+        select.callback = functools.partial(self.pick_member, select)
+        controls = [
+            select,
+            self.button("Add Member", self.blacklist),
+            self.button("Remove Member", self.unblacklist),
+        ]
+        listed = users[:10] or ["No one is blacklisted"]
         if len(users) > 10:
-            embed.add_field(
-                name="More", value=f"Plus {len(users) - 10} more", inline=False
-            )
-        self.clear_items()
-        select = UserSelect(placeholder="Select a member")
-        select.callback = self.select_user
-        self.add_item(select)
-        self.add_item(BlacklistUserButton())
-        self.add_item(UnblacklistUserButton())
-        self.add_item(BackToSettingsButton())
-        await interaction.response.edit_message(embed=embed, view=self)
+            listed.append(f"Plus {len(users) - 10} more")
+        return [
+            layout.Setting("Blacklisted Members", f"`{len(users)}`", controls),
+            "\n".join(listed),
+        ]
 
-    async def select_user(self, interaction: discord.Interaction):
-        self.selected_user = int(interaction.data["values"][0])
-        await interaction.response.defer()
+    async def pick_member(self, select, interaction):
+        """Keeps the picked member's ID."""
+        picked = interaction.data.get("values") or [0]
+        await self.act(self.choose, interaction, int(picked[0]))
 
-    async def set_blacklisted(self, interaction: discord.Interaction, blocked: bool):
-        """Puts the chosen member on the blacklist or takes them off."""
-        user_id = await chosen_or_ask(interaction, self.selected_user, "member")
+    async def set_blacklisted(self, interaction, blocked: bool):
+        """Puts the picked member on the blacklist or takes them off."""
+        user_id = await self.chosen_or_ask(interaction, "member")
         if not user_id:
             return
-        path = f"/Ticket Blacklist/{interaction.guild.id}/{user_id}"
+        path = f"/Ticket Blacklist/{self.guild.id}/{user_id}"
         await (write(path, True) if blocked else remove(path))
-        await self.show_blacklist(interaction)
 
+    async def blacklist(self, interaction):
+        """Stops the picked member from opening tickets."""
+        await self.set_blacklisted(interaction, True)
 
-class BlacklistUserButton(Button):
-    """Stops the chosen member from opening tickets."""
-
-    def __init__(self):
-        super().__init__(
-            label="Blacklist Member", style=discord.ButtonStyle.red, emoji="🔨"
-        )
-
-    async def callback(self, interaction: discord.Interaction):
-        await self.view.set_blacklisted(interaction, True)
-
-
-class UnblacklistUserButton(Button):
-    """Lets the chosen member open tickets again."""
-
-    def __init__(self):
-        super().__init__(
-            label="Unblacklist Member", style=discord.ButtonStyle.green, emoji="🔓"
-        )
-
-    async def callback(self, interaction: discord.Interaction):
-        await self.view.set_blacklisted(interaction, False)
-
-
-class BlacklistButton(Button):
-    """Opens the blacklist screen."""
-
-    def __init__(self):
-        super().__init__(
-            label="Blacklist", style=discord.ButtonStyle.secondary, emoji="🚫", row=3
-        )
-
-    async def callback(self, interaction: discord.Interaction):
-        view = BlacklistView(self.view.bot, interaction, self.view)
-        await view.show_blacklist(interaction)
-
-
-class SnippetSelect(Select):
-    """Picks the snippet the edit and remove buttons act on."""
-
-    def __init__(self, options):
-        super().__init__(
-            placeholder="Select a snippet to edit or remove", options=options
-        )
-
-    async def callback(self, interaction: discord.Interaction):
-        self.view.selected_snippet = self.values[0]
-        await interaction.response.defer()
-
-
-class SnippetsView(SubSettingsView):
-    """Shows the server's prewritten answers, to add, edit or remove one."""
-
-    selected_snippet = None
+    async def unblacklist(self, interaction):
+        """Lets the picked member open tickets again."""
+        await self.set_blacklisted(interaction, False)
 
     def path(self, alias: str = "") -> str:
         """Gives where the server's snippets, or one of them, are kept."""
-        return f"/Ticket Snippets/{self.interaction.guild.id}/{alias}".rstrip("/")
+        return f"/Ticket Snippets/{self.guild.id}/{alias}".rstrip("/")
 
-    async def show_snippets(self, interaction: discord.Interaction):
-        snippets = await read(self.path()) or {}
-        embed = discord.Embed(
-            title="📝 Snippets",
-            description="Prewritten replies staff can send with `/ticket snippet`.",
-            color=discord.Color.blue(),
-        )
+    def snippets_page(self):
+        """Lists the server's prewritten answers, to add, edit or remove one."""
+        snippets = self.snippets or {}
+        controls = [self.opener("Add Snippet", self.add_snippet)]
+        if snippets:
+            options = [
+                discord.SelectOption(
+                    label=alias,
+                    value=alias,
+                    description=response[:50],
+                    default=alias == self.chosen,
+                )
+                for alias, response in list(snippets.items())[:SNIPPET_LIMIT]
+            ]
+            select = Select(
+                placeholder="Select a snippet to edit or remove", options=options
+            )
+            select.callback = functools.partial(self.pick_snippet, select)
+            controls = [
+                select,
+                *controls,
+                self.opener("Edit Snippet", self.edit_snippet),
+                self.button("Remove Snippet", self.remove_snippet),
+            ]
         listed = "\n".join(
             f"- **{alias}**: {response[:50]}{'...' if len(response) > 50 else ''}"
             for alias, response in snippets.items()
         )
-        embed.add_field(
-            name=f"Current Snippets ({len(snippets)}/{SNIPPET_LIMIT})",
-            value=shortened(listed) or "No snippets yet",
-            inline=False,
-        )
-        self.clear_items()
-        if snippets:
-            options = [
-                discord.SelectOption(
-                    label=alias, value=alias, description=response[:50]
-                )
-                for alias, response in list(snippets.items())[:SNIPPET_LIMIT]
-            ]
-            self.add_item(SnippetSelect(options))
-        self.add_item(AddSnippetButton())
-        if snippets:
-            self.add_item(EditSnippetButton())
-            self.add_item(RemoveSnippetButton())
-        self.add_item(BackToSettingsButton())
-        await interaction.response.edit_message(embed=embed, view=self)
+        return [
+            layout.Setting(
+                "Current Snippets", f"`{len(snippets)}/{SNIPPET_LIMIT}`", controls
+            ),
+            shortened(listed) or "No snippets yet",
+        ]
 
+    def opener(self, label, handler) -> Button:
+        """Gives a button whose handler answers the press itself, with a form or a refusal."""
+        made = Button(label=label, style=layout.tone(label))
+        made.callback = handler
+        return made
 
-class AddSnippetButton(Button):
-    """Asks for a new snippet."""
+    async def pick_snippet(self, select, interaction):
+        """Keeps the picked snippet's alias."""
+        await self.act(self.choose, interaction, select.values[0])
 
-    def __init__(self):
-        super().__init__(
-            label="Add Snippet", style=discord.ButtonStyle.green, emoji="➕"
-        )
+    def boxes(self, alias="", response="") -> list:
+        """Gives the two boxes of the snippet form."""
+        return [
+            layout.box(
+                "Alias", alias, placeholder="Short name for the snippet", max_length=50
+            ),
+            layout.box(
+                "Response",
+                response,
+                long=True,
+                placeholder="The prewritten response",
+                max_length=2000,
+            ),
+        ]
 
-    async def callback(self, interaction: discord.Interaction):
-        snippets = await read(self.view.path()) or {}
+    async def add_snippet(self, interaction):
+        """Asks for a new snippet, unless the server has as many as it can."""
+        snippets = await read(self.path()) or {}
         if len(snippets) >= SNIPPET_LIMIT:
-            return await interaction.response.send_message(
+            return await say(
+                interaction,
                 f"{NO} A server can have at most {SNIPPET_LIMIT} snippets. Remove"
                 " one first.",
-                ephemeral=True,
             )
-        await interaction.response.send_modal(SnippetModal(view=self.view))
+        save = functools.partial(self.save_snippet, None)
+        await self.show_form("Add Snippet", self.boxes(), save, interaction)
 
-
-class EditSnippetButton(Button):
-    """Asks for the chosen snippet's new alias and text."""
-
-    def __init__(self):
-        super().__init__(
-            label="Edit Snippet", style=discord.ButtonStyle.primary, emoji="✏️"
-        )
-
-    async def callback(self, interaction: discord.Interaction):
-        alias = await chosen_or_ask(interaction, self.view.selected_snippet, "snippet")
+    async def edit_snippet(self, interaction):
+        """Asks for the picked snippet's new alias and text."""
+        alias = await self.chosen_or_ask(interaction, "snippet")
         if not alias:
             return
-        response = await read(self.view.path(alias)) or ""
-        modal = SnippetModal(self.view, alias, response, editing=True)
-        await interaction.response.send_modal(modal)
+        response = await read(self.path(alias)) or ""
+        save = functools.partial(self.save_snippet, alias)
+        boxes = self.boxes(alias, response)
+        await self.show_form("Edit Snippet", boxes, save, interaction)
 
-
-class ConfirmRemoveSnippetView(View):
-    """Removes one snippet, or goes back to the list."""
-
-    def __init__(self, snippets, alias: str):
-        super().__init__(timeout=snippets.timeout)
-        self.snippets = snippets
-        self.alias = alias
-
-    @discord.ui.button(label="Remove Snippet", style=discord.ButtonStyle.danger)
-    async def confirm_remove(self, interaction: discord.Interaction, button: Button):
-        await remove(self.snippets.path(self.alias))
-        self.snippets.selected_snippet = None
-        await self.snippets.show_snippets(interaction)
-
-    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
-    async def cancel_remove(self, interaction: discord.Interaction, button: Button):
-        await self.snippets.show_snippets(interaction)
-
-
-class RemoveSnippetButton(Button):
-    """Asks before removing the chosen snippet."""
-
-    def __init__(self):
-        super().__init__(
-            label="Remove Snippet", style=discord.ButtonStyle.red, emoji="🗑️"
-        )
-
-    async def callback(self, interaction: discord.Interaction):
-        alias = await chosen_or_ask(interaction, self.view.selected_snippet, "snippet")
-        if not alias:
-            return
-        embed = discord.Embed(
-            title="⚠️ Remove This Snippet?",
-            description=f"The snippet **{alias}** and its text will be deleted.",
-            color=discord.Color.red(),
-        )
-        view = ConfirmRemoveSnippetView(self.view, alias)
-        await interaction.response.edit_message(embed=embed, view=view)
-
-
-class SnippetModal(Modal):
-    """Asks for a snippet's alias and text and saves them."""
-
-    def __init__(self, view=None, alias="", response="", editing=False):
-        super().__init__(title="Edit Snippet" if editing else "Add Snippet")
-        self.view = view
-        self.old_alias = alias if editing else None
-        self.add_item(
-            TextInput(
-                label="Alias",
-                placeholder="Short name for the snippet",
-                default=alias,
-                max_length=50,
-                required=True,
-            )
-        )
-        self.add_item(
-            TextInput(
-                label="Response",
-                placeholder="The prewritten response",
-                default=response,
-                max_length=2000,
-                style=discord.TextStyle.paragraph,
-                required=True,
-            )
-        )
-
-    async def on_submit(self, interaction: discord.Interaction):
-        alias = self.children[0].value.strip()
-        response = self.children[1].value.strip()
+    async def save_snippet(self, old_alias, interaction, alias, response):
+        """Saves a snippet under its alias, moving it when the alias changed."""
+        alias, response = alias.strip(), response.strip()
         if not alias or not response:
-            return await interaction.response.send_message(
-                f"{NO} Enter both an alias and a response.", ephemeral=True
-            )
+            return await say(interaction, f"{NO} Enter both an alias and a response.")
         if BAD_KEY.search(alias):
-            return await interaction.response.send_message(
+            return await say(
+                interaction,
                 f"{NO} That alias has a character I can't save. Use letters, numbers,"
                 " spaces, - and _.",
-                ephemeral=True,
             )
-        if self.old_alias and self.old_alias != alias:
-            await remove(self.view.path(self.old_alias))
-            self.view.selected_snippet = None
-        await write(self.view.path(alias), response)
-        await self.view.show_snippets(interaction)
+        if old_alias and old_alias != alias:
+            await remove(self.path(old_alias))
+            self.chosen = None
+        await write(self.path(alias), response)
 
-
-class SnippetsButton(Button):
-    """Opens the snippets screen."""
-
-    def __init__(self):
-        super().__init__(
-            label="Snippets", style=discord.ButtonStyle.secondary, emoji="📝", row=3
-        )
-
-    async def callback(self, interaction: discord.Interaction):
-        view = SnippetsView(self.view.bot, interaction, self.view)
-        await view.show_snippets(interaction)
+    async def remove_snippet(self, interaction):
+        """Asks before removing the picked snippet."""
+        alias = await self.chosen_or_ask(interaction, "snippet")
+        if not alias:
+            return
+        question = f"The snippet **{alias}** and its text will be removed."
+        press = await self.ask(interaction, question, "Remove Snippet")
+        if press is None:
+            return
+        await press.response.defer()
+        await remove(self.path(alias))
+        self.chosen = None
+        with contextlib.suppress(discord.HTTPException):
+            await press.edit_original_response(
+                content=f"{YES} Snippet **{alias}** removed.", view=None
+            )
 
 
 async def setup(bot: commands.Bot) -> None:

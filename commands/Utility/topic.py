@@ -104,6 +104,7 @@ class Topic(commands.Cog):
     @app_commands.describe(topic="One topic per suggestion")
     async def topic_add(self, interaction: discord.Interaction, topic: str) -> None:
         """Sends a suggestion, with the saved topics most like it, to the owner."""
+        await interaction.response.defer(ephemeral=True)
         channel = self.bot.get_channel(REVIEW_CHANNEL)
         all_topics_str = "\n".join(await store.queries(self.bot.pool))
         prompt = f"""Your task is to compare the new topic with the list of existing topics.
@@ -128,7 +129,7 @@ class Topic(commands.Cog):
         ping = f"<@{OWNER}>"
         view = TopicAcceptRejectView()
         await channel.send(ping, embed=embed, view=view)
-        await interaction.response.send_message(
+        await interaction.followup.send(
             f"{YES} Your topic suggestion was sent for review.\n\n> {topic}"
         )
 

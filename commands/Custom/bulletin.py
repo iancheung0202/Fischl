@@ -135,7 +135,7 @@ class CustomCommands(commands.Cog):
         )
         await interaction.followup.send(
             f"{YES} I added <:MORA:1364030973611610205> `100,000` to "
-            f"<@{text_user.id}>'s inventory.\n-# This is not boosted and doesn't "
+            f"<@{text_user.id}>'s inventory. This is not boosted and doesn't "
             "count towards quests.",
             ephemeral=True,
         )

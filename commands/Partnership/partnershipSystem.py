@@ -147,6 +147,7 @@ class Partner(commands.GroupCog, name="partner"):
             await interaction.response.send_message(THREAD_ONLY, ephemeral=True)
             return
 
+        await interaction.response.defer(ephemeral=True)
         emoji, colour = STATUSES[status]
         old_name = interaction.channel.name
         for mark, _ in STATUSES.values():
@@ -163,7 +164,7 @@ class Partner(commands.GroupCog, name="partner"):
             embed = message.embeds[0]
             embed.color = colour
             embed.set_footer(
-                text=f"Status: {emoji} {status.capitalize()} | Reason: {reason}"
+                text=f"Status: {emoji} {status.capitalize()}, Reason: {reason}"
             )
             await message.edit(embed=embed)
 
@@ -174,7 +175,7 @@ class Partner(commands.GroupCog, name="partner"):
             f"Partner Status Updated {emoji}",
             {"Server Name": old_name},
         )
-        await interaction.response.send_message(
+        await interaction.followup.send(
             f"{YES} Status set to {emoji} {status.capitalize()}.", ephemeral=True
         )
 

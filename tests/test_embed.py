@@ -1,5 +1,6 @@
 """The embed editor under shared/Utility: its screens, templates, posting and editing."""
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -8,6 +9,7 @@ import pytest
 from discord import app_commands
 
 from shared.Utility import embed as module
+from shared.Utility import panels
 from shared.Utility.embed import (
     ButtonLinkModal,
     ButtonLinksEditorView,
@@ -222,7 +224,7 @@ async def test_saving_stops_at_the_template_limits(firebase, owners, refusal):
     ref.set({f"t{i}": {"template_owner": o} for i, o in enumerate(owners)})
     it = press()
     await typed(SaveModal(editor()), "Rules").on_submit(it)
-    assert said(it) == (f"{module.NO} {refusal} Delete one before saving a new one.")
+    assert said(it) == (f"{module.NO} {refusal} Remove one before saving a new one.")
     assert len(ref.get()) == len(owners)
 
 
@@ -237,12 +239,12 @@ async def test_the_first_screen_changes_with_edit_mode_and_template_ownership():
         "Save As",
         "Post",
     ]
-    assert plain.timeout == 3600
+    assert plain.timeout == panels.LIFETIME
     mine = editor()
     mine.edit_mode, mine.template_id, mine.template_owner = True, "abc", AMY
-    assert labels(EmbedMainView(mine, press()))[-2:] == ["Update", "Delete Template"]
+    assert labels(EmbedMainView(mine, press()))[-2:] == ["Update", "Remove Template"]
     mine.template_owner = BEN
-    assert "Delete Template" not in labels(EmbedMainView(mine, press()))
+    assert "Remove Template" not in labels(EmbedMainView(mine, press()))
 
 
 async def test_the_first_screen_asks_with_a_modal_and_redraws(modals):
@@ -264,7 +266,7 @@ async def test_the_first_screen_asks_with_a_modal_and_redraws(modals):
         it = press()
         await button.callback(it)
         opened = it.response.edit_message.call_args.kwargs["view"]
-        assert type(opened) is screen and opened.original_interaction is start
+        assert type(opened) is screen and opened.original_interaction is it
 
 
 async def test_save_updates_an_own_template_and_asks_a_name_otherwise(firebase):
@@ -301,14 +303,14 @@ async def test_deleting_a_template_keeps_the_editor_open(firebase, agreed):
     await view.children[-1].callback(it)
     assert list(firebase(f"Embed Templates/{GUILD}").get()) == ["def"]
     assert mine.template_id is None and mine.template_owner is None
-    assert "Delete Template" not in labels(view)
+    assert "Remove Template" not in labels(view)
     assert agreed.asked.call_args.args[1:] == (
-        "Delete this template? Its saved copy will be deleted. What is in the editor"
+        "Remove this template? Its saved copy will be removed. What is in the editor"
         " stays.",
-        "Delete Template",
+        "Remove Template",
     )
     assert agreed.answer.response.edit_message.call_args.kwargs == {
-        "content": f"{module.YES} Template deleted.",
+        "content": f"{module.YES} Template removed.",
         "view": None,
     }
     assert start.edit_original_response.call_args.kwargs["view"] is view
@@ -361,6 +363,19 @@ def menu(view):
     """Gives a list screen's menu as (label, description, default) per option."""
     (select,) = [c for c in view.children if isinstance(c, discord.ui.Select)]
     return [(o.label, o.description, o.default) for o in select.options]
+
+
+@pytest.mark.parametrize(
+    "screen", [FieldsEditorView, ButtonLinksEditorView, PostEmbedView]
+)
+async def test_back_is_alone_in_the_last_row_as_on_every_panel(screen):
+    rows = screen(editor(), press()).to_components()
+    assert [(one["label"], one["emoji"]["name"]) for one in rows[-1]["components"]] == [
+        ("Back", panels.BACK)
+    ]
+    assert rows[-1]["components"][0]["style"] == discord.ButtonStyle.gray.value
+    styles = [one.get("style") for row in rows for one in row["components"]]
+    assert discord.ButtonStyle.primary.value not in styles
 
 
 async def test_the_fields_screen_selects_moves_and_removes(modals):
@@ -416,7 +431,7 @@ async def test_the_fields_screen_selects_moves_and_removes(modals):
     assert view.selected_index == 1 and menu(view)[1][2]
     await view.edit.callback(it)
     assert it.response.send_modal.call_args.args[0].title == "Edit Field"
-    assert start.edit_original_response.await_count == 2
+    assert view.original_interaction.edit_original_response.await_count == 2
     await view.go_back.callback(it)
     assert type(it.response.edit_message.call_args.kwargs["view"]) is EmbedMainView
 
@@ -444,12 +459,14 @@ async def test_the_links_screen_sends_a_preview_of_the_buttons(modals):
     shown = [(b.label, b.emoji and b.emoji.id) for b in kwargs["view"].children]
     assert shown == [("b", None), ("a", 1036811164891480194)]
 
+    newest = view.original_interaction
+    assert newest is it and newest.followup.send.await_count == 1
     it = press()
     await view.add.callback(it)
     it.followup.send.assert_not_awaited()
-    start.followup.send.assert_awaited_once()
+    assert newest.followup.send.await_count == 2
     await view.edit.callback(it)
-    assert start.followup.send.await_count == 2
+    assert newest.followup.send.await_count == 3
 
     for _ in range(2):
         it = press()
@@ -475,7 +492,7 @@ async def test_posting_needs_a_channel_and_then_sends_the_embed():
     made.message_content = "hi"
     start = press()
     view = PostEmbedView(made, start)
-    assert view.timeout == 1800
+    assert view.timeout == panels.LIFETIME
     await view.update_message(start)
     shown = start.response.edit_message.call_args.kwargs
     assert shown["content"] == module.POST_PROMPT and shown["embed"].title == "Hello"
@@ -582,7 +599,7 @@ async def test_the_template_menu_names_each_owner_and_opens_the_pick(firebase):
     view = TemplateSelectView(AMY, GUILD, target_message="message")
     await view.load_templates(bot)
     (select,) = view.children
-    assert select.placeholder == "Choose a template" and view.timeout == 60
+    assert select.placeholder == "Select a template" and view.timeout == 60
     assert [(o.label, o.value, o.description) for o in select.options] == [
         ("Mine (Yours)", "a", "Your template"),
         ("Theirs ", "b", "By user8"),
@@ -611,6 +628,7 @@ async def test_the_start_offers_blank_or_template(firebase):
         "- **Create from Template** - Use a saved template (0 total in server, 0 yours)"
     )
     assert labels(view) == ["Create New Blank Embed", "Create from Template"]
+    assert view.fresh.style is discord.ButtonStyle.success
     assert view.from_template.disabled and view.timeout == 60
     await view.fresh.callback(it)
     opened = it.response.edit_message.call_args.kwargs
@@ -629,6 +647,7 @@ async def test_the_start_offers_blank_or_template(firebase):
         "replace the message content (2 total in server, 1 yours)"
     )
     assert labels(view) == ["Load from Existing Content", "Load from Template"]
+    assert view.fresh.style is discord.ButtonStyle.secondary
     assert not view.from_template.disabled
     await view.fresh.callback(it)
     assert it.response.edit_message.call_args.kwargs["view"].editor.message_to_edit is (
@@ -817,5 +836,109 @@ async def test_a_template_is_kept_when_the_delete_is_cancelled(firebase, monkeyp
     view = EmbedMainView(mine, start)
     await view.children[-1].callback(press())
     assert firebase(f"Embed Templates/{GUILD}").get() == {"abc": {"name": "a"}}
-    assert mine.template_id == "abc" and "Delete Template" in labels(view)
+    assert mine.template_id == "abc" and "Remove Template" in labels(view)
     start.edit_original_response.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_timed_out_screen_keeps_its_controls_turned_off():
+    made = editor()
+    start = press()
+    view = EmbedMainView(made, start)
+    it = press()
+    await view.update_message(it)
+    count = len(view.children)
+    await view.on_timeout()
+    start.edit_original_response.assert_not_awaited()
+    shown = it.edit_original_response.call_args.kwargs
+    assert shown["view"] is view and shown["content"].endswith(module.EXPIRED)
+    assert len(view.children) == count
+    assert all(child.disabled for child in view.children if not child.url)
+
+    first = module.StartView(0, None)
+    first.anchor = press()
+    await first.on_timeout()
+    shown = first.anchor.edit_original_response.call_args.kwargs
+    assert shown == {"content": module.EXPIRED, "view": first}
+    assert [child.disabled for child in first.children] == [True, True]
+
+
+async def lapse(view) -> None:
+    """Runs a view's timeout the way discord.py does when its time is up."""
+    view._dispatch_timeout()
+    for _ in range(3):
+        await asyncio.sleep(0)
+
+
+def edits(*presses) -> int:
+    """How many times the message was edited through these interactions after they were answered."""
+    return sum(one.edit_original_response.await_count for one in presses)
+
+
+@pytest.mark.parametrize("label", ["Fields", "Button Links", "Post"])
+async def test_a_main_screen_that_was_left_cannot_expire_the_next_one(label):
+    start, it = press(), press()
+    view = EmbedMainView(editor(title="Kept"), start)
+    await view.update_message(it)
+    go = press()
+    await next(one for one in view.children if one.label == label).callback(go)
+    shown = go.response.edit_message.call_args.kwargs["view"]
+    assert shown is not view and view.is_finished() and not shown.is_finished()
+    await lapse(view)
+    assert edits(start, it, go) == 0
+    assert not any(child.disabled for child in view.children)
+
+    await lapse(shown)
+    assert go.edit_original_response.call_args.kwargs["view"] is shown
+
+
+async def test_a_start_that_was_left_cannot_expire_the_editor(firebase):
+    firebase(f"Embed Templates/{GUILD}").set({"a": {"template_owner": AMY}})
+    for button in ("fresh", "from_template"):
+        it = press()
+        await module.start(it)
+        first = it.response.send_message.call_args.kwargs["view"]
+        go = press()
+        await getattr(first, button).callback(go)
+        shown = go.response.edit_message.call_args.kwargs["view"]
+        assert first.is_finished() and not shown.is_finished()
+        await lapse(first)
+        assert edits(it, go) == 0
+
+    menu = shown
+    pick = press(data={"values": ["a"]})
+    await menu.children[0].callback(pick)
+    opened = pick.response.edit_message.call_args.kwargs["view"]
+    assert menu.is_finished() and not opened.is_finished()
+    await lapse(menu)
+    assert edits(it, go, pick) == 0
+
+
+async def test_a_start_nobody_used_still_expires():
+    it = press()
+    await module.start(it)
+    first = it.response.send_message.call_args.kwargs["view"]
+    await lapse(first)
+    assert it.edit_original_response.call_args.kwargs["view"] is first
+
+
+async def test_a_sent_modal_redraws_through_itself_as_the_newest_interaction(
+    monkeypatch,
+):
+    sent = press()
+
+    async def answered(modal):
+        typed(modal, "Hello", "", "", "", "")
+        await modal.on_submit(sent)
+
+    monkeypatch.setattr(discord.ui.Modal, "wait", answered)
+    start, it = press(), press()
+    view = EmbedMainView(editor(), start)
+    await view.edit_embed.callback(it)
+    sent.response.defer.assert_awaited_once_with()
+    shown = sent.edit_original_response.call_args.kwargs
+    assert shown["view"] is view and shown["embed"].title == "Hello"
+    assert edits(start, it) == 0 and view.original_interaction is sent
+    await lapse(view)
+    assert sent.edit_original_response.call_args.kwargs["content"] == module.EXPIRED
+    assert edits(start, it) == 0

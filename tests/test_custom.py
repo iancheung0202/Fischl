@@ -162,7 +162,7 @@ async def test_send_leaderboard_posts_crowns_and_pays(board):
     rows = await pool.fetch("SELECT uid, gid, cid, count FROM minigame_mora")
     assert [tuple(row) for row in rows] == [(WINNER, BULLETIN, 10, 100000)]
     found.followup.send.assert_awaited_once_with(
-        "<:yes:1036811164891480194> I added <:MORA:1364030973611610205> `100,000` to <@42>'s inventory.\n-# This is not boosted and doesn't count towards quests.",
+        "<:yes:1036811164891480194> I added <:MORA:1364030973611610205> `100,000` to <@42>'s inventory. This is not boosted and doesn't count towards quests.",
         ephemeral=True,
     )
 
@@ -625,12 +625,12 @@ def cards(monkeypatch):
     blank = Image.new("RGB", (1500, 600), (20, 20, 20))
     open_image = Image.open
     monkeypatch.setattr(
-        levelUp.Image,
+        Image,
         "open",
         lambda source: blank.copy() if isinstance(source, str) else open_image(source),
     )
     font = ImageFont.load_default()
-    monkeypatch.setattr(levelUp.ImageFont, "truetype", lambda path, size: font)
+    monkeypatch.setattr(ImageFont, "truetype", lambda path, size: font)
     monkeypatch.setattr(levelUp.asyncio, "sleep", AsyncMock())
     monkeypatch.setattr(levelUp, "addMora", AsyncMock())
     bot = MagicMock()

@@ -42,8 +42,8 @@ async def test_fixstreak_is_registered_in_the_home_server_only(bot):
     await mora.setup(bot)
     assert "fixstreak" not in names(bot)
     assert "fixstreak" in names(bot, HOME)
-    assert {"mora", "mora-settings", "gift"} <= names(bot)
-    assert "streak" not in names(bot)
+    assert {"mora", "gift"} <= names(bot)
+    assert not {"streak", "mora-settings"} & names(bot)
 
 
 async def test_send_leaderboard_is_registered_in_meropide_bulletin_only(
@@ -80,8 +80,8 @@ async def test_discord_is_sent_each_list_without_the_others_commands(monkeypatch
     assert sent[HOME] == {"database", "fixstreak"}
     assert sent[BULLETIN] == {"send-leaderboard"}
     assert not sent[None] & {"database", "fixstreak", "send-leaderboard"}
-    assert {"mora", "mora-settings", "gift"} <= sent[None]
-    assert "streak" not in sent[None]
+    assert {"mora", "gift"} <= sent[None]
+    assert not {"streak", "mora-settings"} & sent[None]
 
 
 @pytest.mark.parametrize(

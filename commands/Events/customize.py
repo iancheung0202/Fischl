@@ -16,13 +16,12 @@ from discord.ui import (
     ActionRow,
     Container,
     MediaGallery,
-    Section,
     Select,
     Separator,
     TextDisplay,
 )
-from PIL import Image, ImageEnhance, ImageOps, ImageSequence
 
+from commands.Events.cardBase import DRAW_LOCK
 from commands.Events.config import (
     ANIMATED_INVENTORY_BG_PATH,
     DEFAULT_BG_PATH,
@@ -30,7 +29,6 @@ from commands.Events.config import (
     FRAMES_DIRECTORY,
     INVENTORY_BG_PATH,
 )
-from commands.Events.createProfileCard import DRAW_LOCK, createProfileCard
 from commands.Events.helperFunctions import (
     get_cosmetics,
     get_pinned_item,
@@ -39,11 +37,12 @@ from commands.Events.helperFunctions import (
     unpin_all_items,
     upsert_cosmetics,
 )
+from commands.Events.moraCards import profile_card
 from commands.Events.quests import update_quest
 from commands.Events.trackData import is_elite_active
 from shared.Utility import panels
 from utils.commands import SlashCommand
-from utils.replies import CANCELLED, NO, WENT_WRONG, YES, say
+from utils.replies import CANCELLED, EXPIRED, NO, WENT_WRONG, YES, say
 
 CARD_SIZE = (720, 256)
 # The numbers a preview card shows in place of the member's own.
@@ -64,17 +63,17 @@ COLUMNS = {
 # How old a waiting upload is, in seconds, before no open panel can still hold it.
 STALE = 3600
 OPEN = SlashCommand("customize")
-PLACEHOLDERS = "-# The numbers on the card are placeholders."
+PLACEHOLDERS = "*The numbers on the card are placeholders.*"
 NOT_OWNED = "Not owned, preview only"
-UPLOAD = f"-# To change it, run {OPEN} and attach a picture as `background`."
-UPLOAD_GIF = f"-# To change it, run {OPEN} and attach a picture as `background` or a GIF as `animated_background`."
-ANIMATED_LOST = "Your animated background is missing, so the default one is shown."
-FONTS_LOCKED = "-# More fonts unlock on the Elite Track."
-TITLES_LOCKED = "-# Custom titles unlock on the Elite Track."
-ACCENT_LOCKED = "Unlocks on the Elite Track."
-ACCENT_PAUSED = "-# It shows while your Elite Track is active."
-PIN_NOTE = "-# It appears next to your name every time you win a minigame."
-TIMED_OUT = f"{NO} This panel closed because it wasn't used for a while. Nothing was saved. Run {OPEN} to open it again."
+UNOWNED = "*You don't own this frame, so it won't be saved.*"
+UPLOAD = f"*To change it, run {OPEN} and attach a picture as `background`.*"
+UPLOAD_GIF = f"*To change it, run {OPEN} and attach a picture as `background` or a GIF as `animated_background`.*"
+ANIMATED_LOST = "Default, your animated one is missing"
+FONTS_LOCKED = "🔒 More fonts: Elite Track"
+TITLES_LOCKED = "🔒 Custom titles: Elite Track"
+ACCENT_LOCKED = "🔒 Elite Track"
+ACCENT_PAUSED = "*It shows while your Elite Track is active.*"
+PIN_NOTE = "*It shows next to your name when you win a minigame.*"
 CLOSED = f"{NO} This panel has closed. Run {OPEN} to open it again."
 MOVED = f"This panel closed because you opened a new one with {OPEN}. Your changes moved there."
 REPLACED = (
@@ -135,6 +134,8 @@ async def process_animated_background_upload(
 
 def dim_animation(temp_path: str, output_path: str):
     """Writes the GIF at `temp_path` to `output_path` with each frame cut to the card's size and dimmed."""
+    from PIL import Image, ImageEnhance, ImageOps, ImageSequence
+
     frames, durations, disposals = [], [], []
     with Image.open(temp_path) as image:
         for frame in ImageSequence.Iterator(image):
@@ -162,6 +163,8 @@ def dim_animation(temp_path: str, output_path: str):
 
 def save_static_background(path):
     """Cuts the picture at `path` to the card's shape from its middle, saves it, then dims it."""
+    from PIL import Image, ImageEnhance
+
     image = Image.open(path)
     width, height = image.size
     shape = CARD_SIZE[0] / CARD_SIZE[1]
@@ -263,6 +266,8 @@ class CustomizePanel(panels.Panel):
         # What the panel says once it has ended, and whether the card stays under it.
         self.ending = None
         self.keep_card = False
+        # Set once the panel timed out: it stays as it was, with every control turned off.
+        self.timed_out = False
         # The columns of an upload already moved into place whose save failed, stored by the next Save.
         self.owed = {}
         # Set once this panel has closed the one before it, so that a newer panel closes them in order.
@@ -357,7 +362,16 @@ class CustomizePanel(panels.Panel):
             "accent_color_hex": self.now("accent") if self.elite else None,
             "font_name": font
             or (self.cosmetics.get("selected_font") if self.elite else None),
+            "title": self.title_text(),
         }
+
+    def title_text(self) -> str | None:
+        """Gives the words of the title chosen, or None."""
+        title = self.now("title")
+        if not title:
+            return None
+        kind, value = title
+        return value if kind == "custom" else self.owned_titles().get(value)
 
     async def card(self):
         """Draws the card again when its look changed and gives it as a file, else None."""
@@ -365,7 +379,7 @@ class CustomizePanel(panels.Panel):
         key = tuple(look.values())
         if key == self.drawn:
             return None
-        image = await createProfileCard(self.member, *SAMPLE, **look)
+        image = (await profile_card(self.member, SAMPLE, **look))[0]
         self.drawn, self.card_name = key, image.name
         return discord.File(image)
 
@@ -449,16 +463,12 @@ class CustomizePanel(panels.Panel):
         kind = self.draft.get("background", (None,))[0]
         stored = self.elite and self.cosmetics.get("selected_animated_background")
         if kind:
-            shown = (
-                f"A new {'GIF' if kind == 'animated' else 'picture'}, not saved yet."
-            )
+            shown = f"New {'GIF' if kind == 'animated' else 'picture'}, not saved yet"
         elif stored:
             found = resolve_animated_background_path(stored)
-            shown = "Your animated background." if found else ANIMATED_LOST
+            shown = "Your GIF" if found else ANIMATED_LOST
         else:
-            shown = (
-                "Your own picture." if self.has_static else "The default background."
-            )
+            shown = "Your picture" if self.has_static else "Default"
         gif = self.unlocked("selected_animated_background_unlocked")
         return f"{shown}\n{UPLOAD_GIF if gif else UPLOAD}"
 
@@ -471,9 +481,7 @@ class CustomizePanel(panels.Panel):
         return (
             name
             if "frame" in self.savable() or "frame" not in self.draft
-            else (
-                f"{name}, preview only. You don't own this frame, so it won't be saved."
-            )
+            else f"{name}, preview only\n{UNOWNED}"
         )
 
     def title_line(self) -> str:
@@ -502,7 +510,7 @@ class CustomizePanel(panels.Panel):
             kept = self.now("title") or ("", "")
             typed = kept[1][:TITLE_LIMIT] if kept[0] == "custom" else ""
             custom = self.form(
-                "Custom Title",
+                "Change Custom Title",
                 "Custom Title",
                 [panels.box("Title", typed, max_length=TITLE_LIMIT)],
                 self.set_title,
@@ -570,18 +578,21 @@ class CustomizePanel(panels.Panel):
             frame.add_item(TextDisplay(PLACEHOLDERS))
         frame.add_item(Separator())
         for name, value, button, menu in self.lines():
-            text = f"**{name}**\n{value}"
-            frame.add_item(
-                Section(text, accessory=button) if button else TextDisplay(text)
-            )
+            frame.add_item(TextDisplay(f"**{name}:** {value}"))
+            if button:
+                frame.add_item(ActionRow(button))
             if menu:
                 frame.add_item(ActionRow(menu))
-        frame.add_item(Separator())
+        frame.add_item(Separator(spacing=panels.LARGE))
         save = self.button("Save", self.save, discord.ButtonStyle.success)
         save.disabled = not (self.savable() or self.owed)
         frame.add_item(ActionRow(save, self.button("Cancel", self.cancel)))
         self.add_item(frame)
         self.measure()
+        if not self.timed_out:
+            return
+        frame.add_item(TextDisplay(EXPIRED))
+        panels.switch_off(self)
 
     async def show(self, interaction: discord.Interaction) -> None:
         """Sends the panel as a message only the member sees."""
@@ -645,9 +656,16 @@ class CustomizePanel(panels.Panel):
                 await self._edit(view=self, attachments=[])
 
     async def expire_later(self) -> None:
-        """Waits out the panel's lifetime, then removes its controls and says how to open it again."""
+        """Waits out the panel's lifetime, then turns its controls off where they are and says how to open it again."""
         await asyncio.sleep(panels.LIFETIME)
-        await self.close(TIMED_OUT)
+        if self.expired:
+            return
+        self.timed_out = True
+        self.draw()
+        self.finish()
+        if self._edit:
+            with contextlib.suppress(discord.HTTPException):
+                await self._edit(view=self)
 
     async def act(self, handler, interaction: discord.Interaction, *values) -> None:
         """Runs a press or a sent form and redraws, holding every other press until the card is drawn; a panel that ended says so."""

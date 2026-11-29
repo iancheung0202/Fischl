@@ -2,47 +2,52 @@ import time
 
 import discord
 
-from commands.Events.config import MORA_EMOTE, NO_EMOTE
 from commands.Events.games.common import (
-    TOO_FEW,
+    ENDED,
+    NOT_YOUR_TURN,
+    WON,
+    coins,
     count,
     earn,
+    fact,
+    notice,
     prize,
+    too_few,
     took_part,
     user_and_title,
 )
 
 TITLE = "Double or Keep"
-EXPIRED = f"{NO_EMOTE} This game has ended."
 
 
 def offer(reward: int, times: int) -> discord.Embed:
-    return discord.Embed(
-        title=TITLE,
-        description=f"You can either keep {MORA_EMOTE} `{reward}`, or double it and give it to the next person **({times} times remaining)**.",
-        color=0xADD8E6,
+    return notice(
+        TITLE,
+        f"Keep {coins(reward)}, or double it and pass it to another member.\n"
+        f"{fact('Doubles Left', f'`{times}`')}",
+        0xADD8E6,
     )
 
 
 class ClaimButton(discord.ui.Button):
     def __init__(self):
         super().__init__(
-            label="Claim Reward",
-            style=discord.ButtonStyle.red,
+            label="Keep Mora",
+            style=discord.ButtonStyle.green,
             custom_id="claim_reward_",
         )
 
     async def callback(self, interaction: discord.Interaction):
         view = self.view
-        if await view.refused(interaction, f"{NO_EMOTE} It's not your turn."):
+        if await view.refused(interaction):
             return
-        await view.finish(interaction, view.current_user, "has claimed the current")
+        await view.finish(interaction, view.current_user, "kept")
 
 
 class UserSelect(discord.ui.Select):
     def __init__(self, users, current_user):
         super().__init__(
-            placeholder="Select a member",
+            placeholder="Double it and pass it to a member",
             min_values=1,
             max_values=1,
             options=[
@@ -55,7 +60,7 @@ class UserSelect(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction):
         view = self.view
-        if await view.refused(interaction, "You're not allowed to make this choice."):
+        if await view.refused(interaction):
             return
         chosen = next(
             user for user in view.valid_users if user.id == int(self.values[0])
@@ -64,7 +69,7 @@ class UserSelect(discord.ui.Select):
         view.reward *= 2
         view.times_remaining -= 1
         if view.times_remaining <= 0:
-            return await view.finish(interaction, chosen, "receives the final")
+            return await view.finish(interaction, chosen, "got the last pass and won")
         embed = offer(view.reward, view.times_remaining)
         embed.set_footer(text=f"Last doubled by {view.current_user.display_name}")
         await interaction.message.delete()
@@ -111,12 +116,12 @@ class UserSelectView(discord.ui.View):
         self.add_item(UserSelect(valid_users, current_user))
         self.add_item(ClaimButton())
 
-    async def refused(self, interaction: discord.Interaction, not_yours: str) -> bool:
+    async def refused(self, interaction: discord.Interaction) -> bool:
         """Answers a press that may not go on; False for the first press of the member whose turn it is."""
         if self.done:
-            await interaction.response.send_message(EXPIRED, ephemeral=True)
+            await interaction.response.send_message(ENDED, ephemeral=True)
         elif interaction.user.id != self.current_user.id:
-            await interaction.response.send_message(not_yours, ephemeral=True)
+            await interaction.response.send_message(NOT_YOUR_TURN, ephemeral=True)
         else:
             self.done = True
             self.participant_ids.add(interaction.user.id)
@@ -129,11 +134,7 @@ class UserSelectView(discord.ui.View):
         text, earned = await earn(client, channel, winner.id, self.reward)
         name = await user_and_title(winner.id, interaction.guild.id, client.pool)
         await interaction.message.delete()
-        embed = discord.Embed(
-            title=TITLE,
-            description=f"{name} {how} reward of {MORA_EMOTE} `{text}`!",
-            color=discord.Color.green(),
-        )
+        embed = notice(TITLE, f"{name} {how} {coins(text)}!", WON)
         if self.previous_user:
             embed.set_footer(text=f"Last doubled by {self.previous_user.display_name}")
         await channel.send(embed=embed)
@@ -159,9 +160,7 @@ async def doubleOrKeep(channel, client):
     reward = await prize(client, channel, 300, 500)
     users = await recent_members(channel, 20)
     if len(users) < 2:
-        return await channel.send(
-            embed=discord.Embed(description=f"{NO_EMOTE} {TOO_FEW}")
-        )
+        return await too_few(channel)
     await channel.send(
         content=users[0].mention,
         embed=offer(reward, 5),

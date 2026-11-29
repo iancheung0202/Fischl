@@ -28,7 +28,7 @@ def details(hex_clean, data):
     match = data["name"]["exact_match_name"] and "Exact match" or "Closest named color"
     embed = discord.Embed(
         title=f"Information About {name}",
-        description=f"-# *{match}: {name}*",
+        description=f"*{match}: {name}*",
         color=discord.Color(int(hex_clean, 16)),
     )
     fields = {

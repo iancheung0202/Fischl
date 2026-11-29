@@ -111,7 +111,8 @@ async def test_add_topic_sends_the_suggestion_to_the_owner(cog, monkeypatch):
         f"Suggested by: <@{SUGGESTER}>\nTopic: new idea\n\nSimilar topics:\n1. old one"
     )
     assert isinstance(kwargs["view"], topic.TopicAcceptRejectView)
-    found.response.send_message.assert_awaited_once_with(
+    found.response.defer.assert_awaited_once_with(ephemeral=True)
+    found.followup.send.assert_awaited_once_with(
         f"{YES} Your topic suggestion was sent for review.\n\n> new idea"
     )
     assert await saved(cog.bot.pool) == [("old one", SUGGESTER), ("old two", SUGGESTER)]

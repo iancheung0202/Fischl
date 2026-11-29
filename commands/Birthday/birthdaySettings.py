@@ -12,7 +12,8 @@ from utils.replies import NO, WENT_WRONG, log, say
 # What I need in the wish channel, and on top of it when a thread is opened under each wish.
 WEBHOOK = ("view_channel", "manage_webhooks")
 THREADS = ("create_public_threads",)
-NOT_SET = "Not set, pick one before turning wishes on."
+NOT_SET = "Not set"
+PICK = "Pick a wish channel and a birthday role, then press **Turn On**."
 PICK_FIRST = (
     f"{NO} Pick a wish channel and a birthday role first, then press **Turn On**."
 )
@@ -23,16 +24,14 @@ NO_WEBHOOK = (
     f"{NO} I couldn't create a webhook in {{}}. Check that I have the **Manage"
     " Webhooks** permission there and that the channel has room for one more webhook."
 )
-LOST = (
-    f"{NO} The webhook I post the wishes with was deleted, so no wishes are sent."
-    " Press **Repair Webhook** and I'll make a new one."
-)
+LOST = f"{NO} Deleted, so no wishes are sent. Press **Repair Webhook** for a new one."
 
 
 class BirthdayPanel(panels.Panel):
     """The /birthday settings panel."""
 
     title = "Birthday Wishes"
+    emoji = "🎂"
     apology = WENT_WRONG
 
     def __init__(self, interaction: discord.Interaction):
@@ -81,25 +80,29 @@ class BirthdayPanel(panels.Panel):
                     needs=needs,
                     clearable=False,
                     types=pickers.POSTABLE,
+                    placeholder="Select the wish channel",
                 ),
             ),
             panels.Setting(
                 "Birthday Role",
                 self.role_words(role),
-                self.role_select(self.set_role, role, clearable=False),
+                self.role_select(
+                    self.set_role,
+                    role,
+                    clearable=False,
+                    placeholder="Select the birthday role",
+                ),
             ),
             panels.Setting(
                 "Thread Under Each Wish",
-                "On" if thread else "Off",
-                self.button(
-                    "Stop Threads" if thread else "Open Threads", self.flip_thread
-                ),
+                panels.state(thread),
+                self.toggle(thread, self.flip_thread, self.flip_thread, "Threads"),
             ),
         ]
         if self.lost and self.guild.get_channel(channel):
             repair = self.button("Repair Webhook", self.repair)
             rows.insert(1, panels.Setting("Webhook", LOST, repair))
-        return rows
+        return rows if self.on else rows + [panels.Note(PICK)]
 
     def channel_words(self, channel_id, needs) -> str:
         """Gives the wish channel as a mention, with what stops me from posting there."""

@@ -29,6 +29,8 @@ BOTH_ON = f"{NO} Turn on both co-op and reputation before you {{}} a reward."
 MEMBER_NEEDS = (
     f"{NO} You need the **Manage Messages** permission to set up co-op requests."
 )
+ADD_REWARD = "Select a role, then type the rep points a member needs for it."
+NEEDS_COOP = "Turn on co-op to add or remove role rewards."
 NOT_WHOLE = f"{NO} {{}} must be a whole number from 1 up."
 
 
@@ -50,15 +52,24 @@ class ReputationPanel(panels.Panel):
     """The reputation settings: the gift limit and the role rewards."""
 
     title = "Reputation"
-    intro = (
-        "Members give each other rep points with `-giverep`, see them with `-rep`"
-        " and `-toprep`, and earn roles for them."
-    )
+    emoji = "⭐"
     apology = WENT_WRONG
 
     def __init__(self, interaction):
         super().__init__(interaction)
         self.pool = interaction.client.pool
+
+    @property
+    def intro(self):
+        """Says what reputation is, naming the commands members use."""
+        give, show, top = (
+            SlashCommand(f"rep {name}") for name in ("give", "show", "top")
+        )
+        return (
+            f"Members give each other rep points with {give} or `-giverep`, see "
+            f"them with {show} and {top} or `-rep` and `-toprep`, and earn roles "
+            "for them."
+        )
 
     async def load(self):
         """Reads the gift limit, the role rewards and whether co-op is on."""
@@ -82,31 +93,23 @@ class ReputationPanel(panels.Panel):
                     self.form("Change Limit", "Gift Limit", [typed], self.set_limit),
                 )
             )
+        if self.on:
+            rows.append(panels.Heading("Role Rewards"))
         if self.on and self.coop:
-            rows.append(
-                panels.Setting(
-                    "Add Role Reward",
-                    "Select a role, then type the rep points a member needs for it.",
-                    self.reward_select(),
-                )
-            )
+            rows.append(panels.Setting("", ADD_REWARD, self.reward_select()))
         elif self.on:
-            rows.append(
-                panels.Setting(
-                    "Role Rewards",
-                    "Turn on co-op to add or remove role rewards.",
-                )
-            )
+            rows.append(panels.Note(NEEDS_COOP))
         return rows + [self.reward(*found) for found in enumerate(self.rewards, 1)]
 
     def reward(self, number, role_id):
-        """Gives the line of one role reward, with its Remove button while both systems are on."""
+        """Gives the line of one role reward, with its Remove button beside it while both systems are on."""
         gone = "" if self.guild.get_role(role_id) else ", a role that no longer exists"
         remove = functools.partial(self.remove_reward, role_id)
         return panels.Setting(
-            f"Role Reward {number}",
+            f"{number}",
             f"<@&{role_id}> at {texts.points(self.rewards[role_id])}{gone}",
             self.button("Remove Reward", remove) if self.on and self.coop else None,
+            alone=True,
         )
 
     def reward_select(self):
@@ -207,6 +210,7 @@ class CoOpPanel(panels.Panel):
     """The /co-op settings panel."""
 
     title = "Co-op"
+    emoji = "🤝"
     intro = (
         "Members press their region on a request panel, and their request is "
         "posted for that region's helpers to claim."
@@ -248,24 +252,31 @@ class CoOpPanel(panels.Panel):
                     needs=POSTING,
                     clearable=not self.on,
                     types=pickers.POSTABLE,
+                    placeholder="Select the request channel",
                 ),
-            )
+            ),
+            panels.Heading("Helper Roles"),
         ]
         rows += [self.helper(region, column) for region, column, _ in store.REGIONS]
-        return rows + [self.panels_line(), self.reputation_line()]
+        return rows + [
+            panels.Heading("More"),
+            self.panels_line(),
+            self.reputation_line(),
+        ]
 
     def helper(self, region, column):
         """Gives the line of one region's helper role."""
         role = self.now(column)
         known = role and self.guild.get_role(role)
         return panels.Setting(
-            f"{region} Helper Role",
+            region,
             f"<@&{role}>" if known else ROLE_GONE if role else "Not set",
             self.role_select(
                 functools.partial(self.choose, column),
                 role,
                 assignable=False,
                 clearable=not self.on,
+                placeholder=f"Select the {region} helper role",
             ),
         )
 
@@ -280,17 +291,17 @@ class CoOpPanel(panels.Panel):
     def reputation_line(self):
         """Gives the line saying how reputation is set, with the button to its own panel."""
         if self.most is None:
-            value = "Turned off"
+            value = panels.state(False)
         else:
             count = self.rewards
             value = (
-                f"Turned on, up to {texts.points(self.most)} at once, "
+                f"{panels.ON_DOT} On, up to {texts.points(self.most)} at once, "
                 f"{count} role reward{'' if count == 1 else 's'}"
             )
         return panels.Setting(
             "Reputation",
             value,
-            self.button("Manage Reputation", ReputationPanel.open),
+            self.opens("Manage Reputation", ReputationPanel),
         )
 
     def off_warning(self):

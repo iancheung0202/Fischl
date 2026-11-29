@@ -1,5 +1,6 @@
 """`/hug`: hugs a member with a random GIF and counts the hugs between the two."""
 
+import contextlib
 import os
 import random
 
@@ -10,9 +11,14 @@ from discord.ui import Button, View
 
 from commands.Events.config import NO_EMOTE, YES_EMOTE
 from commands.Events.quests import update_quest
+from shared.Utility.replies import switch_off
 
 GIFS = "assets/hugs"
 NO_GIFS = f"{NO_EMOTE} I couldn't find a hug GIF to send. Please try again later."
+CANT_POST = (
+    f"{NO_EMOTE} I can't send messages in this channel. Try another channel, or ask"
+    " an admin to let me post here."
+)
 COUNT = "INSERT INTO hugs (target_id, hugger_id, count) VALUES ($1, $2, 1) ON CONFLICT (target_id, hugger_id) DO UPDATE SET count = hugs.count + 1 RETURNING count"
 
 
@@ -83,11 +89,16 @@ class HugBackView(View):
         self.target = target
 
     async def on_timeout(self):
-        for item in self.children:
-            item.disabled = True
-        await self.message.edit(view=self)
+        """Leaves the button under the hug, turned off."""
+        await self.switch_off()
 
-    @discord.ui.button(label="Hug Back", style=discord.ButtonStyle.primary, emoji="❤️")
+    async def switch_off(self) -> None:
+        """Turns the button off on the hug it sits under."""
+        switch_off(self)
+        with contextlib.suppress(discord.HTTPException):
+            await self.message.edit(view=self)
+
+    @discord.ui.button(label="Hug Back", emoji="❤️", style=discord.ButtonStyle.primary)
     async def hug_back(self, interaction: discord.Interaction, button: Button):
         if interaction.user.id != self.target.id:
             await interaction.response.send_message(
@@ -96,23 +107,26 @@ class HugBackView(View):
             )
             return
 
-        count = await count_hug(
-            interaction.client.pool, self.target, self.original_hugger
-        )
+        if self.is_finished():
+            return await interaction.response.defer()
         gif = random_gif()
         if not gif:
             await interaction.response.send_message(NO_GIFS, ephemeral=True)
             return
 
-        for item in self.children:
-            item.disabled = True
-        await interaction.channel.send(
-            **announcement(self.target, self.original_hugger, count, gif)
+        self.stop()
+        await interaction.response.defer(ephemeral=True)
+        count = await count_hug(
+            interaction.client.pool, self.target, self.original_hugger
         )
-        await interaction.response.send_message(
-            content=f"{YES_EMOTE} Hug sent back.", ephemeral=True
-        )
-        await self.message.edit(view=self)
+        await self.switch_off()
+        try:
+            await interaction.channel.send(
+                **announcement(self.target, self.original_hugger, count, gif)
+            )
+        except discord.Forbidden:
+            return await interaction.followup.send(CANT_POST, ephemeral=True)
+        await interaction.followup.send(f"{YES_EMOTE} Hug sent back.", ephemeral=True)
         await count_quest(self.target, interaction)
 
 
@@ -130,20 +144,25 @@ class Hug(commands.Cog):
             )
             return
 
-        count = await count_hug(interaction.client.pool, interaction.user, user)
         gif = random_gif()
         if not gif:
             await interaction.response.send_message(NO_GIFS, ephemeral=True)
             return
+        if not interaction.app_permissions.send_messages:
+            await interaction.response.send_message(CANT_POST, ephemeral=True)
+            return
 
+        await interaction.response.defer(ephemeral=True)
+        count = await count_hug(interaction.client.pool, interaction.user, user)
         view = HugBackView(interaction.user, user)
-        await interaction.channel.send(
-            **announcement(interaction.user, user, count, gif), view=view
-        )
-        await interaction.response.send_message(
-            content=f"{YES_EMOTE} Hug sent.", ephemeral=True
-        )
-        view.message = await interaction.original_response()
+        try:
+            view.message = await interaction.channel.send(
+                **announcement(interaction.user, user, count, gif), view=view
+            )
+        except discord.Forbidden:
+            view.stop()
+            return await interaction.followup.send(CANT_POST, ephemeral=True)
+        await interaction.followup.send(f"{YES_EMOTE} Hug sent.", ephemeral=True)
         await count_quest(interaction.user, interaction)
 
 

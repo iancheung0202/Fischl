@@ -7,7 +7,7 @@ import pytest
 from commands.CoOp import coOpSettings, coOpStore, coOpSystem
 from commands.CoOp import reputationStore as store
 from commands.CoOp import reputationSystem
-from tests.pressing import BEN, control, typed, use
+from tests.pressing import AMY, BEN, control, press, typed, use
 from tests.test_coop import (  # noqa: F401
     admin,
     answering,
@@ -19,7 +19,7 @@ from tests.test_coop import (  # noqa: F401
     server,
     told,
 )
-from utils.replies import CANCELLED, NO, NOT_YOURS, YES
+from utils.replies import CANCELLED, NO, NOT_YOURS, WENT_WRONG, YES
 
 GUILD, OTHER, AUTHOR, MEMBER, ROLE = 10, 11, 50, 60, 70
 TABLES = ("reputation_servers", "reputation_roles", "reputation_points")
@@ -111,7 +111,9 @@ async def test_nothing_is_said_with_the_system_off(cog, content):
     found.reply.assert_not_awaited()
 
 
-@pytest.mark.parametrize("content", ["hello", "-", "-help", "rep"])
+@pytest.mark.parametrize(
+    "content", ["hello", "-", "-help", "rep", "-report", "-reps", "-toprepeat 3"]
+)
 async def test_other_messages_do_not_reach_the_database(content):
     bot = MagicMock()
     bot.pool = None
@@ -202,22 +204,31 @@ async def test_toprep_lists_this_server_and_skips_members_who_left(cog, pool):
 
 
 INTRO = (
-    "## Reputation\nMembers give each other rep points with `-giverep`, see them "
-    "with `-rep` and `-toprep`, and earn roles for them."
+    "Members give each other rep points with `/rep give` or "
+    "`-giverep`, see them with `/rep show` and `/rep top` or `-rep` and `-toprep`, "
+    "and earn roles for them."
 )
 ADD = [
-    "**Add Role Reward**\nSelect a role, then type the rep points a member needs "
-    "for it.",
+    "Select a role, then type the rep points a member needs " "for it.",
     "<Select a role to add>",
 ]
-NEEDS_COOP = "**Role Rewards**\nTurn on co-op to add or remove role rewards."
+NEEDS_COOP = "*Turn on co-op to add or remove role rewards.*"
+OFF, ON = f"## ⭐ Reputation\n{NO} **Off**", f"## ⭐ Reputation\n{YES} **On**"
+EMPTY = [OFF, "[Turn On]", INTRO, "Press **Turn On** to set it up."]
 BOTH = f"{NO} Turn on both co-op and reputation before you {{}} a reward."
 BAD_NUMBER = f"{NO} {{}} must be a whole number from 1 up."
 
 
+def body(panel):
+    """Gives the panel's lines above Back, which every state of it ends with."""
+    shown = look(panel)
+    assert shown[-1] == "[Back]"
+    return shown[:-1]
+
+
 def limit(most):
     """Gives the panel's lines for a gift limit."""
-    return [f"**Gift Limit**\nUp to {most} at once", "[Change Limit]"]
+    return [f"**Gift Limit:** Up to {most} at once", "[Change Limit]"]
 
 
 async def settings(pool, coop=True, guild=None, user=None):
@@ -231,7 +242,7 @@ async def settings(pool, coop=True, guild=None, user=None):
     first = it.followup.send.await_args.kwargs["view"]
     it = admin(pool, it.guild)
     await use(first, control(first, "Manage Reputation"), it)
-    return it.followup.send.await_args.kwargs["view"], it
+    return it.edit_original_response.await_args.kwargs["view"], it
 
 
 async def add(panel, it, role_id, cost):
@@ -247,20 +258,20 @@ async def add(panel, it, role_id, cost):
 
 async def test_a_new_server_turns_on_and_starts_with_the_usual_limit(pool):
     panel, it = await settings(pool, coop=False)
-    assert look(panel) == [INTRO, "**Status**\nTurned off", "[Turn On]"]
+    assert body(panel) == EMPTY
     pressed = admin(pool, it.guild)
     await use(panel, control(panel, "Turn On"), pressed)
     assert told(pressed) == [] and await store.max_rep(pool, GUILD) == 999
-    assert look(panel) == [
-        INTRO,
-        "**Status**\nTurned on",
+    assert body(panel) == [
+        ON,
         "[Turn Off]",
+        INTRO,
         *limit("999 rep points"),
         NEEDS_COOP,
     ]
     await coOpStore.enable(pool, GUILD, 20, 1, 2, 3, 4)
     await panel.refresh()
-    assert look(panel)[5:] == ADD
+    assert body(panel)[5:] == ADD
 
 
 async def test_turn_on_pressed_on_an_old_panel_keeps_the_limit_set_since(pool):
@@ -278,17 +289,17 @@ async def test_a_server_set_up_with_the_old_buttons_opens_as_it_is(pool):
     await store.add_reward(pool, GUILD, 99, -4)
     saved = [await pool.fetch(f"SELECT * FROM {table}") for table in TABLES]
     panel, _ = await settings(pool)
-    assert look(panel) == [
-        INTRO,
-        "**Status**\nTurned on",
+    assert body(panel) == [
+        ON,
         "[Turn Off]",
+        INTRO,
         *limit("1 rep point"),
         *ADD,
-        "**Role Reward 1**\n<@&99> at -4 rep points, a role that no longer exists",
+        "**1:** <@&99> at -4 rep points, a role that no longer exists",
         "[Remove Reward]",
-        "**Role Reward 2**\n<@&70> at 1 rep point",
+        "**2:** <@&70> at 1 rep point",
         "[Remove Reward]",
-        "**Role Reward 3**\n<@&71> at 30 rep points",
+        "**3:** <@&71> at 30 rep points",
         "[Remove Reward]",
     ]
     assert [await pool.fetch(f"SELECT * FROM {table}") for table in TABLES] == saved
@@ -311,7 +322,7 @@ async def test_the_limit_is_changed_in_a_form_and_read_by_giverep(cog, pool):
     assert await store.max_rep(pool, GUILD) == 5
     sent = await send_form(panel, "Change Limit", admin(pool, it.guild), " 20 ")
     assert told(sent) == [] and await store.max_rep(pool, GUILD) == 20
-    assert look(panel)[3] == "**Gift Limit**\nUp to 20 rep points at once"
+    assert body(panel)[3] == "**Gift Limit:** Up to 20 rep points at once"
 
     found = message(f"-giverep <@{MEMBER}> 21")
     await cog.on_message(found)
@@ -346,8 +357,8 @@ async def test_a_reward_is_added_by_selecting_its_role_and_given_by_giverep(cog,
     assert await store.rewards(pool, GUILD) == {}
     sent = await add(panel, it, 70, "5")
     assert told(sent) == [] and await store.rewards(pool, GUILD) == {70: 5}
-    assert look(panel)[7:] == [
-        "**Role Reward 1**\n<@&70> at 5 rep points",
+    assert body(panel)[7:] == [
+        "**1:** <@&70> at 5 rep points",
         "[Remove Reward]",
     ]
     assert selects(panel)[0].default_values == []
@@ -405,8 +416,8 @@ async def test_removing_a_reward_asks_first(pool):
         content=f"{YES} Removed the <@&70> reward.", view=None
     )
     assert await store.rewards(pool, GUILD) == {71: 9}
-    assert look(panel)[7:] == [
-        "**Role Reward 1**\n<@&71> at 9 rep points",
+    assert body(panel)[7:] == [
+        "**1:** <@&71> at 9 rep points",
         "[Remove Reward]",
     ]
 
@@ -428,9 +439,9 @@ async def test_rewards_need_co_op_on_as_before(pool):
     sent = admin(pool, it.guild)
     await typed(pressed.response.send_modal.await_args.args[0], "5").on_submit(sent)
     assert told(sent) == [BOTH.format("add")]
-    assert look(panel)[5:] == [
+    assert body(panel)[5:] == [
         NEEDS_COOP,
-        "**Role Reward 1**\n<@&70> at 1 rep point",
+        "**1:** <@&70> at 1 rep point",
     ]
     assert select not in selects(panel)
     pressed = answering(admin(pool, it.guild))
@@ -463,7 +474,7 @@ async def test_turn_off_asks_first_and_keeps_the_points(pool):
     pressed.pressed.edit_original_response.assert_awaited_once_with(
         content=f"{YES} Reputation turned off.", view=None
     )
-    assert look(panel) == [INTRO, "**Status**\nTurned off", "[Turn On]"]
+    assert body(panel) == EMPTY
     assert await store.max_rep(pool, GUILD) is None
     assert await store.rewards(pool, GUILD) == {}
     assert await store.points(pool, GUILD, MEMBER) == 3
@@ -498,16 +509,16 @@ async def test_many_rewards_are_shown_in_pages(pool):
     for role_id in range(100, 130):
         await store.add_reward(pool, GUILD, role_id, role_id)
     panel, it = await settings(pool)
-    shown = look(panel)
+    shown = body(panel)
     assert shown[3:7] == [*limit("7 rep points"), *ADD][:4]
-    assert "**Role Reward 6**" in shown[-5] and shown[-3:] == [
+    assert "**6:**" in shown[-7] and shown[-4:-1] == [
         "[Previous]",
         "[Page 1 of 4]",
         "[Next]",
     ]
     for _ in range(3):
         await use(panel, control(panel, "Next"), admin(pool, it.guild))
-    assert "**Role Reward 30**" in look(panel)[-5]
+    assert "**30:**" in body(panel)[-7]
     pressed = answering(admin(pool, it.guild))
     await use(panel, control(panel, "Remove Reward"), pressed)
     assert 122 not in await store.rewards(pool, GUILD)
@@ -581,3 +592,247 @@ async def test_reps_for_someone_not_in_the_server_are_not_saved(cog, pool):
     )
     found.channel.send.assert_not_awaited()
     assert await store.points(pool, GUILD, MEMBER) == 0
+
+
+def slash(pool, user=AUTHOR, gone=()):
+    """A slash command used by a member of the server."""
+    it = press(user)
+    it.client.pool = pool
+    it.user = member(user)
+    it.guild.id = GUILD
+    found = message("", gone=gone)
+    it.guild.fetch_member, it.members = found.guild.fetch_member, found.members
+    return it
+
+
+def said(it):
+    """Gives what a slash command answered and whether only the member sees it."""
+    call = it.followup.send.await_args or it.response.send_message.await_args
+    text = call.args[0] if call.args else call.kwargs.get("embed")
+    return text, call.kwargs.get("ephemeral", False)
+
+
+def test_slash_commands():
+    cog = reputationSystem.ReputationSystem
+    assert cog.__cog_group_name__ == "rep"
+    assert cog(MagicMock()).app_command.guild_only
+    found = {
+        command.name: (
+            command.description,
+            [
+                (option.name, option.description, option.required)
+                for option in command.parameters
+            ],
+        )
+        for command in cog.__cog_app_commands__
+    }
+    assert found == {
+        "show": (
+            "See a member's rep points",
+            [("user", "The member to look at (yourself if left empty)", False)],
+        ),
+        "give": (
+            "Give rep points to a member who helped you",
+            [
+                ("user", "The member to give rep points to", True),
+                ("amount", "The rep points to give", True),
+            ],
+        ),
+        "top": (
+            "See the members with the most rep points",
+            [("count", "How many members to list, 1 to 50 (10 if left empty)", False)],
+        ),
+    }
+    amount = cog.rep_give.parameters[1]
+    count = cog.rep_top.parameters[0]
+    assert (amount.min_value, amount.max_value) == (1, None)
+    assert (count.min_value, count.max_value, count.default) == (1, 50, 10)
+    assert [name for name, _ in cog(MagicMock()).get_listeners()] == ["on_message"]
+
+
+async def test_slash_commands_say_reputation_is_off(cog, pool):
+    off = (
+        f"{NO} Reputation isn't set up in this server yet. An admin can turn it on "
+        "with `/co-op settings`."
+    )
+    for use_it in (
+        lambda it: cog.rep_show.callback(cog, it),
+        lambda it: cog.rep_give.callback(cog, it, member(MEMBER), 1),
+        lambda it: cog.rep_top.callback(cog, it),
+    ):
+        it = slash(pool)
+        await use_it(it)
+        assert said(it) == (off, True)
+        it.response.defer.assert_awaited_once_with()
+        it.delete_original_response.assert_awaited_once_with()
+    assert await pool.fetchval("SELECT count(*) FROM reputation_points") == 0
+
+
+async def test_any_whitespace_may_follow_the_command_word(cog, pool):
+    await store.enable(pool, GUILD, 999)
+    for content in ("-rep\n@someone", "-rep\t", "-toprep\n3", "-REP\n"):
+        found = message(content)
+        await cog.on_message(found)
+        found.channel.send.assert_awaited_once()
+    found = message(f"-giverep\n<@{MEMBER}> 1")
+    await cog.on_message(found)
+    found.reply.assert_awaited_once_with(reputationSystem.USAGE)
+
+
+async def test_slash_show_says_what_rep_says(cog, pool):
+    await store.enable(pool, GUILD, 999)
+    await store.give(pool, GUILD, MEMBER, 4)
+    it = slash(pool)
+    await cog.rep_show.callback(cog, it, member(MEMBER))
+    it.response.defer.assert_awaited_once_with()
+    it.response.send_message.assert_not_awaited()
+    found = message(f"-rep <@{MEMBER}>")
+    await cog.on_message(found)
+    assert said(it) == (sent(found), False)
+    assert sent(found) == f"**user{MEMBER}** has **4 rep points**."
+    it = slash(pool)
+    await cog.rep_show.callback(cog, it)
+    assert said(it) == (f"**user{AUTHOR}** has **0 rep points**.", False)
+
+
+async def test_slash_give_does_what_giverep_does(cog, pool):
+    await store.enable(pool, GUILD, 5)
+    await store.add_reward(pool, GUILD, ROLE, 6)
+    found = message(f"-giverep <@{MEMBER}> 5")
+    await cog.on_message(found)
+    target = member(MEMBER)
+    it = slash(pool)
+    await cog.rep_give.callback(cog, it, target, 2)
+    it.response.defer.assert_awaited_once_with()
+    assert said(it) == (
+        f"{YES} Gave **2 rep points** to **user{MEMBER}**. They now have **7**.",
+        False,
+    )
+    (embed,) = it.followup.send.await_args.kwargs["embeds"]
+    assert embed.description == f"🎉 **user{MEMBER}** earned the <@&{ROLE}> role!"
+    target.add_roles.assert_awaited_once()
+    assert await store.points(pool, GUILD, MEMBER) == 7
+
+    for user, amount, why in (
+        (member(MEMBER), 6, f"{NO} You can give at most 5 rep points at once."),
+        (member(AUTHOR), 1, f"{NO} You can't give rep points to yourself."),
+        (member(MEMBER), 0, f"{NO} Give at least 1 rep point."),
+    ):
+        it = slash(pool)
+        await cog.rep_give.callback(cog, it, user, amount)
+        assert said(it) == (why, True)
+        it.delete_original_response.assert_awaited_once_with()
+    assert await store.points(pool, GUILD, MEMBER) == 7
+    assert await store.points(pool, GUILD, AUTHOR) == 0
+
+
+async def test_slash_top_shows_what_toprep_shows(cog, pool):
+    await store.enable(pool, GUILD, 999)
+    it = slash(pool)
+    await cog.rep_top.callback(cog, it)
+    assert said(it) == ("Nobody in this server has rep points yet.", False)
+    for user_id, amount in ((1, 5), (2, 9), (3, 7), (4, 1)):
+        await store.give(pool, GUILD, user_id, amount)
+    it = slash(pool, gone={3})
+    await cog.rep_top.callback(cog, it, 3)
+    it.response.defer.assert_awaited_once_with()
+    found = message("-toprep 3", gone={3})
+    await cog.on_message(found)
+    embed = it.followup.send.await_args.kwargs["embed"]
+    assert embed.to_dict() == found.channel.send.await_args.kwargs["embed"].to_dict()
+    assert embed.title == "Reputation Leaderboard - Top 3"
+    assert embed.description == "1. **user2** - **9**\n2. **user1** - **5**\n"
+    it = slash(pool, gone={1, 2, 3, 4})
+    await cog.rep_top.callback(cog, it)
+    assert said(it) == ("Nobody in this server has rep points yet.", False)
+
+
+async def test_slash_errors_are_put_in_plain_words(cog, pool, caplog):
+    it = slash(pool)
+    it.command.qualified_name = "rep give"
+    error = discord.app_commands.TransformerError(
+        "5", discord.AppCommandOptionType.user, MagicMock()
+    )
+    await cog.cog_app_command_error(it, error)
+    assert said(it) == (f"{NO} I can't find that member in this server.", True)
+    it = slash(pool)
+    it.command.qualified_name = "rep give"
+    await cog.cog_app_command_error(it, RuntimeError("secret"))
+    assert said(it) == (WENT_WRONG, True) and "/rep give failed" in caplog.text
+
+
+async def test_two_gifts_at_once_give_the_role_once(cog, pool):
+    await store.enable(pool, GUILD, 5)
+    await store.add_reward(pool, GUILD, ROLE, 6)
+    target = member(MEMBER)
+    uses = [slash(pool, user) for user in (AMY, BEN, AUTHOR)]
+    await asyncio.gather(*(cog.rep_give.callback(cog, it, target, 5) for it in uses))
+    assert await store.points(pool, GUILD, MEMBER) == 15
+    target.add_roles.assert_awaited_once()
+    earned = [len(it.followup.send.await_args.kwargs["embeds"]) for it in uses]
+    assert sorted(earned) == [0, 0, 1]
+
+
+async def test_a_role_i_cannot_give_does_not_lose_the_gift(cog, pool):
+    await store.enable(pool, GUILD, 5)
+    await store.add_reward(pool, GUILD, ROLE, 1)
+    found = message(f"-giverep <@{MEMBER}> 1")
+    target = await found.guild.fetch_member(MEMBER)
+    target.add_roles.side_effect = discord.Forbidden(MagicMock(status=403), "no")
+    await cog.on_message(found)
+    assert sent(found).endswith("They now have **1**.")
+    assert found.channel.send.await_args.kwargs["embeds"] == []
+
+
+async def test_more_rep_points_than_fit_are_refused(cog, pool):
+    await store.enable(pool, GUILD, 2**63 - 1)
+    await store.give(pool, GUILD, MEMBER, 2**62)
+    it = slash(pool)
+    await cog.rep_give.callback(cog, it, member(MEMBER), 2**62)
+    assert said(it) == (
+        f"{NO} **user{MEMBER}** can't hold that many rep points.",
+        False,
+    )
+    assert await store.points(pool, GUILD, MEMBER) == 2**62
+
+
+async def test_what_reputation_sends_fits_discord_with_the_longest_real_data(pool):
+    await store.create(pool)
+    await store.enable(pool, GUILD, 2**63 - 1)
+    for user_id in range(1, 61):
+        await store.give(pool, GUILD, user_id, 2**62)
+    guild = MagicMock(id=GUILD)
+
+    async def fetch_member(user_id):
+        found = member(user_id)
+        found.name = "W" * 32
+        return found
+
+    guild.fetch_member = fetch_member
+    embed = await reputationSystem.board(pool, guild, 50)
+    assert embed.description.count("\n") == 50
+    assert len(embed.description) <= 4096 and len(embed) <= 6000
+
+    for role_id in range(1, 31):
+        await store.add_reward(pool, GUILD, role_id, 1)
+    target = member(100)
+    target.name = "W" * 32
+    text, embeds = await reputationSystem.gift(pool, GUILD, target, 2**62)
+    assert len(text) <= 2000 and len(embeds) == 10
+    assert sum(len(embed) for embed in embeds) <= 6000
+    assert target.add_roles.await_count == 30
+
+    panel, it = await settings(pool, guild=server(roles=range(1, 31)))
+    for page in range(panel.pages):
+        panel.page = page
+        panel.draw()
+        panel.measure()
+        parts = panel.to_components()
+        count = len(list(panel.walk_children()))
+        text = sum(
+            len(one.content) for one in panel.walk_children() if hasattr(one, "content")
+        )
+        assert count <= 40 and text <= 4000 and parts
+        for select in selects(panel):
+            assert len(getattr(select, "options", [])) <= 25
+    assert panel.pages > 1

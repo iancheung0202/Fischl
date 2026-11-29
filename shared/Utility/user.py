@@ -4,6 +4,8 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from .replies import NO
+
 FIELD_LIMIT = 1024
 
 
@@ -41,6 +43,10 @@ class User(commands.Cog):
     ) -> None:
         """Shows a member's details, the caller's own by default."""
         user = user or interaction.user
+        if interaction.guild is None:
+            return await interaction.response.send_message(
+                f"{NO} This only works in a server. Use it there.", ephemeral=True
+            )
         embed = discord.Embed(
             colour=user.top_role.colour.value,
             timestamp=datetime.datetime.now(datetime.timezone.utc),

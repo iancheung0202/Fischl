@@ -54,6 +54,9 @@ MENU, BOX = 25, 4000
 LARGEST = 2_147_483_647
 # How many boosted roles the Sigils section lists; each of the others shows once it is selected.
 LISTED = 5
+EVERYWHERE = "These settings apply to every channel of the server."
+CAP_EVERYWHERE = "The daily cap applies to every channel of the server."
+NO_BOOSTS = "No role has a boost in this channel."
 # Where an interaction carries the channel, section and role a panel is opened on.
 AT = "minigame_settings"
 # A channel's first row starts with games off; the column's own default would turn them on with chests or Sigils.
@@ -65,10 +68,11 @@ NEW_ROW = (
 
 @dataclasses.dataclass
 class Section:
-    """One part of the panel: the column that turns it on, its title, what it does and what turning it off means."""
+    """One page of the panel: the column that turns it on, its title, its emoji, what it does and what turning it off means."""
 
     column: str
     title: str
+    emoji: str
     intro: str
     off: str
 
@@ -77,15 +81,16 @@ SECTIONS = {
     "minigames": Section(
         "minigames_enabled",
         "Minigames",
-        "Games start in {channel} as members chat, and the winners earn Mora.",
+        "🎮",
+        "Games start in this channel as members chat, and the winners earn Mora.",
         "Turn off minigames in {channel}? No more games start there. Nothing is"
         " deleted, and the selected games, the spawn rate and the multiplier are kept.",
     ),
     "chests": Section(
         "chests_enabled",
         "Chests",
-        "A member who chats in {channel} earns a chest of Mora once a day. Everything"
-        " below Status applies to the whole server.",
+        "🎁",
+        "A member who chats in this channel earns a chest of Mora once a day.",
         "Turn off chests in {channel}? Messages there no longer count toward a"
         " member's daily chest. Nothing is deleted, and the server's chest settings"
         " are kept.",
@@ -93,7 +98,8 @@ SECTIONS = {
     "sigils": Section(
         "chat_enabled",
         SIGIL_CURRENCY_NAME,
-        f"Members earn {SIGIL_CURRENCY_NAME} for chatting in {{channel}}, up to a"
+        SIGIL_EMOTE,
+        f"Members earn {SIGIL_CURRENCY_NAME} for chatting in this channel, up to a"
         " daily cap.",
         f"Turn off {SIGIL_CURRENCY_NAME} in {{channel}}? Members no longer earn"
         f" {SIGIL_CURRENCY_NAME} for chatting there. Nothing is deleted, and the"
@@ -223,14 +229,39 @@ def decimals(values) -> str:
     return ", ".join(f"{float(value):.2f}" for value in values or [])
 
 
+def spaced(values) -> str:
+    """Writes a saved list of emotes side by side."""
+    return " ".join(f"{value}" for value in values or [])
+
+
+def pictures(values) -> str:
+    """Writes saved image links as numbered links, or as their count when they are too long to list."""
+    values = list(values or [])
+    links = ", ".join(f"[{at}]({link})" for at, link in enumerate(values, 1))
+    return links if len(links) <= panels.VALUE_LIMIT else f"{len(values):,} pictures"
+
+
+def chips(values) -> str:
+    """Writes a saved list of numbers as one small box each, with thousands apart."""
+    return " ".join(
+        f"`{value:,}`" if isinstance(value, int) else f"`{value}`"
+        for value in values or []
+    )
+
+
+def chance_chips(values) -> str:
+    """Writes saved chances as one small box each, the way they are typed."""
+    return " ".join(f"`{float(value):.2f}`" for value in values or [])
+
+
 def spread(values, unit: str) -> str:
     """Writes a saved range as "4 to 6 messages", or "5 messages" for one number."""
     values = list(values or [])
     if not values:
         return "Not set"
     if len(values) == 1 or values[0] == values[-1]:
-        return f"{values[0]:,} {unit}"
-    return f"{values[0]:,} to {values[-1]:,} {unit}"
+        return f"{values[0]:,} {unit}".strip()
+    return f"{values[0]:,} to {values[-1]:,} {unit}".strip()
 
 
 def boost_words(saved, short: bool = False) -> str:
@@ -270,7 +301,8 @@ class MinigamePanel(panels.Panel):
         self.client = interaction.client
         self.channel_id = at.get("channel") or interaction.channel_id
         self.place = f"<#{self.channel_id}>"
-        self.tab = at.get("tab", "minigames")
+        self.scope = f"in {self.place}"
+        self.section = at.get("tab", "minigames")
         # The role whose Sigil boost is shown; None shows the section.
         self.role = at.get("role")
 
@@ -280,11 +312,10 @@ class MinigamePanel(panels.Panel):
         self.saved = await get_channel_settings(pool, self.channel_id)
         self.server = await get_guild_settings(pool, self.guild.id)
         self.boosts = await parse_boosted_roles(self.saved.get("chat_boosted_roles"))
-        section = SECTIONS[self.tab]
+        section = SECTIONS[self.section]
         self.on = bool(self.saved.get(section.column))
         self.status = not self.role
-        self.title = section.title
-        self.intro = section.intro.format(channel=self.place)
+        self.title, self.emoji, self.intro = section.title, section.emoji, section.intro
         if self.role:
             self.title = f"{SIGIL_CURRENCY_NAME[:-1]} Boost"
             self.intro = (
@@ -297,44 +328,46 @@ class MinigamePanel(panels.Panel):
         if interaction:
             interaction.extras[AT] = {
                 "channel": self.channel_id,
-                "tab": self.tab,
+                "tab": self.section,
                 "role": self.role,
             }
         await super().refresh(interaction)
 
     def settings(self):
-        """Lists one role's boost, or the settings of the section shown and the way to the other two."""
+        """Lists one role's boost, or the settings of the page shown."""
         if self.role:
             return self.role_settings()
-        shown = {
+        return {
             "minigames": self.game_settings,
             "chests": self.chest_settings,
             "sigils": self.sigil_settings,
-        }[self.tab]()
-        return shown + [self.other(tab) for tab in SECTIONS if tab != self.tab]
+        }[self.section]()
 
-    def other(self, tab):
-        """Gives the line that says whether another section is on and shows it."""
-        section = SECTIONS[tab]
-        state = "on" if self.saved.get(section.column) else "off"
-        return panels.Setting(
-            section.title,
-            f"Turned {state} in this channel.",
-            self.button(f"Show {section.title}", functools.partial(self.show, tab)),
-        )
+    def tabs(self):
+        """Gives the way back from a role's boost, or the three pages, each with a dot for on or off in this channel."""
+        if self.role:
+            return [self.back(self.close_role)]
+        return [
+            self.tab(
+                section.title,
+                functools.partial(self.show, key),
+                key == self.section,
+                panels.ON_DOT if self.saved.get(section.column) else panels.OFF_DOT,
+            )
+            for key, section in SECTIONS.items()
+        ]
 
     async def show(self, tab, interaction):
-        """Shows another section."""
-        self.tab, self.role, self.page = tab, None, 0
+        """Shows another page."""
+        self.section, self.role, self.page = tab, None, 0
 
-    def typed(self, name, value, hint, label, boxes, save, read):
-        """Gives the line of a setting that is typed into a form."""
+    def typed(self, name, value, hint, label, boxes, save, read, title=None):
+        """Gives the line of a setting that is typed into a form, which explains it."""
         handler = functools.partial(self.set_typed, save, read)
-        return panels.Setting(
-            name, f"{value}\n-# {hint}", self.form(label, name, boxes, handler)
-        )
+        form = self.form(label, title or name, boxes, handler, hint=hint)
+        return panels.Setting(name, value, form)
 
-    def range_line(self, name, key, fallback, unit, hint, label, save):
+    def range_line(self, name, key, fallback, unit, hint, label, save, emote=""):
         """Gives the line of a lowest and a highest number, or of one number."""
         values = list(self.source(save).get(key) or fallback)
         boxes = [
@@ -345,9 +378,8 @@ class MinigamePanel(panels.Panel):
                 required=False,
             ),
         ]
-        return self.typed(
-            name, spread(values, unit), hint, label, boxes, save, column(key, span)
-        )
+        value = f"{emote} {spread(values, unit)}".strip()
+        return self.typed(name, value, hint, label, boxes, save, column(key, span))
 
     def source(self, save) -> dict:
         """Gives what is saved now where `save` writes: the server's settings or the channel's."""
@@ -360,11 +392,12 @@ class MinigamePanel(panels.Panel):
         rate = self.saved.get("minigames_frequency", 50)
         named = f"{FREQUENCIES[rate]}, about" if rate in FREQUENCIES else "About"
         times = float(self.saved.get("mora_multiplier", 1.0))
-        rows = [
+        on = set(self.saved.get("minigames_list") or [])
+        count = sum(letter in on for letter in LETTER_LIST)
+        return [
             panels.Setting(
                 "Spawn Rate",
-                (f"{named} 1 in {rate:,} messages" if rate else "Never")
-                + "\n-# How often a game starts while members chat.",
+                f"{named} 1 in {rate:,} messages" if rate else "Never",
                 self.choice(
                     self.set_rate,
                     {
@@ -384,15 +417,18 @@ class MinigamePanel(panels.Panel):
                 self.save_channel,
                 column("mora_multiplier", multiplier),
             ),
+            panels.Setting(
+                "Games",
+                f"{count} of {len(LETTER_LIST)} selected",
+                [self.game_menu(part, on) for part in GAMES],
+            ),
         ]
-        return rows + [self.game_line(part) for part in GAMES]
 
-    def game_line(self, part):
+    def game_menu(self, part, on):
         """Gives the menu of one part of the games, with the ones that are on selected."""
-        on = set(self.saved.get("minigames_list") or [])
         first = sum(len(one) for one in GAMES[: GAMES.index(part)]) + 1
         menu = discord.ui.Select(
-            placeholder="Select games",
+            placeholder=f"Select games {first} to {first + len(part) - 1}",
             min_values=0,
             max_values=len(part),
             options=[
@@ -407,13 +443,7 @@ class MinigamePanel(panels.Panel):
             await self.act(handler, interaction, menu.values)
 
         menu.callback = chosen
-        count = sum(letter in on for letter in letters)
-        return panels.Setting(
-            f"Games {first} to {first + len(part) - 1}",
-            f"{count} of {len(part)} selected\n-# Only the selected games start in"
-            " this channel.",
-            menu,
-        )
+        return menu
 
     async def set_rate(self, interaction, value):
         """Saves how many messages apart games start."""
@@ -432,12 +462,12 @@ class MinigamePanel(panels.Panel):
     # Chests
 
     def chest_settings(self):
-        """Lists what earns a chest, how it upgrades, the streak bonus and the five lists of the tiers."""
+        """Lists what earns a chest, how it upgrades and the streak bonus, then the five lists of the tiers."""
         server, save = self.server, self.save_server
         tries = server.get("chests_base_upgrade_chances", MORA_CHEST_UPGRADE_TIMES)
         daily = server.get("chests_streak_bonus", MORA_CHEST_STREAK_BONUS)
         most = server.get("chests_max_streak_bonus", MORA_CHEST_MAX_STREAK_BONUS)
-        rows = [
+        return [
             self.range_line(
                 "Messages for a Chest",
                 "chests_spawn_req",
@@ -461,7 +491,7 @@ class MinigamePanel(panels.Panel):
             ),
             self.typed(
                 "Streak Bonus",
-                f"{MORA_EMOTE} +{daily:,} for each day of a streak, up to {most:,}",
+                f"{MORA_EMOTE} +{daily:,} a day, up to {most:,}",
                 "Added to the chest of a member who claims one every day.",
                 "Change Bonus",
                 [
@@ -471,37 +501,42 @@ class MinigamePanel(panels.Panel):
                 save,
                 streak,
             ),
+            panels.Note(EVERYWHERE),
+            panels.Heading("Chest Tiers"),
+            *(self.tier_line(*tier) for tier in TIERS),
         ]
-        return rows + [self.tier_line(*tier) for tier in TIERS]
 
-    def tier_line(self, name, key, fallback, shown, hint, label, box, read, long):
+    def tier_line(
+        self, name, key, fallback, shown, typed, hint, label, box, read, long
+    ):
         """Gives the line of one comma-separated list of the chest tiers."""
         values = self.server.get(key, fallback)
-        typed = panels.box(box, filled(shown(values)), long=long)
         return self.typed(
-            name,
+            name.removeprefix("Tier "),
             shown(values) or "None",
             hint,
             label,
-            [typed],
+            [panels.box(box, filled(typed(values)), long=long)],
             self.save_server,
             column(key, read),
+            title=name,
         )
 
     # Sigils
 
     def sigil_settings(self):
-        """Lists what a payout is, how many messages earn one, the server's daily cap and the boosted roles."""
+        """Lists what a payout is, how many messages earn one and the server's daily cap, then the boosted roles."""
         cap = self.server.get("chat_max_cap", DEFAULT_CHAT_MAX_CAP)
         return [
             self.range_line(
                 f"{SIGIL_CURRENCY_NAME} per Payout",
                 "chat_range",
                 DEFAULT_CHAT_RANGE,
-                f"{SIGIL_EMOTE} {SIGIL_CURRENCY_NAME}",
+                "",
                 "What a member earns each time they have chatted enough in this channel.",
                 f"Change {SIGIL_CURRENCY_NAME}",
                 self.save_channel,
+                SIGIL_EMOTE,
             ),
             self.range_line(
                 "Messages per Payout",
@@ -514,7 +549,7 @@ class MinigamePanel(panels.Panel):
             ),
             self.typed(
                 "Daily Cap",
-                f"{SIGIL_EMOTE} {cap:,} {SIGIL_CURRENCY_NAME}",
+                f"{SIGIL_EMOTE} {cap:,}",
                 "The most a member earns in a day. It applies to the whole server.",
                 "Change Cap",
                 [panels.box("Daily Cap", f"{cap}")],
@@ -524,8 +559,10 @@ class MinigamePanel(panels.Panel):
                     functools.partial(whole, what="The daily cap", least=1),
                 ),
             ),
+            panels.Note(CAP_EVERYWHERE),
+            panels.Heading("Boosted Roles"),
             panels.Setting(
-                "Boosted Roles",
+                "",
                 self.boost_list(),
                 self.role_select(
                     self.open_role,
@@ -543,11 +580,11 @@ class MinigamePanel(panels.Panel):
         ]
         more = len(self.boosts) - len(lines)
         if more > 0:
-            lines.append(f"And {more:,} more.")
-        return "\n".join(lines or ["None"])
+            lines.append(f"*And {more:,} more.*")
+        return "\n".join(lines or [NO_BOOSTS])
 
     def role_settings(self):
-        """Lists the opened role's boost, the way to delete it and the way back."""
+        """Lists the opened role's boost, with the way to change it and, when it has one, to delete it."""
         saved = next((one for role, one in self.boosts if role == self.role), None)
         added = saved[1:] if saved and f"{saved}".startswith("+") else ""
         raised = f"{saved}" if saved and not added else ""
@@ -555,37 +592,23 @@ class MinigamePanel(panels.Panel):
             panels.box("Add to the Daily Cap", filled(added), required=False),
             panels.box("Or Raise the Daily Cap To", filled(raised), required=False),
         ]
-        rows = [
-            self.typed(
-                "Boost",
-                boost_words(saved).capitalize() if saved else "No boost",
-                "A boost adds to the server's daily cap, or raises it to a number.",
-                "Change Boost",
-                boxes,
-                functools.partial(self.save_boost, self.role),
-                boost,
-            )
-        ]
+        line = self.typed(
+            "Boost",
+            boost_words(saved).capitalize() if saved else "No boost",
+            "A boost adds to the server's daily cap, or raises it to a number.",
+            "Change Boost",
+            boxes,
+            functools.partial(self.save_boost, self.role),
+            boost,
+        )
         if saved:
-            rows.append(
-                panels.Setting(
-                    "Remove Boost",
-                    "Deletes this role's boost in this channel.",
-                    self.button(
-                        "Remove Boost",
-                        functools.partial(self.remove_boost, self.role),
-                        discord.ButtonStyle.danger,
-                    ),
-                )
+            remove = self.button(
+                "Remove Boost",
+                functools.partial(self.remove_boost, self.role),
+                discord.ButtonStyle.danger,
             )
-        back = self.button(f"Show {SIGIL_CURRENCY_NAME}", self.close_role)
-        return rows + [
-            panels.Setting(
-                f"All {SIGIL_CURRENCY_NAME[:-1]} Settings",
-                f"Go back to the {SIGIL_CURRENCY_NAME[:-1]} settings of this channel.",
-                back,
-            )
-        ]
+            line.control = [line.control, remove]
+        return [line]
 
     async def open_role(self, interaction, role):
         """Shows the boost of the selected role."""
@@ -659,12 +682,12 @@ class MinigamePanel(panels.Panel):
 
     def off_warning(self):
         """Says what turning the section off stops, and that nothing is deleted."""
-        return SECTIONS[self.tab].off.format(channel=self.place)
+        return SECTIONS[self.section].off.format(channel=self.place)
 
     async def turn_on(self, interaction):
         """Turns the section on in the channel; minigames start with every game when none was selected."""
-        changes = {SECTIONS[self.tab].column: True}
-        if self.tab == "minigames":
+        changes = {SECTIONS[self.section].column: True}
+        if self.section == "minigames":
             saved = await get_channel_settings(self.client.pool, self.channel_id)
             if not saved.get("minigames_list"):
                 changes["minigames_list"] = list(LETTER_LIST)
@@ -672,15 +695,16 @@ class MinigamePanel(panels.Panel):
 
     async def turn_off(self, interaction):
         """Turns the section off in the channel and keeps its settings."""
-        await self.save_channel(**{SECTIONS[self.tab].column: False})
+        await self.save_channel(**{SECTIONS[self.section].column: False})
 
 
-# The five lists of the chest tiers: name, column, default, how it is shown, hint, button, box, reader, long box.
+# The five lists of the chest tiers: name, column, default, how it is shown, how it is typed, hint, button, box, reader, long box.
 TIERS = [
     (
         "Tier Names",
         "chests_tier_names",
         MORA_CHEST_TIERS,
+        joined,
         joined,
         "The tiers a chest goes through, from the first to the best.",
         "Change Names",
@@ -692,6 +716,7 @@ TIERS = [
         "Tier Rewards",
         "chests_tier_rewards",
         MORA_CHEST_REWARDS,
+        chips,
         joined,
         "The Mora in a chest of each tier, in the order of the names.",
         "Change Rewards",
@@ -703,6 +728,7 @@ TIERS = [
         "Tier Upgrade Chances",
         "chests_upgrade_chances",
         MORA_CHEST_UPGRADE_CHANCES,
+        chance_chips,
         decimals,
         "The chance, from 0 to 1, that a chest of each tier upgrades to the next.",
         "Change Chances",
@@ -714,6 +740,7 @@ TIERS = [
         "Tier Emotes",
         "chests_emotes",
         GUILD_SETTINGS_FALLBACK["chests_emotes"],
+        spaced,
         joined,
         "The emote shown for each tier.",
         "Change Emotes",
@@ -725,6 +752,7 @@ TIERS = [
         "Tier Icons",
         "chests_icons",
         GUILD_SETTINGS_FALLBACK["chests_icons"],
+        pictures,
         joined,
         "The picture shown on a chest of each tier.",
         "Change Icons",

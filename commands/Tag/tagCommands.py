@@ -26,14 +26,15 @@ PLACEHOLDERS = {
     "{tag}": "is the tag the member wears",
 }
 NOT_SET = "Not set"
-NEEDED = "Not set. Roles are given once the tag, the role and the log channel are set."
+NEEDED = "Roles are given once the tag, the role and the log channel are set."
 ROLE_GONE = "A role that was deleted. Pick another one."
 CHANNEL_GONE = "A channel that was deleted. Pick another one."
 NO_TAG = (
     f"{NO} {{}} isn't wearing a server tag. Choose a member who wears the tag you want."
 )
-NOT_SENT = "Not sent. Pick a thank-you channel or send it by DM."
-SENT = "Sent {} when a member starts wearing the tag, at most once a day per member."
+NOT_SENT = "Pick a thank-you channel or send it by DM."
+SENT = "Sent when a member starts wearing the tag, at most once a day per member."
+KEPT = "Kept while tag roles are turned off."
 DELETES = (
     "This deletes the tag, role and log channel settings and the thank-you "
     "message. Members keep the roles they already have."
@@ -47,7 +48,7 @@ NEEDS_A_PLACE = (
     f"{NO} The thank-you needs somewhere to go. Pick a channel or send it by DM."
 )
 TURNED_ON_MEANWHILE = (
-    f"{NO} Tag roles were turned on in the meantime, so nothing was deleted. Open the"
+    f"{NO} Tag roles were turned on in the meantime, so nothing was removed. Open the"
     " settings again to turn them off."
 )
 WRITTEN = ("content", "title", "description", "image")
@@ -57,6 +58,7 @@ class TagPanel(panels.Panel):
     """The /tag settings panel."""
 
     title = "Tag Roles"
+    emoji = "🏷️"
     intro = (
         "Members who wear the server tag get a role, and lose it when they stop"
         " wearing the tag."
@@ -96,27 +98,23 @@ class TagPanel(panels.Panel):
         return self.rows(tag, role, log, by_dm, channel, place) + self.kept()
 
     def kept(self) -> list:
-        """Gives the line that deletes what is saved while turned off, as /tag disable did."""
+        """Gives the group that deletes what is saved while turned off, as /tag disable did."""
         if self.on or not (any(self.roles.values()) or self.thanks):
             return []
-        delete = self.button(
-            "Delete Settings", self.delete_saved, discord.ButtonStyle.danger
-        )
-        return [
-            panels.Setting(
-                "Saved Settings", "Kept while tag roles are turned off.", delete
-            )
-        ]
+        delete = self.button("Remove Settings", self.delete_saved)
+        return [panels.Heading("Saved Settings"), panels.Setting("", KEPT, delete)]
 
     def rows(self, tag, role, log, by_dm, channel, place) -> list:
-        """Gives the lines of the tag, the role, the log channel and the thank-you."""
+        """Gives the lines of the tag, the role and the log channel, then the group of the thank-you."""
         thanks = self.thanks
+        sent = by_dm or channel
+        missing = self.on and None in (tag, role, log)
         return [
             panels.Setting("Tag", self.tag_words(tag), self.member_select()),
             panels.Setting(
                 "Role",
                 self.words(role, "<@&{}>", self.guild.get_role, ROLE_GONE),
-                self.role_select(self.set_role, role),
+                self.role_select(self.set_role, role, placeholder="Select the role"),
             ),
             panels.Setting(
                 "Log Channel",
@@ -129,9 +127,11 @@ class TagPanel(panels.Panel):
                     placeholder="Select a log channel",
                 ),
             ),
-            panels.Setting("Thank-You", self.thanks_words(by_dm, channel), place),
+            *([panels.Note(NEEDED)] if missing else []),
+            panels.Heading("Thank-You"),
+            panels.Setting("Sent", self.thanks_words(by_dm, channel), place),
             panels.Setting(
-                "Thank-You Channel",
+                "Channel",
                 self.thanks_channel_words(by_dm, channel),
                 self.channel_select(
                     self.set_thanks_channel,
@@ -142,20 +142,17 @@ class TagPanel(panels.Panel):
                 ),
             ),
             panels.Setting(
-                "Thank-You Message",
+                "Message",
                 self.message_words(),
                 self.button("Edit Message", self.edit_message, disabled=not thanks),
             ),
+            panels.Note(SENT if sent else NOT_SENT),
         ]
-
-    def unset(self) -> str:
-        """Says a needed setting is not set, and while turned on that nothing runs without it."""
-        return NEEDED if self.on else NOT_SET
 
     def tag_words(self, tag_server) -> str:
         """Says whose tag earns the role, with its letters when it was picked in this panel."""
         if tag_server is None:
-            return self.unset()
+            return NOT_SET
         other = self.client.get_guild(tag_server)
         if tag_server == self.guild.id:
             whose = "this server's tag"
@@ -169,14 +166,14 @@ class TagPanel(panels.Panel):
     def words(self, saved, mention: str, find, gone: str) -> str:
         """Gives a needed role or channel as a mention, or says it is not set or was deleted."""
         if saved is None:
-            return self.unset()
+            return NOT_SET
         return mention.format(saved) if find(saved) else gone
 
     def thanks_words(self, by_dm: bool, channel) -> str:
         """Says where the thank-you goes."""
         if by_dm:
-            return SENT.format("by DM")
-        return SENT.format(f"in <#{channel}>") if channel else NOT_SENT
+            return "By DM"
+        return f"In <#{channel}>" if channel else "Not sent"
 
     def thanks_channel_words(self, by_dm: bool, channel) -> str:
         """Gives the thank-you channel, and says when it is not used."""
@@ -189,11 +186,9 @@ class TagPanel(panels.Panel):
 
     def message_words(self) -> str:
         """Says whether a thank-you message is written."""
-        if not self.thanks:
-            return "Choose where the thank-you goes first."
-        if any(self.thanks[part] for part in WRITTEN):
-            return "Opens with a preview."
-        return "Not written yet."
+        if self.thanks and any(self.thanks[part] for part in WRITTEN):
+            return "Written"
+        return "Not written yet"
 
     def member_select(self) -> UserSelect:
         """Gives the select of a member whose tag is the one that earns the role."""
@@ -220,8 +215,8 @@ class TagPanel(panels.Panel):
 
     async def delete_saved(self, interaction):
         """Asks first, then forgets the settings of a server that is turned off."""
-        question = f"Delete the saved tag role settings? {DELETES}"
-        press = await self.ask(interaction, question, "Delete")
+        question = f"Remove the saved tag role settings? {DELETES}"
+        press = await self.ask(interaction, question, "Remove Settings")
         if press is None:
             return
         await press.response.defer()
@@ -230,7 +225,7 @@ class TagPanel(panels.Panel):
                 done = TURNED_ON_MEANWHILE
             else:
                 await store.disable(self.pool, self.guild.id)
-                done = f"{YES} The saved tag role settings were deleted."
+                done = f"{YES} The saved tag role settings were removed."
         except Exception:
             logger.exception("Tag settings could not be deleted")
             done = WENT_WRONG

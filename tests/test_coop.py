@@ -1,4 +1,6 @@
+import asyncio
 import datetime
+import inspect
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -7,18 +9,20 @@ import pytest
 from discord.ext import commands
 from discord.ui import Button, TextDisplay
 
-from commands.CoOp import coOpCelestial, coOpSettings
+from commands.CoOp import coOpSettings
 from commands.CoOp import coOpStore as store
-from commands.CoOp import coOpSystem, coOpTexts, coOpWuwaJinhsi, reputationStore
+from commands.CoOp import coOpSystem, coOpTexts, reputationStore
 from commands.Help import help as help_page
 from shared.Utility import designer, panels
+from tests import wire as wires
 from tests.pressing import AMY, BEN, control
 from tests.pressing import press as pressing
 from tests.pressing import typed, use
 from utils import replies
 from utils.replies import CANCELLED, NO, NOT_YOURS, YES
 
-GUILD, CHANNEL, OTHER_CHANNEL, MEMBER = 10, 20, 21, 50
+GUILD, CHANNEL, OTHER_CHANNEL, MEMBER, REQUESTER = 10, 20, 21, 50, 99
+CLAIM_CLOSE, CLOSE_COPY = ("accepthelp", "closehelp"), ("closehelp", "copyrawuid")
 NA, EU, ASIA, SAR = 1, 2, 3, 4
 LIYUE, CARRY = 1073116154798809098, 1145946099270549535
 
@@ -39,12 +43,15 @@ def role(role_id):
     return found
 
 
-def interaction(pool, guild=GUILD, roles=()):
+def interaction(pool, guild=GUILD, roles=(), user=MEMBER, client=None):
+    """A press or a sent form by a member; `response.is_done()` turns true once it is answered."""
     found = MagicMock()
+    if client is not None:
+        found.client = client
     found.client.pool = pool
-    found.user.id = MEMBER
+    found.user.id = user
     found.user.name = "fischl"
-    found.user.mention = f"<@{MEMBER}>"
+    found.user.mention = f"<@{user}>"
     found.user.roles = [role(role_id) for role_id in roles]
     found.guild.id = guild
     found.guild.name = "Teyvat"
@@ -53,16 +60,23 @@ def interaction(pool, guild=GUILD, roles=()):
     found.channel.id = CHANNEL
     found.channel.send = AsyncMock()
     found.channel.fetch_message = AsyncMock()
-    found.response.send_message = AsyncMock()
-    found.response.send_modal = AsyncMock()
-    found.response.edit_message = AsyncMock()
-    found.response.is_done = MagicMock(return_value=False)
+    answered = []
+    found.response.is_done = MagicMock(side_effect=lambda: bool(answered))
+    for name in ("defer", "send_message", "send_modal", "edit_message"):
+        done = AsyncMock(side_effect=lambda *_, **__: answered.append(True))
+        setattr(found.response, name, done)
+    found.followup.send = AsyncMock()
+    found.edit_original_response = AsyncMock()
+    found.original_response = AsyncMock()
     found.message.edit = AsyncMock()
+    found.message.edit.return_value.edited_at = None
+    found.message.edited_at = None
     return found
 
 
 def answer(found):
-    call = found.response.send_message.await_args
+    """Gives the last thing a member was told and whether only they see it."""
+    call = found.followup.send.await_args or found.response.send_message.await_args
     said = call.kwargs.get("embed") or call.kwargs.get("content") or call.args[0]
     return said, call.kwargs.get("ephemeral", False)
 
@@ -126,11 +140,15 @@ def told(it):
 
 
 def look(panel) -> list:
-    """Gives a panel as it reads from top to bottom: its texts, [buttons] and <selects>."""
+    """Gives a panel as it reads from top to bottom: its title with On or Off, then its lines without the headings, [buttons] and <selects>."""
     lines = []
     for item in panel.walk_children():
-        if isinstance(item, TextDisplay):
+        if isinstance(item, TextDisplay) and not lines:
             lines.append(item.content)
+        elif isinstance(item, TextDisplay):
+            lines += [
+                one for one in item.content.split("\n") if not one.startswith("### ")
+            ]
         elif isinstance(item, Button):
             lines.append(f"[{item.label}]")
         elif hasattr(item, "placeholder"):
@@ -235,72 +253,193 @@ def test_commands():
     }
 
 
+# The custom IDs the Celestial and Wuwa variants posted before they were removed.
+RETIRED = (
+    [f"{region}coopcelestial" for region in ("na", "eu", "asia", "sar")]
+    + [f"{region}coopwuwa" for region in ("na", "eu", "asia", "sea", "hmt")]
+    + ["repsystemcoopcelestial", "repsystemcoopwuwa"]
+    + [
+        f"{action}{name}"
+        for name in ("celestial", "wuwa")
+        for action in ("accepthelp", "closehelp", "copyrawuid", "unclaim")
+    ]
+)
+OPEN = f"**<:yae_hi:1> <@{REQUESTER}> is requesting co-op help** - <@&2>"
+REPLY = "<:reply:1036792837821435976>"
+STEPS = (
+    f"{REPLY} *Talk in the **thread** below.*\n"
+    f"{REPLY} *Press **Claim** if you are going to help.*\n"
+    f"{REPLY} *Made this request and don't need help now? Press **Close Request**.*"
+)
+
+
+def find(view, custom_id):
+    """Gives the button with this custom ID."""
+    return next(item for item in view.children if item.custom_id == custom_id)
+
+
+def form(region, uid="", level="", runs="", request=""):
+    """Gives the request form as a member filled it in."""
+    modal = coOpSystem.RequestForm(region)
+    modal.uid._value, modal.level._value = uid, level
+    modal.runs._value, modal.request._value = runs, request
+    return modal
+
+
+def posting(pool, **more):
+    """Gives a form submit whose request channel takes the request."""
+    found = interaction(pool, **more)
+    channel = MagicMock()
+    channel.send = AsyncMock()
+    channel.send.return_value.jump_url = "https://jump"
+    channel.send.return_value.create_thread = AsyncMock()
+    found.client.get_channel.return_value = channel
+    return found, channel
+
+
+def request(pool, guild, roles, region="EU", **more):
+    """Gives a press on an open request for a region, by a member with these roles."""
+    found = interaction(pool, guild, roles, **more)
+    found.message.id = 300
+    found.message.content = f"**hi <@{REQUESTER}> is requesting for co-op** - <@&2>"
+    found.message.embeds = [
+        discord.Embed(description=f"### {region} Region Co-op Request\n-# - x")
+    ]
+    found.guild.fetch_channel.return_value.send = AsyncMock()
+    return found
+
+
+class Posted:
+    """A posted request that behaves like Discord: a press sees it as it was then, an edit takes a moment."""
+
+    def __init__(self, description="### EU Region Co-op Request\n-# - x"):
+        self.id, self.content, self.description = 300, OPEN, description
+        self.view, self.edits, self.thread = "open", 0, AsyncMock()
+
+    def seen(self):
+        """Gives the request as it reads now, as a press or a fetch sees it."""
+        return SimpleNamespace(
+            id=self.id,
+            content=self.content,
+            embeds=[discord.Embed(description=self.description)],
+            edited_at=self.edits or None,
+            edit=self.edit,
+        )
+
+    async def edit(self, **changes):
+        await asyncio.sleep(0)
+        self.edits += 1
+        self.content = changes.get("content", self.content)
+        if "embed" in changes:
+            self.description = changes["embed"].description
+        if "view" in changes:
+            self.view = changes["view"].children[0].label
+        return self.seen()
+
+    def press(self, pool, client, user, roles=(EU,), admin=False):
+        """Gives a press on this request by a member, holding the request as it is now."""
+        found = interaction(pool, GUILD, roles, user=user, client=client)
+        found.message = self.seen()
+        self.fetches = getattr(self, "fetches", 0)
+
+        async def fetch_message(message_id):
+            self.fetches += 1
+            await asyncio.sleep(0)
+            return self.seen()
+
+        found.channel.fetch_message = fetch_message
+        found.guild.fetch_channel.return_value = self.thread
+        found.user.guild_permissions.administrator = admin
+        return found
+
+
 async def test_buttons_keep_their_ids():
-    ids = lambda view: [(item.custom_id, item.label) for item in view.children]
-    assert ids(coOpSystem.CoOpButtonViewSystem()) == [
-        ("nasystem", "NA"),
-        ("eusystem", "EU"),
-        ("asiasystem", "Asia"),
-        ("sarsystem", "SAR"),
+    ids = lambda view: [
+        (item.custom_id, item.label, item.style, item.disabled)
+        for item in view.children
     ]
-    labels = ["Claim", "Close Request", "Copy UID"]
-    for view, ending in (
-        (coOpSystem.CoOpView(), "system"),
-        (coOpCelestial.CoOpView(), "celestial"),
-        (coOpWuwaJinhsi.CoOpViewWuwa(), "wuwa"),
-    ):
-        assert ids(view) == list(
-            zip([f"{name}{ending}" for name in ("accepthelp", "closehelp")], labels)
-        ) + [(f"copyrawuid{ending}", "Copy UID")]
-    for view, custom_id in (
-        (coOpSystem.UnClaimButton(), "unclaimsystem"),
-        (coOpCelestial.UnClaimButton(), "unclaimcelestial"),
-        (coOpWuwaJinhsi.UnClaimButtonWuwa(), "unclaimwuwa"),
-    ):
-        assert ids(view) == [(custom_id, "Unclaim")]
-    for view, custom_id in (
-        (coOpSystem.CoOpViewResolved(), "closehelpsystem"),
-        (coOpCelestial.CoOpViewResolved(), "closehelpcelestial"),
-        (coOpWuwaJinhsi.CoOpViewResolved(), "closehelpwuwa"),
-    ):
-        assert ids(view) == [(custom_id, "Request Closed")]
-    assert ids(coOpCelestial.CoOpButtonView()) == [
-        ("nacoopcelestial", "NA"),
-        ("eucoopcelestial", "EU"),
-        ("asiacoopcelestial", "Asia"),
-        ("sarcoopcelestial", "SAR"),
-        ("repsystemcoopcelestial", "What Are Rep Points?"),
+    style = discord.ButtonStyle
+    assert ids(coOpSystem.panel_view()) == [
+        ("nasystem", "NA", style.blurple, False),
+        ("eusystem", "EU", style.blurple, False),
+        ("asiasystem", "Asia", style.blurple, False),
+        ("sarsystem", "SAR", style.blurple, False),
     ]
-    assert ids(coOpWuwaJinhsi.CoOpButtonViewWuwa()) == [
-        ("nacoopwuwa", "NA"),
-        ("eucoopwuwa", "EU"),
-        ("asiacoopwuwa", "Asia"),
-        ("seacoopwuwa", "SEA"),
-        ("hmtcoopwuwa", "HMT"),
-        ("repsystemcoopwuwa", "What Are Rep Points?"),
+    assert ids(coOpSystem.request_view()) == [
+        ("accepthelpsystem", "Claim", style.green, False),
+        ("closehelpsystem", "Close Request", style.red, False),
+        ("copyrawuidsystem", "Copy UID", style.grey, False),
+    ]
+    assert ids(coOpSystem.unclaim_view()) == [
+        ("unclaimsystem", "Unclaim", style.red, False)
+    ]
+    assert ids(coOpSystem.closed_view()) == [
+        ("closehelpsystem", "Request Closed", style.grey, True)
     ]
 
 
-async def test_request_forms_read_the_same():
-    system, celestial = coOpSystem.CoOpHelpModal(), coOpCelestial.CoOpHelpModal()
-    wuwa = coOpWuwaJinhsi.CoOpHelpModalWuwa()
-    words = lambda modal: [(item.label, item.placeholder) for item in modal.children]
-    assert system.title == celestial.title == wuwa.title == "Request Co-op Help"
-    assert (
-        words(system)
-        == words(celestial)
-        == [
-            ("Your UID", "Your in-game UID"),
-            ("Your World Level", "Your World Level, 0 to 9"),
-            ("Number of Runs", "How many runs you need, 1 to 99"),
-            ("Your Help Request", "What do you need help with?"),
-        ]
-    )
-    assert words(wuwa) == [
-        ("Your UID", "Your in-game UID"),
-        ("Your Union Level", "Your Union Level, 1 to 80"),
-        ("Your Help Request", "What do you need help with?"),
+async def test_every_button_already_posted_is_registered_at_startup():
+    from utils import persistent
+
+    registered = set()
+    for make in persistent.views:
+        view = make()
+        assert view.is_persistent()
+        registered |= {item.custom_id for item in view.children}
+    wanted = {f"{region}system" for region in ("na", "eu", "asia", "sar")}
+    wanted |= {"accepthelpsystem", "closehelpsystem", "copyrawuidsystem"}
+    assert wanted | {"unclaimsystem"} <= registered
+    assert not registered & set(RETIRED)
+
+
+async def test_request_form_reads_as_before():
+    modal = coOpSystem.RequestForm("SAR")
+    assert modal.title == "Request Co-op Help - SAR"
+    assert [
+        (item.label, item.placeholder, item.max_length, item.required)
+        for item in modal.children
+    ] == [
+        ("Your UID", "Your in-game UID", 10, True),
+        ("Your World Level", "Your World Level, 0 to 9", 1, True),
+        ("Number of Runs", "How many runs you need, 1 to 99", 2, True),
+        ("Your Help Request", "What do you need help with?", 1000, True),
     ]
+
+
+async def test_the_celestial_and_wuwa_variants_are_gone():
+    import importlib.util
+
+    for name in ("coOpCelestial", "coOpWuwaJinhsi"):
+        assert importlib.util.find_spec(f"commands.CoOp.{name}") is None
+    source = inspect.getsource(coOpSystem) + inspect.getsource(coOpTexts)
+    for word in ("celestial", "wuwa", "-cooppanel", "thanks @", "union level"):
+        assert word not in source.lower()
+
+
+async def test_a_press_on_a_retired_celestial_or_wuwa_button_does_nothing(
+    pool, monkeypatch, caplog
+):
+    from utils import persistent
+
+    wire = wires.Wire(monkeypatch)
+    wire.client.pool = pool
+    http = Http(wire)
+    monkeypatch.setattr(wire.client.http, "request", http.request)
+    for make in persistent.views:
+        if "CoOp" in getattr(make, "__module__", ""):
+            wire.client.add_view(make())
+    errors = []
+    wire.client.loop.set_exception_handler(lambda loop, context: errors.append(context))
+    caplog.set_level("DEBUG")
+    caplog.clear()
+    for custom_id in RETIRED:
+        row = {"type": 2, "style": 1, "label": "Old", "custom_id": custom_id}
+        old = wire.store(None, {"components": [{"type": 1, "components": [row]}]})
+        data = {"custom_id": custom_id, "component_type": 2}
+        wire.interaction(3, data, wires.AMY, int(old["id"]))
+    await quiet()
+    assert (wire.requests, http.calls, errors) == ([], [], [])
+    assert [record for record in caplog.records if record.levelname != "DEBUG"] == []
 
 
 async def test_store_keeps_one_of_each(pool):
@@ -325,21 +464,22 @@ async def test_store_keeps_one_of_each(pool):
 
 
 INTRO = (
-    "## Co-op\nMembers press their region on a request panel, and their request "
+    "Members press their region on a request panel, and their request "
     "is posted for that region's helpers to claim."
 )
-NO_PANELS = "**Sticky Panels**\nNone. Send a panel with `/co-op panel`."
-REP_OFF = ["**Reputation**\nTurned off", "[Manage Reputation]"]
+NO_PANELS = "**Sticky Panels:** None. Send a panel with `/co-op panel`."
+REP_OFF = [f"**Reputation:** {NO} Off", "[Manage Reputation]"]
+REGIONS = ("NA", "EU", "Asia", "SAR")
+ROLE_SELECTS = [f"<Select the {region} helper role>" for region in REGIONS]
 
 
 def lines(status, channel, *roles):
-    """Gives the co-op panel's lines down to the helper roles."""
-    found = [INTRO, f"**Status**\nTurned {status}"]
-    found += ["[Turn Off]" if status == "on" else "[Turn On]"]
-    found += [f"**Request Channel**\n{channel}", "<Select a channel>"]
-    for region, role in zip(("NA", "EU", "Asia", "SAR"), roles):
-        found += [f"**{region} Helper Role**\n{role}", "<Select a role>"]
-    return found
+    """Gives the co-op panel's lines down to the helper roles named, before their selects."""
+    mark = f"{YES} **On**" if status == "on" else f"{NO} **Off**"
+    found = [f"## 🤝 Co-op\n{mark}"]
+    found += ["[Turn Off]" if status == "on" else "[Turn On]", INTRO]
+    found += [f"**Request Channel:** {channel}", "<Select the request channel>"]
+    return found + [f"**{region}:** {role}" for region, role in zip(REGIONS, roles)]
 
 
 async def settings(pool, guild=None, user=AMY):
@@ -373,7 +513,8 @@ async def test_a_new_server_selects_everything_and_turns_on(pool):
     it.response.defer.assert_awaited_once_with(ephemeral=True)
     assert isinstance(panel, coOpSettings.CoOpPanel)
     not_set = ["Not set"] * 5
-    assert look(panel) == lines("off", *not_set) + [NO_PANELS] + REP_OFF
+    rest = ROLE_SELECTS + [NO_PANELS] + REP_OFF
+    assert look(panel) == lines("off", *not_set) + rest
     assert defaults(panel) == [[]] * 5
 
     pressed = admin(pool, it.guild)
@@ -385,8 +526,8 @@ async def test_a_new_server_selects_everything_and_turns_on(pool):
 
     for number, chosen in enumerate((CHANNEL, NA, EU, ASIA), 0):
         assert told(await pick(panel, number, chosen, admin(pool, it.guild))) == []
-    assert look(panel)[:11] == lines("off", "<#20>", "<@&1>", "<@&2>", "<@&3>")
-    assert look(panel)[11] == "**SAR Helper Role**\nNot set"
+    assert look(panel)[:8] == lines("off", "<#20>", "<@&1>", "<@&2>", "<@&3>")
+    assert look(panel)[8] == "**SAR:** Not set"
     assert defaults(panel) == [[CHANNEL], [NA], [EU], [ASIA], []]
     assert await row(pool) is None
     pressed = admin(pool, it.guild)
@@ -401,7 +542,7 @@ async def test_a_new_server_selects_everything_and_turns_on(pool):
     await use(panel, control(panel, "Turn On"), pressed)
     assert told(pressed) == []
     assert await row(pool) == (GUILD, CHANNEL, NA, EU, ASIA, SAR)
-    assert look(panel)[:13] == lines("on", "<#20>", "<@&1>", "<@&2>", "<@&3>", "<@&4>")
+    assert look(panel)[:9] == lines("on", "<#20>", "<@&1>", "<@&2>", "<@&3>", "<@&4>")
     assert panel.draft == {}
 
 
@@ -430,8 +571,9 @@ async def test_a_server_set_up_with_the_old_command_opens_as_it_is(pool):
     before = await pool.fetch("SELECT * FROM coop_servers")
     panel, _ = await settings(pool)
     assert look(panel) == lines("on", "<#20>", "<@&1>", "<@&2>", "<@&3>", "<@&4>") + [
-        "**Sticky Panels**\n<#21>",
-        "**Reputation**\nTurned on, up to 5 rep points at once, 1 role reward",
+        *ROLE_SELECTS,
+        "**Sticky Panels:** <#21>",
+        f"**Reputation:** {YES} On, up to 5 rep points at once, 1 role reward",
         "[Manage Reputation]",
     ]
     assert defaults(panel) == [[CHANNEL], [NA], [EU], [ASIA], [SAR]]
@@ -454,7 +596,7 @@ async def test_each_setting_is_changed_from_the_panel_and_read_by_a_request(
     assert tuple(await store.server(pool, GUILD)) == (serial, GUILD, *expected)
     assert defaults(panel) == [[value] for value in expected]
     shown = f"<#{new}>" if number == 0 else f"<@&{new}>"
-    assert look(panel)[3 + 2 * number].endswith(f"\n{shown}")
+    assert look(panel)[3 if number == 0 else 4 + number].endswith(f" {shown}")
 
     found = interaction(pool)
     found.guild.get_role = it.guild.get_role
@@ -462,9 +604,7 @@ async def test_each_setting_is_changed_from_the_panel_and_read_by_a_request(
     posted.send = AsyncMock()
     posted.send.return_value.create_thread = AsyncMock()
     region = ("NA", "NA", "EU", "Asia", "SAR")[number]
-    modal = coOpSystem.CoOpHelpModal(title=f"Request Co-op Help - {region}")
-    modal.uid._value = modal.wl._value = modal.runs._value = modal.request._value = ""
-    await modal.on_submit(found)
+    await form(region).on_submit(found)
     found.client.get_channel.assert_called_once_with(expected[0])
     role = expected[max(number, 1)]
     assert posted.send.await_args.kwargs["content"].endswith(f" - <@&{role}>")
@@ -475,11 +615,12 @@ async def test_a_changed_role_is_the_one_that_may_claim(pool):
     await enable(pool)
     panel, it = await settings(pool)
     await pick(panel, 2, 70, admin(pool, it.guild))
+    claim = find(coOpSystem.request_view(), "accepthelpsystem").callback
     found = request(pool, GUILD, [EU])
-    await coOpSystem.CoOpView().accepthelpsystem.callback(found)
+    await claim(found)
     assert answer(found)[0] == coOpTexts.NO_ROLE
     found = request(pool, GUILD, [70])
-    await coOpSystem.CoOpView().accepthelpsystem.callback(found)
+    await claim(found)
     assert answer(found) == (f"{YES} Request claimed. Coordinate in <#300>.", True)
 
 
@@ -541,7 +682,7 @@ async def test_a_deleted_channel_or_role_is_said_and_can_be_replaced(pool):
     await store.create(pool)
     await store.enable(pool, GUILD, 888, NA, 889, ASIA, SAR)
     panel, it = await settings(pool)
-    assert look(panel)[:13] == lines(
+    assert look(panel)[:9] == lines(
         "on",
         "The saved channel no longer exists. Select a new one.",
         "<@&1>",
@@ -553,7 +694,7 @@ async def test_a_deleted_channel_or_role_is_said_and_can_be_replaced(pool):
     await pick(panel, 0, CHANNEL, admin(pool, it.guild))
     await pick(panel, 2, EU, admin(pool, it.guild))
     assert await row(pool) == (GUILD, CHANNEL, NA, EU, ASIA, SAR)
-    assert look(panel)[:13] == lines("on", "<#20>", "<@&1>", "<@&2>", "<@&3>", "<@&4>")
+    assert look(panel)[:9] == lines("on", "<#20>", "<@&1>", "<@&2>", "<@&3>", "<@&4>")
 
 
 async def test_turn_off_asks_first_and_deletes_what_disable_deleted(pool):
@@ -587,10 +728,11 @@ async def test_turn_off_asks_first_and_deletes_what_disable_deleted(pool):
     assert await pool.fetchval("SELECT message_id FROM coop_panels") == 100
     assert await store.uid(pool, MEMBER) == "800000001"
     not_set = ["Not set"] * 5
-    assert look(panel)[:14] == lines("off", *not_set) + ["**Sticky Panels**\n<#21>"]
+    assert look(panel)[:9] == lines("off", *not_set)
+    assert look(panel)[13] == "**Sticky Panels:** <#21>"
 
     found = interaction(pool)
-    await coOpSystem.CoOpButtonViewSystem().na.callback(found)
+    await find(coOpSystem.panel_view(), "nasystem").callback(found)
     assert answer(found) == (coOpSystem.not_set_up(), True)
 
 
@@ -599,13 +741,18 @@ async def test_the_panel_names_the_reputation_settings_and_opens_them(pool):
     await reputationStore.enable(pool, GUILD, 1)
     await panel.refresh()
     assert look(panel)[-2] == (
-        "**Reputation**\nTurned on, up to 1 rep point at once, 0 role rewards"
+        f"**Reputation:** {YES} On, up to 1 rep point at once, 0 role rewards"
     )
     pressed = admin(pool, it.guild)
     await use(panel, control(panel, "Manage Reputation"), pressed)
-    opened = pressed.followup.send.await_args.kwargs
-    assert isinstance(opened["view"], coOpSettings.ReputationPanel)
-    assert opened["ephemeral"] is True
+    pressed.followup.send.assert_not_awaited()
+    opened = pressed.edit_original_response.await_args.kwargs["view"]
+    assert isinstance(opened, coOpSettings.ReputationPanel)
+    assert opened.origin is panel and look(opened)[-1] == "[Back]"
+    back = admin(pool, it.guild)
+    await use(opened, control(opened, "Back"), back)
+    assert back.edit_original_response.await_args.kwargs["view"] is panel
+    assert opened.expired and not panel.expired
 
 
 @pytest.mark.parametrize("name", ["settings", "panel"])
@@ -667,7 +814,7 @@ async def test_a_panel_with_only_its_buttons_can_still_be_sent(pool):
     pressed = await save(screen, it)
     sent = it.channel.send.await_args.kwargs
     assert (sent["content"], sent["embed"]) == ("", None)
-    assert isinstance(sent["view"], coOpSystem.CoOpButtonViewSystem)
+    assert find(sent["view"], "nasystem").label == "NA"
     pressed.delete_original_response.assert_awaited_once()
     assert told(pressed) == [
         f"{YES} Co-op panel sent. Wrong channel? Delete the panel and run "
@@ -840,22 +987,16 @@ async def test_the_store_changes_one_column_of_a_server_that_is_on(pool):
 async def test_request_goes_to_the_region_helpers(cog, pool, label, helper, colour):
     await enable(pool)
     await store.stick_panel(pool, CHANNEL, 100)
-    found = interaction(pool)
-    channel = MagicMock()
-    channel.send = AsyncMock()
-    channel.send.return_value.jump_url = "https://jump"
-    channel.send.return_value.create_thread = AsyncMock()
-    found.client.get_channel.return_value = channel
+    found, channel = posting(pool)
     panel = found.channel.fetch_message.return_value
     panel.delete = AsyncMock()
     panel.content, panel.embeds = "panel", [discord.Embed(title="old")]
     found.channel.send.return_value.id = 200
 
-    modal = coOpSystem.CoOpHelpModal(title=f"Request Co-op Help - {label}")
-    modal.uid._value, modal.wl._value = " 800000001 ", "8"
-    modal.runs._value, modal.request._value = "2", "boss"
+    modal = form(label, " 800000001 ", "8", "2", "boss")
     await modal.on_submit(found)
 
+    found.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
     found.client.get_channel.assert_called_once_with(CHANNEL)
     sent = channel.send.await_args.kwargs
     assert sent["content"].endswith(
@@ -863,20 +1004,14 @@ async def test_request_goes_to_the_region_helpers(cog, pool, label, helper, colo
     )
     embed = sent["embed"]
     assert embed.colour.value == colour
-    assert embed.description == (
-        f"### {label} Region Co-op Request\n"
-        "-# - Coordinate with each other in the **thread** below.\n"
-        "-# - Press **Claim** if you are going to help.\n"
-        "-# - If you made this request and no longer need help, press "
-        "**Close Request**."
-    )
+    assert embed.description == f"### {label} Region Co-op Request\n{STEPS}"
     assert [(field.name, field.value) for field in embed.fields] == [
-        ("UID", ">  800000001 "),
+        ("UID", "> 800000001"),
         ("World Level", "> WL8"),
         ("Runs", "> 2 runs"),
         ("Request", "> boss"),
     ]
-    assert isinstance(sent["view"], coOpSystem.CoOpView)
+    assert find(sent["view"], "accepthelpsystem").label == "Claim"
     assert answer(found) == (
         f"{YES} Your co-op request was sent. [View it](https://jump).",
         True,
@@ -889,35 +1024,51 @@ async def test_request_goes_to_the_region_helpers(cog, pool, label, helper, colo
     found.channel.fetch_message.assert_awaited_once_with(100)
     panel.delete.assert_awaited_once()
     again = found.channel.send.await_args
-    assert again.args == ("panel",) and again.kwargs["embed"].title == "old"
+    assert again.args == ("panel",) and again.kwargs["embeds"][0].title == "old"
+    assert find(again.kwargs["view"], "nasystem").label == "NA"
+    assert await pool.fetchval("SELECT message_id FROM coop_panels") == 200
+
+
+async def test_a_sticky_panel_without_an_embed_is_sent_again_too(cog, pool):
+    await enable(pool)
+    await store.stick_panel(pool, CHANNEL, 100)
+    found, _ = posting(pool)
+    panel = found.channel.fetch_message.return_value
+    panel.delete = AsyncMock(side_effect=discord.NotFound(MagicMock(status=404), "x"))
+    panel.content, panel.embeds = "", []
+    found.channel.send.return_value.id = 200
+    await form("NA", "1", "8", "1", "boss").on_submit(found)
+    again = found.channel.send.await_args
+    assert again.args == ("",) and again.kwargs["embeds"] == []
     assert await pool.fetchval("SELECT message_id FROM coop_panels") == 200
 
 
 async def test_request_with_a_lost_panel_forgets_it(cog, pool):
     await enable(pool)
     await store.stick_panel(pool, CHANNEL, 100)
-    found = interaction(pool)
-    channel = found.client.get_channel.return_value
-    channel.send = AsyncMock()
-    channel.send.return_value.create_thread = AsyncMock()
+    found, channel = posting(pool)
     found.channel.fetch_message.side_effect = discord.NotFound(
         MagicMock(status=404), "gone"
     )
-    modal = coOpSystem.CoOpHelpModal(title="Request Co-op Help - NA")
-    modal.uid._value = modal.wl._value = modal.runs._value = modal.request._value = ""
-    await modal.on_submit(found)
+    await form("NA").on_submit(found)
+    channel.send.assert_awaited_once()
     found.channel.send.assert_not_awaited()
     assert await pool.fetchval("SELECT count(*) FROM coop_panels") == 0
     assert await pool.fetchval("SELECT count(*) FROM coop_uids") == 0
 
 
-async def test_request_without_a_channel_says_so(cog, pool):
+async def test_request_without_a_channel_or_with_co_op_off_says_so(cog, pool):
+    found = interaction(pool)
+    await form("NA").on_submit(found)
+    assert answer(found) == (
+        f"{NO} Co-op isn't set up in this server yet. An admin can turn it on with "
+        "`/co-op settings`.",
+        True,
+    )
     await enable(pool)
     found = interaction(pool)
     found.client.get_channel.return_value = None
-    modal = coOpSystem.CoOpHelpModal(title="Request Co-op Help - NA")
-    modal.uid._value = ""
-    await modal.on_submit(found)
+    await form("NA").on_submit(found)
     assert answer(found) == (
         f"{NO} The co-op channel no longer exists. An admin can select a new one "
         "with `/co-op settings`.",
@@ -925,10 +1076,54 @@ async def test_request_without_a_channel_says_so(cog, pool):
     )
 
 
+@pytest.mark.parametrize(
+    "error, said",
+    [
+        (
+            discord.Forbidden(MagicMock(status=403), "no"),
+            f"{NO} I don't have permission to send messages in the co-op channel.",
+        ),
+        (discord.HTTPException(MagicMock(status=500), "x"), replies.shared.WENT_WRONG),
+    ],
+)
+async def test_a_request_i_cannot_post_says_why(cog, pool, error, said):
+    await enable(pool)
+    found, channel = posting(pool)
+    channel.send.side_effect = error
+    await form("NA", "1", "8", "1", "boss").on_submit(found)
+    assert answer(found) == (said, True)
+    found.channel.send.assert_not_awaited()
+
+
+async def test_a_thread_that_cannot_be_opened_still_sends_the_panel_again(cog, pool):
+    await enable(pool)
+    await store.stick_panel(pool, CHANNEL, 100)
+    found, channel = posting(pool)
+    channel.send.return_value.create_thread.side_effect = discord.Forbidden(
+        MagicMock(status=403), "no"
+    )
+    panel = found.channel.fetch_message.return_value
+    panel.delete = AsyncMock()
+    panel.content, panel.embeds = "panel", []
+    found.channel.send.return_value.id = 200
+    await form("NA", "1", "8", "1", "boss").on_submit(found)
+    assert answer(found)[0].startswith(f"{YES} Your co-op request was sent.")
+    assert await pool.fetchval("SELECT message_id FROM coop_panels") == 200
+
+
+async def test_a_server_without_an_icon_can_still_post(cog, pool):
+    await enable(pool)
+    found, channel = posting(pool)
+    found.guild.icon = None
+    await form("NA", "1", "8", "1", "boss").on_submit(found)
+    embed = channel.send.await_args.kwargs["embed"]
+    assert (embed.footer.text, embed.footer.icon_url) == ("Teyvat", None)
+
+
 async def test_region_button_opens_the_form_with_the_saved_uid(cog, pool, monkeypatch):
-    view = coOpSystem.CoOpButtonViewSystem()
+    view = coOpSystem.panel_view()
     found = interaction(pool)
-    await view.eu.callback(found)
+    await find(view, "eusystem").callback(found)
     assert answer(found) == (
         f"{NO} Co-op isn't set up in this server yet. An admin can turn it on with "
         "`/co-op settings`.",
@@ -937,43 +1132,68 @@ async def test_region_button_opens_the_form_with_the_saved_uid(cog, pool, monkey
     found.response.send_modal.assert_not_awaited()
 
     await enable(pool)
-    enka = MagicMock()
-    enka.load_lang = AsyncMock()
-    enka.fetch_user = AsyncMock()
-    enka.fetch_user.return_value.player.worldLevel = 8
-    monkeypatch.setattr(coOpSystem, "Enka", lambda: enka)
+    asked = []
+
+    async def level(uid):
+        asked.append(uid)
+        return 8
+
+    monkeypatch.setattr(coOpSystem, "world_level", level)
     await store.save_uid(pool, MEMBER, "800000001")
     found = interaction(pool)
-    await view.eu.callback(found)
+    await find(view, "eusystem").callback(found)
     modal = found.response.send_modal.await_args.args[0]
     assert modal.title == "Request Co-op Help - EU"
-    assert (modal.uid.default, modal.wl.default) == ("800000001", "8")
-    enka.fetch_user.assert_awaited_once_with(800000001)
+    assert modal.region == "EU"
+    assert (modal.uid.default, modal.level.default) == ("800000001", "8")
+    assert asked == [800000001]
 
     await store.save_uid(pool, MEMBER, "my uid")
     found = interaction(pool)
-    await view.sar.callback(found)
+    await find(view, "sarsystem").callback(found)
     modal = found.response.send_modal.await_args.args[0]
     assert modal.title == "Request Co-op Help - SAR"
-    assert (modal.uid.default, modal.wl.default) == ("", "")
+    assert (modal.uid.default, modal.level.default) == ("", "")
+    assert asked == [800000001]
 
 
-async def test_celestial_keeps_uids_in_the_same_place(pool, monkeypatch):
-    await store.create(pool)
-    await store.save_uid(pool, MEMBER, "x")
-    found = interaction(pool)
-    assert await coOpCelestial.CoOpButtonView().fetch_uid_and_wl(found) == (None, None)
+class Enka:
+    """Stands in for aiohttp's session: one answer, or a wait longer than the form allows."""
+
+    def __init__(self, answer=None, status=200, wait=0):
+        self.answer, self.status, self.wait, self.asked = answer, status, wait, []
+
+    def __call__(self, **options):
+        self.options = options
+        return self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *error):
+        return False
+
+    def get(self, url):
+        self.asked.append(url)
+        return self
+
+    def raise_for_status(self):
+        if self.status != 200:
+            raise RuntimeError(self.status)
+
+    async def json(self, content_type=None):
+        return self.answer
 
 
-def request(pool, guild, roles, region="EU"):
-    found = interaction(pool, guild, roles)
-    found.message.id = 300
-    found.message.content = "**hi <@99> is requesting for co-op** - <@&2>"
-    found.message.embeds = [
-        discord.Embed(description=f"### {region} Region Co-op Request\n-# - x")
-    ]
-    found.guild.fetch_channel.return_value.send = AsyncMock()
-    return found
+async def test_world_level_comes_from_enka_and_never_holds_the_form(monkeypatch):
+    enka = Enka({"playerInfo": {"nickname": "x", "worldLevel": 8}})
+    monkeypatch.setattr(coOpSystem.aiohttp, "ClientSession", enka)
+    assert await coOpSystem.world_level(1800000001) == 8
+    assert enka.asked == ["https://enka.network/api/uid/1800000001?info"]
+    assert enka.options["timeout"].total == 1.5 < 3
+    for broken in (Enka({"playerInfo": {}}), Enka(status=424), Enka(None)):
+        monkeypatch.setattr(coOpSystem.aiohttp, "ClientSession", broken)
+        assert await coOpSystem.world_level(800000001) is None
 
 
 @pytest.mark.parametrize(
@@ -986,18 +1206,22 @@ def request(pool, guild, roles, region="EU"):
         (LIYUE, [CARRY], "EU", True),
         (LIYUE, [], "Asia", False),
         (GUILD, [EU], "Other", False),
+        (GUILD, [], "Other", False),
     ],
 )
 async def test_claim_needs_the_region_role(cog, pool, guild, roles, region, claimed):
     await enable(pool, guild)
     found = request(pool, guild, roles, region)
-    await coOpSystem.CoOpView().accepthelpsystem.callback(found)
+    await find(coOpSystem.request_view(), "accepthelpsystem").callback(found)
+    found.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
     if claimed:
         found.guild.fetch_channel.return_value.send.assert_awaited_once_with(
             f"<@{MEMBER}> claimed this request."
         )
         assert answer(found) == (f"{YES} Request claimed. Coordinate in <#300>.", True)
-        assert found.message.edit.await_args.kwargs["embed"].description.startswith(
+        edit = found.message.edit.await_args.kwargs
+        assert list(edit) == ["embed"]
+        assert edit["embed"].description.startswith(
             f"<:yes:1036811164891480194> *Claimed by <@{MEMBER}>* \n### "
         )
     else:
@@ -1007,22 +1231,16 @@ async def test_claim_needs_the_region_role(cog, pool, guild, roles, region, clai
             True,
         )
         found.message.edit.assert_not_awaited()
+        found.guild.fetch_channel.assert_not_awaited()
 
 
-SYSTEM = (coOpSystem, coOpSystem.CoOpView, coOpSystem.UnClaimButton, "system")
-CELESTIAL = (coOpCelestial, coOpCelestial.CoOpView, coOpCelestial.UnClaimButton)
-WUWA = (coOpWuwaJinhsi, coOpWuwaJinhsi.CoOpViewWuwa, coOpWuwaJinhsi.UnClaimButtonWuwa)
-GAMES = [SYSTEM, CELESTIAL + ("celestial",), WUWA + ("wuwa",)]
-HELPERS = {"system": EU, "celestial": 1324388110469042240, "wuwa": 1243801705666183271}
-
-
-@pytest.mark.parametrize("module, view, unclaim, name", GAMES)
-async def test_claim_replies_are_the_same_everywhere(pool, module, view, unclaim, name):
+async def test_claim_replies(pool):
+    name, helper = "system", EU
     await store.create(pool)
     await enable(pool)
-    claim = getattr(view(), f"accepthelp{name}").callback
+    claim = find(coOpSystem.request_view(), f"accepthelp{name}").callback
 
-    found = request(pool, GUILD, [HELPERS[name]])
+    found = request(pool, GUILD, [helper])
     found.message.content = f"**hi <@{MEMBER}> is requesting co-op help** - <@&2>"
     await claim(found)
     assert answer(found) == (f"{NO} You can't claim your own request.", True)
@@ -1033,26 +1251,29 @@ async def test_claim_replies_are_the_same_everywhere(pool, module, view, unclaim
         f"{NO} You need this region's co-op helper role to claim this request. "
         "You can still help in the thread."
     )
-    if name != "system":
-        text += " You can get the helper roles in <id:customize>."
     assert answer(found) == (text, True)
 
-    found = request(pool, GUILD, [HELPERS[name]])
+    found = request(pool, GUILD, [helper])
     await claim(found)
     assert answer(found) == (f"{YES} Request claimed. Coordinate in <#300>.", True)
-    assert "300`" not in answer(found)[0]
+    assert "ID" not in answer(found)[0] and "`" not in answer(found)[0]
+    (unclaim,) = found.followup.send.await_args.kwargs["view"].children
+    assert (unclaim.custom_id, unclaim.label) == (f"unclaim{name}", "Unclaim")
     claimed = found.message.edit.await_args.kwargs["embed"]
     assert claimed.description.startswith(f"{YES} *Claimed by <@{MEMBER}>* \n### EU")
 
     found.message.embeds = [claimed]
+    found.followup.send.reset_mock()
     await claim(found)
     assert answer(found) == (
         "You already claimed this request in <#300>. Press **Unclaim** if you can "
         "no longer help.",
         True,
     )
+    (unclaim,) = found.followup.send.await_args.kwargs["view"].children
+    assert unclaim.custom_id == f"unclaim{name}"
 
-    full = request(pool, GUILD, [HELPERS[name]])
+    full = request(pool, GUILD, [helper])
     full.message.embeds[0].description = "Claimed by " * 3 + "### EU"
     await claim(full)
     assert answer(full) == (
@@ -1060,8 +1281,33 @@ async def test_claim_replies_are_the_same_everywhere(pool, module, view, unclaim
         True,
     )
 
+    shut = request(pool, GUILD, [helper])
+    shut.message.content = f"{YES} <@{REQUESTER}> no longer needs co-op help."
+    await claim(shut)
+    assert answer(shut) == (f"{NO} This request is closed.", True)
 
-@pytest.mark.parametrize("module, view, unclaim, name", GAMES)
+    gone = request(pool, GUILD, [helper])
+    gone.message.edit.side_effect = discord.NotFound(MagicMock(status=404), "x")
+    await claim(gone)
+    assert answer(gone) == (f"{NO} This request no longer exists.", True)
+
+
+async def test_a_claim_stands_when_the_thread_is_gone(cog, pool):
+    await enable(pool)
+    found = request(pool, GUILD, [EU])
+    found.guild.fetch_channel.side_effect = discord.NotFound(MagicMock(status=404), "x")
+    await find(coOpSystem.request_view(), "accepthelpsystem").callback(found)
+    found.message.edit.assert_awaited_once()
+    assert answer(found) == (f"{YES} Request claimed. Coordinate in <#300>.", True)
+
+
+async def test_general_claim_with_co_op_turned_off_says_so(cog, pool):
+    found = request(pool, GUILD, [EU])
+    await find(coOpSystem.request_view(), "accepthelpsystem").callback(found)
+    assert answer(found)[0].startswith(f"{NO} Co-op isn't set up in this server yet.")
+    found.message.edit.assert_not_awaited()
+
+
 @pytest.mark.parametrize(
     "reply, line",
     [
@@ -1079,10 +1325,9 @@ async def test_claim_replies_are_the_same_everywhere(pool, module, view, unclaim
         ),
     ],
 )
-async def test_unclaim_works_on_new_and_old_replies(
-    pool, module, view, unclaim, name, reply, line
-):
-    press_unclaim = getattr(unclaim(), f"unclaim{name}").callback
+async def test_unclaim_works_on_new_and_old_replies(pool, reply, line):
+    name = "system"
+    press_unclaim = find(coOpSystem.unclaim_view(), f"unclaim{name}").callback
     found = interaction(pool)
     found.message.content = reply
     posted = found.channel.fetch_message.return_value
@@ -1090,123 +1335,311 @@ async def test_unclaim_works_on_new_and_old_replies(
     posted.embeds = [discord.Embed(description=f"{line}### EU Region Co-op Request")]
     found.guild.fetch_channel.return_value.send = AsyncMock()
     await press_unclaim(found)
+    found.response.defer.assert_awaited_once_with()
     found.channel.fetch_message.assert_awaited_once_with(300)
-    assert posted.edit.await_args.kwargs["embed"].description == (
-        "### EU Region Co-op Request"
-    )
+    edit = posted.edit.await_args.kwargs
+    assert list(edit) == ["embed"]
+    assert edit["embed"].description == "### EU Region Co-op Request"
     found.guild.fetch_channel.return_value.send.assert_awaited_once_with(
         f"<@{MEMBER}> unclaimed this request."
     )
-    assert answer(found) == (f"{YES} Request unclaimed.", True)
+    found.edit_original_response.assert_awaited_once_with(
+        content=f"{YES} Request unclaimed.", view=None
+    )
 
-    found.response.send_message.reset_mock()
-    posted.embeds = [discord.Embed(description="### EU Region Co-op Request")]
+    found = interaction(pool)
+    found.message.content = reply
+    found.channel.fetch_message.return_value.embeds = [
+        discord.Embed(description="### EU Region Co-op Request")
+    ]
+    found.original_response.return_value.content = reply
     await press_unclaim(found)
-    assert answer(found) == (f"{NO} You haven't claimed this request.", True)
+    found.edit_original_response.assert_awaited_once_with(
+        content=f"{NO} You haven't claimed this request.", view=None
+    )
+    found.guild.fetch_channel.assert_not_awaited()
+
+    found = interaction(pool)
+    found.message.content = reply
+    found.channel.fetch_message.side_effect = discord.NotFound(
+        MagicMock(status=404), "x"
+    )
+    await press_unclaim(found)
+    found.edit_original_response.assert_awaited_once_with(
+        content=f"{NO} This request no longer exists.", view=None
+    )
 
 
-@pytest.mark.parametrize("module, view, unclaim, name", GAMES)
 @pytest.mark.parametrize(
     "asking", ["is requesting co-op help", "is requesting for co-op"]
 )
-async def test_close_and_copy_read_the_same(pool, module, view, unclaim, name, asking):
+async def test_close_and_copy(pool, asking):
+    name = "system"
+    view = coOpSystem.request_view()
+    close, copy = (find(view, f"{word}{name}").callback for word in CLOSE_COPY)
     found = request(pool, GUILD, [])
     found.message.content = f"**<:yae_hi:1> <@{MEMBER}> {asking}** - <@&2>"
     found.user.guild_permissions.administrator = False
-    await view().closehelp.callback(found)
-    closed = found.response.edit_message.await_args.kwargs
+    await close(found)
+    found.response.defer.assert_awaited_once_with()
+    closed = found.message.edit.await_args.kwargs
+    assert list(closed) == ["content", "view"]
     assert closed["content"] == (
         f"{YES} <@{MEMBER}> no longer needs co-op help. "
         "<:resolved:1364813186028797984>"
     )
-    assert closed["view"].children[0].label == "Request Closed"
+    (button,) = closed["view"].children
+    assert (button.label, button.disabled) == ("Request Closed", True)
+    assert button.custom_id == f"closehelp{name}"
 
     found = request(pool, GUILD, [])
     found.user.guild_permissions.administrator = False
-    await view().closehelp.callback(found)
+    await close(found)
     assert answer(found) == (
         f"{NO} Only the member who made this request or an admin can close it.",
         True,
     )
+    found.message.edit.assert_not_awaited()
+
+    found = request(pool, GUILD, [])
+    found.user.guild_permissions.administrator = True
+    await close(found)
+    assert found.message.edit.await_args.kwargs["content"].startswith(
+        f"hi <@{REQUESTER}> no"
+    )
 
     found = request(pool, GUILD, [])
     found.message.embeds[0].add_field(name="UID", value="> 800000001")
-    await view().copyrawuid.callback(found)
+    await copy(found)
     assert answer(found) == ("800000001", True)
     found.message.embeds[0].set_field_at(0, name="UID", value="> none")
-    await view().copyrawuid.callback(found)
+    await copy(found)
+    assert answer(found) == (f"{NO} This request has no UID to copy.", True)
+    found.message.embeds = []
+    await copy(found)
     assert answer(found) == (f"{NO} This request has no UID to copy.", True)
 
 
-def test_panels_and_rep_points_read_the_same():
-    guild, channel = MagicMock(id=5), MagicMock()
-    guild.name, channel.name = "Teyvat", "co-op"
-    genshin = coOpCelestial.panel(guild, channel)
-    wuwa = coOpWuwaJinhsi.panel(guild, channel)
-    assert genshin.title == "Welcome to Genshin Impact co-op! 🎉"
-    assert wuwa.title == "Welcome to Wuthering Waves co-op! 🎉"
-    assert wuwa.description == (
-        "### Select a region below to request co-op help.\n\n"
-        "- Say `thanks @member` in your thread to give one "
-        "<a:cuteblossom:1180277907277492326> rep point per help request.\n"
-        "- *Tired of the pings? Remove your co-op helper role [here]"
-        "(https://discord.com/channels/1197491630807199834/1197491632841429029).*"
+async def test_two_helpers_claiming_at_once_both_get_their_line(cog, pool):
+    await enable(pool)
+    posted, client = Posted(), MagicMock()
+    claim = find(coOpSystem.request_view(), "accepthelpsystem").callback
+    presses = [posted.press(pool, client, user) for user in (61, 62)]
+    await asyncio.gather(*(claim(press) for press in presses))
+    assert posted.description == (
+        f"{YES} *Claimed by <@62>* \n{YES} *Claimed by <@61>* \n"
+        "### EU Region Co-op Request\n-# - x"
     )
-    first, last = wuwa.description.split("- *Tired")[0], "- *Tired of the pings?"
-    assert genshin.description.startswith(first) and last in genshin.description
-    assert "25+ rep points" in genshin.description
-    assert genshin.footer.text == wuwa.footer.text == "Teyvat • #co-op"
-    assert coOpTexts.rep_info().description == (
-        "### After someone helps you in co-op, thank them with a "
-        "<a:cuteblossom:1180277907277492326> rep point.\n\n"
-        "- Use `-giverep @member 1` or say `thanks @member` in your thread.\n"
-        "- Give **one** rep point per help request.\n"
-        "- Use `-rep` to see your rep points."
+    assert [answer(press)[0] for press in presses] == [
+        f"{YES} Request claimed. Coordinate in <#300>."
+    ] * 2
+    assert posted.thread.send.await_count == 2 and posted.view == "open"
+
+
+async def test_one_helper_pressing_claim_twice_claims_once(cog, pool):
+    await enable(pool)
+    posted, client = Posted(), MagicMock()
+    claim = find(coOpSystem.request_view(), "accepthelpsystem").callback
+    presses = [posted.press(pool, client, 61) for _ in range(4)]
+    await asyncio.gather(*(claim(press) for press in presses))
+    assert posted.description.count("Claimed by <@61>") == 1 and posted.edits == 1
+    posted.thread.send.assert_awaited_once_with("<@61> claimed this request.")
+    said = [answer(press)[0] for press in presses]
+    assert said[0] == f"{YES} Request claimed. Coordinate in <#300>."
+    assert set(said[1:]) == {coOpTexts.already_claimed(300)}
+
+
+async def test_five_helpers_at_once_fill_a_request_with_three(cog, pool):
+    await enable(pool)
+    posted, client = Posted(), MagicMock()
+    claim = find(coOpSystem.request_view(), "accepthelpsystem").callback
+    presses = [posted.press(pool, client, user) for user in range(61, 66)]
+    await asyncio.gather(*(claim(press) for press in presses))
+    assert posted.description.count("Claimed by") == 3 and posted.edits == 3
+    assert posted.thread.send.await_count == 3
+    said = [answer(press)[0] for press in presses]
+    assert said.count(coOpTexts.FULL) == 2
+
+
+async def test_close_pressed_twice_closes_once_and_a_late_claim_is_refused(cog, pool):
+    await enable(pool)
+    posted, client = Posted(), MagicMock()
+    view = coOpSystem.request_view()
+    close, claim = (find(view, f"{word}system").callback for word in CLAIM_CLOSE[::-1])
+    closes = [posted.press(pool, client, REQUESTER, ()) for _ in range(3)]
+    late = posted.press(pool, client, 61)
+    await asyncio.gather(*(close(press) for press in closes), claim(late))
+    assert posted.edits == 1 and posted.view == "Request Closed"
+    assert posted.content == (
+        f"{YES} <@{REQUESTER}> no longer needs co-op help. "
+        "<:resolved:1364813186028797984>"
     )
+    assert "Claimed by" not in posted.description
+    assert answer(late) == (f"{NO} This request is closed.", True)
+    posted.thread.send.assert_not_awaited()
 
 
-async def test_wuwa_request_names_the_union_level_and_pings_the_claim_role(pool):
-    found = interaction(pool, roles=[1243801803032760320])
-    channel = found.client.get_channel.return_value
-    channel.send = AsyncMock()
-    channel.send.return_value.jump_url = "https://jump"
-    channel.send.return_value.create_thread = AsyncMock()
-    plain = MagicMock(author=found.client.user, embeds=[])
-    plain.delete = AsyncMock()
-    old = MagicMock(author=found.client.user)
-    old.embeds = [discord.Embed(title="Welcome to Wuthering Waves co-op! 🎉")]
-    old.delete = AsyncMock()
+async def test_unclaim_pressed_twice_unclaims_once_and_keeps_a_closed_request_closed(
+    cog, pool
+):
+    await enable(pool)
+    posted = Posted(f"{YES} *Claimed by <@61>* \n### EU Region Co-op Request")
+    client = MagicMock()
+    posted.content, posted.view = f"{YES} <@{REQUESTER}> no longer needs", "closed"
+    unclaim = find(coOpSystem.unclaim_view(), "unclaimsystem").callback
+    presses = [posted.press(pool, client, 61) for _ in range(3)]
+    shown = []
+    for press in presses:
+        press.message.content = coOpTexts.claimed(300)
+        press.edit_original_response = AsyncMock(
+            side_effect=lambda content, view: shown.append(content)
+        )
+        press.original_response = AsyncMock(
+            side_effect=lambda: SimpleNamespace(content=shown[-1])
+        )
+    await asyncio.gather(*(unclaim(press) for press in presses))
+    assert posted.description == "### EU Region Co-op Request"
+    assert posted.edits == 1 and posted.view == "closed"
+    posted.thread.send.assert_awaited_once_with("<@61> unclaimed this request.")
+    assert shown == [f"{YES} Request unclaimed."]
 
-    async def history(limit):
-        for past in (plain, old):
-            yield past
 
-    found.channel.history = history
-    found.channel.name = "co-op"
-    modal = coOpWuwaJinhsi.CoOpHelpModalWuwa(title="Request Co-op Help - SEA")
-    for name, value in (("uid", "8001"), ("wl", "40"), ("request", "boss")):
-        setattr(modal, name, MagicMock(__str__=lambda self, value=value: value))
-    await modal.on_submit(found)
-    sent = channel.send.await_args.kwargs
-    assert sent["content"].endswith(
-        "is requesting co-op help** - <@&1243801803032760320>"
-    )
-    assert [(field.name, field.value) for field in sent["embed"].fields] == [
-        ("UID", "> 8001"),
-        ("Union Level", "> UL40"),
-        ("Request", "> boss"),
+async def test_requests_at_once_leave_one_sticky_panel(cog, pool):
+    await enable(pool)
+    await store.stick_panel(pool, CHANNEL, 100)
+    client, place, sent = MagicMock(), MagicMock(id=CHANNEL), []
+    panel = MagicMock(content="panel", embeds=[])
+    panel.delete = AsyncMock()
+
+    async def fetch_message(message_id):
+        await asyncio.sleep(0)
+        return panel
+
+    async def send(content, embeds, view):
+        await asyncio.sleep(0)
+        sent.append(content)
+        return MagicMock(id=200 + len(sent))
+
+    place.fetch_message, place.send = fetch_message, send
+    submits = []
+    for _ in range(4):
+        found, _ = posting(pool, client=client)
+        found.channel = place
+        submits.append(found)
+    forms = [form("NA", "1", "8", "1", "boss") for _ in submits]
+    await asyncio.gather(*(one.on_submit(it) for one, it in zip(forms, submits)))
+    assert len(sent) == panel.delete.await_count and 1 <= len(sent) <= 4
+    assert [tuple(row) for row in await pool.fetch("SELECT * FROM coop_panels")] == [
+        (CHANNEL, 200 + len(sent))
     ]
-    assert answer(found) == (
-        f"{YES} Your co-op request was sent. [View it](https://jump).",
-        True,
-    )
-    plain.delete.assert_not_awaited()
-    old.delete.assert_awaited_once()
-    assert found.channel.send.await_args.kwargs["embed"].title == old.embeds[0].title
 
-    claim = request(pool, GUILD, [1243801803032760320], "SEA")
-    await coOpWuwaJinhsi.CoOpViewWuwa().accepthelpwuwa.callback(claim)
-    assert answer(claim) == (f"{YES} Request claimed. Coordinate in <#300>.", True)
+
+async def test_a_slow_database_or_enka_never_holds_the_form(cog, pool, monkeypatch):
+    await enable(pool)
+    await store.save_uid(pool, MEMBER, "800000001")
+    monkeypatch.setattr(coOpSystem, "FORM_WAIT", 0.05)
+
+    async def slow(uid):
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(coOpSystem, "world_level", slow)
+    found = interaction(pool)
+    await find(coOpSystem.panel_view(), "nasystem").callback(found)
+    modal = found.response.send_modal.await_args.args[0]
+    assert (modal.title, modal.uid.default, modal.level.default) == (
+        "Request Co-op Help - NA",
+        "",
+        "",
+    )
+
+    async def stuck(interaction):
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(coOpSystem, "place", stuck)
+    found = interaction(pool)
+    await find(coOpSystem.panel_view(), "nasystem").callback(found)
+    assert found.response.send_modal.await_args.args[0].uid.default == ""
+
+
+async def test_a_hung_call_does_not_keep_a_request_locked(cog, pool, monkeypatch):
+    await enable(pool)
+    monkeypatch.setattr(coOpSystem, "HOLD", 0.05)
+    posted, client = Posted(), MagicMock()
+    view = coOpSystem.request_view()
+    claim = find(view, "accepthelpsystem").callback
+    edit = posted.edit
+
+    async def hung(**changes):
+        await asyncio.sleep(30)
+
+    stuck = posted.press(pool, client, 61)
+    stuck.message.edit = hung
+    with pytest.raises(asyncio.TimeoutError):
+        await claim(stuck)
+    await view.on_error(stuck, asyncio.TimeoutError(), view.children[0])
+    assert answer(stuck) == (replies.WENT_WRONG, True)
+    stuck.guild.fetch_channel.assert_not_awaited()
+
+    after = posted.press(pool, client, 62)
+    assert after.message.edit == edit
+    await claim(after)
+    assert answer(after) == (f"{YES} Request claimed. Coordinate in <#300>.", True)
+    assert posted.description.count("Claimed by") == 1
+    assert not vars(client)["coop_turns"]
+
+
+async def test_a_failed_press_or_form_apologises(pool, caplog):
+    view = coOpSystem.request_view()
+    found = interaction(pool)
+    await view.on_error(found, RuntimeError("secret"), view.children[0])
+    assert answer(found) == (replies.WENT_WRONG, True)
+    found = interaction(pool)
+    modal = coOpSystem.RequestForm("NA")
+    await modal.on_error(found, RuntimeError("secret"))
+    assert answer(found) == (replies.WENT_WRONG, True)
+    assert "co-op button accepthelpsystem failed" in caplog.text
+
+
+async def test_what_is_sent_fits_discord_with_the_longest_real_data():
+    for region in coOpSystem.COLOURS:
+        modal = form(region, "9" * 10, "9", "99", "W" * 1000)
+        wires.check_modal(modal.to_dict())
+        assert len(modal.to_dict()["components"]) == 4
+        guild = MagicMock()
+        guild.name, guild.icon.url = "W" * 100, "https://cdn/icon.png"
+        embed = coOpSystem.request_embed(guild, modal)
+        lines = "".join(
+            coOpTexts.claim_line(MagicMock(mention=f"<@{2**64 - 1}>"))
+            for _ in range(coOpSystem.HELPERS)
+        )
+        embed.description = lines + embed.description
+        member = MagicMock(mention=f"<@{2**64 - 1}>")
+        hello = max(coOpSystem.HELLOS, key=len)
+        content = coOpTexts.asking(hello, member, 2**64 - 1)
+        for text in (content, coOpTexts.closed(content)):
+            for view in (coOpSystem.request_view(), coOpSystem.closed_view()):
+                wires.check(
+                    {
+                        "content": text,
+                        "embeds": [embed.to_dict()],
+                        "components": view.to_components(),
+                    }
+                )
+        assert len(embed.description) <= 4096 and len(embed) <= 6000
+        assert max(len(field.value) for field in embed.fields) == 1002 <= 1024
+        thread = f"{'W' * 32} - {coOpTexts.request_title(region)}"
+        assert len(thread) <= 100
+    for make in (coOpSystem.panel_view, coOpSystem.unclaim_view):
+        wires.check({"components": make().to_components()})
+    for said in (
+        coOpTexts.claimed(2**64 - 1),
+        coOpTexts.already_claimed(2**64 - 1),
+        coOpTexts.sent("https://discord.com/channels/" + "/".join(["9" * 20] * 3)),
+        coOpTexts.NO_ROLE,
+        coOpSystem.not_set_up(),
+        coOpSystem.no_channel(),
+    ):
+        assert len(said) <= 2000
 
 
 def test_help_reads_the_store():
@@ -1242,3 +1675,195 @@ async def test_turning_off_needs_no_manage_messages_as_disable_did(pool):
     without.permissions = discord.Permissions(manage_guild=True)
     await use(panel, control(panel, "Turn Off"), without)
     assert await row(pool) is None
+
+
+class Http:
+    """Answers the bot's own requests (send, fetch, edit, thread) from the wire's messages, as Discord would."""
+
+    def __init__(self, wire):
+        self.wire, self.calls, self.threads = wire, [], {}
+
+    async def request(self, route, **more):
+        payload, parts = more.get("json"), route.url.split("/")
+        self.calls.append((route.method, route.path))
+        await asyncio.sleep(0)
+        if route.path == "/channels/{channel_id}/messages":
+            wires.check(payload)
+            return {**self.wire.store(None, payload), "channel_id": parts[-2]}
+        if route.path == "/channels/{channel_id}/messages/{message_id}/threads":
+            thread = {
+                "id": parts[-2],
+                "guild_id": str(wires.GUILD),
+                "parent_id": str(wires.CHANNEL),
+                "owner_id": str(wires.BOT),
+                "type": 11,
+                "name": payload["name"],
+                "message_count": 0,
+                "member_count": 1,
+                "thread_metadata": {
+                    "archived": False,
+                    "auto_archive_duration": payload["auto_archive_duration"],
+                    "archive_timestamp": "2024-01-02T00:00:00+00:00",
+                    "locked": False,
+                },
+            }
+            self.threads[int(parts[-2])] = thread
+            return thread
+        if route.path == "/channels/{channel_id}":
+            return self.threads[int(parts[-1])]
+        key = int(parts[-1])
+        if route.method == "GET":
+            return self.wire.messages[key]
+        if route.method == "DELETE":
+            return self.wire.messages.pop(key)
+        wires.check(payload)
+        self.edits = getattr(self, "edits", 0) + 1
+        stamp = f"2024-01-02T00:00:{self.edits:02}+00:00"
+        return self.wire.store(key, {**payload, "edited_timestamp": stamp}, True)
+
+
+def said_privately(wire, token):
+    """Gives the texts sent privately through one interaction."""
+    return [
+        (payload.get("data") or payload)["content"]
+        for (_, _, payload), url in zip(wire.requests, wire.urls)
+        if token in url.split("/")
+        and ((payload.get("data") or payload).get("flags") or 0) & wires.EPHEMERAL
+        and (payload.get("data") or payload).get("content")
+    ]
+
+
+async def quiet():
+    """Waits until every press and form discord.py is handling has run to its end."""
+    me = asyncio.current_task()
+
+    def working():
+        """Gives the tasks still handling something, leaving out the 15 minute timers of private buttons."""
+        tasks = asyncio.all_tasks() - {me}
+        return [task for task in tasks if "timeout_task" not in repr(task.get_coro())]
+
+    while working():
+        await asyncio.wait(working(), timeout=5)
+
+
+async def test_the_whole_flow_through_discord_py_from_a_panel_posted_before(
+    pool, monkeypatch
+):
+    """A member requests, helpers claim at once, one unclaims, the member closes, all as real interactions."""
+    from utils import persistent
+
+    await store.create(pool)
+    wire = wires.Wire(monkeypatch)
+    wire.client.pool = pool
+    http = Http(wire)
+    monkeypatch.setattr(wire.client.http, "request", http.request)
+    monkeypatch.setattr(coOpSystem, "world_level", AsyncMock(return_value=7))
+    for make in persistent.views:
+        if "CoOp" in getattr(make, "__module__", ""):
+            wire.client.add_view(make())
+    helper = wires.LOW_ROLE
+    await store.enable(pool, wires.GUILD, wires.CHANNEL, helper, helper, helper, 4)
+    await store.save_uid(pool, wires.AMY, "800000001")
+
+    def press(custom_id, message, who, roles=()):
+        data = {"custom_id": custom_id, "component_type": 2}
+        payload = wire.payload(3, data, who, message)
+        payload["member"] = wires.member(who, roles)
+        wire.state.parse_interaction_create(payload)
+        return payload["token"]
+
+    old_button = {"type": 2, "style": 1, "label": "North America", "custom_id": "x"}
+    row = {"type": 1, "components": [{**old_button, "custom_id": "eusystem"}]}
+    panel = int(wire.store(None, {"content": "old panel", "components": [row]})["id"])
+    await store.stick_panel(pool, wires.CHANNEL, panel)
+
+    press("eusystem", panel, wires.AMY)
+    await quiet()
+    modal = wire.modal()
+    assert modal["title"] == "Request Co-op Help - EU"
+    boxes = [row["components"][0] for row in modal["components"]]
+    assert [(box["label"], box.get("value")) for box in boxes] == [
+        ("Your UID", "800000001"),
+        ("Your World Level", "7"),
+        ("Number of Runs", None),
+        ("Your Help Request", None),
+    ]
+    token = await wire.submit(panel, "800000001", "7", "3", "W" * 1000)
+    await quiet()
+    assert said_privately(wire, token)[-1].startswith(
+        f"{YES} Your co-op request was sent. [View it]("
+    )
+    assert panel not in wire.messages
+    (request_id,) = http.threads
+    posted = wire.messages[request_id]
+    assert posted["content"].endswith(f"is requesting co-op help** - <@&{helper}>")
+    assert http.threads[request_id]["name"] == "u7 - EU Region Co-op Request"
+    ids = [
+        one["custom_id"]
+        for one in wires.flat(posted["components"])
+        if "custom_id" in one
+    ]
+    assert ids == ["accepthelpsystem", "closehelpsystem", "copyrawuidsystem"]
+    new_panel = await pool.fetchval("SELECT message_id FROM coop_panels")
+    assert wire.messages[new_panel]["content"] == "old panel" and new_panel != panel
+
+    tokens = [
+        press("accepthelpsystem", request_id, who, [helper])
+        for who in (wires.BEN, 11, wires.BEN)
+    ]
+    outsider = press("accepthelpsystem", request_id, 12)
+    own = press("accepthelpsystem", request_id, wires.AMY, [helper])
+    await quiet()
+    description = wire.messages[request_id]["embeds"][0]["description"]
+    assert description.startswith(
+        f"{YES} *Claimed by <@11>* \n{YES} *Claimed by <@{wires.BEN}>* \n### EU"
+    )
+    claimed = f"{YES} Request claimed. Coordinate in <#{request_id}>."
+    assert [said_privately(wire, token)[-1] for token in tokens] == [
+        claimed,
+        claimed,
+        coOpTexts.already_claimed(request_id),
+    ]
+    assert said_privately(wire, outsider) == [coOpTexts.NO_ROLE]
+    assert said_privately(wire, own) == [coOpTexts.OWN_REQUEST]
+    thread_posts = [
+        payload["content"]
+        for payload in wire.messages.values()
+        if payload["content"].endswith("claimed this request.")
+    ]
+    assert sorted(thread_posts) == sorted(
+        f"<@{who}> claimed this request." for who in (wires.BEN, 11)
+    )
+
+    reply = next(
+        key for key, payload in wire.messages.items() if payload["content"] == claimed
+    )
+    unclaims = [press("unclaimsystem", reply, wires.BEN) for _ in range(2)]
+    await quiet()
+    description = wire.messages[request_id]["embeds"][0]["description"]
+    assert description.startswith(f"{YES} *Claimed by <@11>* \n### EU")
+    assert wire.messages[reply]["content"] == f"{YES} Request unclaimed."
+    assert wire.messages[reply]["components"] == [] and len(unclaims) == 2
+
+    copied = press("copyrawuidsystem", request_id, 12)
+    refused = press("closehelpsystem", request_id, 12)
+    await quiet()
+    assert said_privately(wire, copied) == ["800000001"]
+    assert said_privately(wire, refused) == [coOpTexts.NOT_REQUESTER]
+    for _ in range(2):
+        press("closehelpsystem", request_id, wires.AMY)
+    late = press("accepthelpsystem", request_id, 13, [helper])
+    await quiet()
+    closed = wire.messages[request_id]
+    assert closed["content"] == (
+        f"{YES} <@{wires.AMY}> no longer needs co-op help. "
+        "<:resolved:1364813186028797984>"
+    )
+    (button,) = wires.flat(closed["components"])[1:]
+    assert (button["label"], button["disabled"]) == ("Request Closed", True)
+    assert closed["embeds"][0]["description"].startswith(f"{YES} *Claimed by <@11>*")
+    assert said_privately(wire, late) == [coOpTexts.ALREADY_CLOSED]
+    edits = [call for call in http.calls if call[0] == "PATCH"]
+    assert len(edits) == 4
+    for view in list(wire.state._view_store._synced_message_views.values()):
+        view.stop()

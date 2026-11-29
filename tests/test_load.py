@@ -20,3 +20,13 @@ def extensions():
 def test_extension_imports_and_has_setup(extension, firebase):
     module = importlib.import_module(extension)
     assert callable(getattr(module, "setup", None))
+
+
+def test_text_and_level_cards_load_without_pillow_names():
+    """PIL stays lazy: neither file keeps a Pillow name at module level."""
+    from commands.Custom import levelUp
+    from commands.Utility import text
+
+    for module in (text, levelUp):
+        for name in ("Image", "ImageDraw", "ImageFont", "ImageChops", "ImageColor"):
+            assert not hasattr(module, name)

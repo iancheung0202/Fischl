@@ -4,7 +4,7 @@ Every system gets one `/<system> settings` command that opens one panel. The pan
 
 | Block | File | What it gives |
 |---|---|---|
-| Panel base | `shared/Utility/panels.py` | `Panel`, `Setting`, `box` |
+| Panel base | `shared/Utility/panels.py` | `Panel`, `Setting`, `Heading`, `Note`, `box` |
 | Message designer | `shared/Utility/designer.py` | `open`, `blank`, and the stored formats `TAG_THANKS`, `VANITY_THANKS`, `BOOSTER_THANKS`, `PARTNER_PANEL`, `COOP_PANEL` |
 | Pickers | `shared/Utility/pickers.py` | `role_select`, `channel_select`, `picked`, `role_problem`, `channel_problem`, `read_color`, `color_name` |
 | Durations and dates | `shared/Utility/times.py` | `parse_duration`, `format_duration`, `parse_when`, `zone_of`, `stamp` |
@@ -15,7 +15,7 @@ All of it lives under `shared/`, so Tickets, Welcome and Boosters can use it in 
 ## Rules for every panel
 
 1. One command, `/<system> settings`, for members with Manage Server. It calls `YourPanel.open(interaction)` and nothing else.
-2. The panel always shows, in this order, its title, one sentence saying what the system does, the Status line with **Turn On** or **Turn Off**, then one line per setting. A setting shows its name, its value in words (a mention, `1 hour and 30 minutes`, `Not set`) and its control.
+2. The panel is laid out by the base as [The layout](#the-layout) says. A panel declares its title, its settings and its tabs, and never places a component itself.
 3. Buttons are worded the same everywhere. **Turn On** and **Turn Off** for the system, **Change** and the setting's name for a form (**Change Wait**), **Edit Message** for the designer, **Save** and **Cancel** inside the designer, **Turn Off** and **Cancel** on the question before turning off.
 4. Confirm only before data is deleted. Turning off asks through `confirm()` with a question that names exactly what is deleted. Changing a value does not ask.
 5. A change shows in the panel, which is drawn again after every press. Do not send a "saved" message as well. Send a message only to refuse, with `say(interaction, f"{NO} What is wrong, and how to fix it.")`.
@@ -23,30 +23,87 @@ All of it lives under `shared/`, so Tickets, Welcome and Boosters can use it in 
 7. A message a system sends (a thank-you, a greeting, a panel) is edited in the designer, never in a modal of five text boxes.
 8. Wording follows [voice.md](voice.md).
 
+## The layout
+
+This is binding for every settings panel. `/ticket settings` was the model: short lines, a name beside its value, nothing explained twice. The base draws all of it from what the panel declares, so a panel cannot look different from the others.
+
+```
+## 🎁 Chests                                     [✖ Turn Off]
+✔ **On** in #general
+A member who chats in this channel earns a chest of Mora once a day.
+──────────────────────────────────────────────────────────────
+**Messages for a Chest:** 4 to 6 messages
+**Upgrade Tries:** 4
+**Streak Bonus:** +100 a day, up to 10,000
+*These settings apply to every channel of the server.*
+[Change Messages] [Change Tries] [Change Bonus]
+### Chest Tiers
+**Names:** Common, Exquisite, Precious, Luxurious
+**Rewards:** `2,500` `7,500` `15,000` `30,000`
+[Change Names] [Change Rewards]
+
+══════════════════════════════════════════════════════════════
+[✔ Minigames] [✔ Chests] [✖ Sigils]
+```
+
+✔ and ✖ stand for the bot's own `YES` and `NO` emotes (`ON_DOT` and `OFF_DOT` in the base), which mark on and off everywhere: under the title, on the switch and on a tab.
+
+From top to bottom:
+
+1. **Title.** `## <emoji> <Title>`, one emoji from `emoji`, Title Case, no "Settings" after it.
+2. **State and switch.** Under the title, `{YES} **On**` or `{NO} **Off**`, followed by `scope` when the panel is about one place (`in #general`). **Turn Off** (red, with `NO`) or **Turn On** (green, with `YES`) sits beside the title, top right, and nowhere else. The frame is green when on and gray when off. A page that cannot be turned on or off (`status = False`) has neither.
+3. **What it does.** `intro`, one sentence in normal text. It is the only explanation on the panel.
+4. **A thin line,** then the settings.
+5. **Settings.** One line each, `**Name:** value`, all lines of a group in one block. A value is shown the Discord way: a mention, `1 hour and 30 minutes`, a `stamp`, `Not set`. Numbers in a list go in `code` boxes. No sentence follows a value; what a moderator needs to know once goes in the form (`hint`), in a select's placeholder or option descriptions, or in one `Note`, shown in italics under the line it is about. A list (roles, members, snippets) is given as a plain text among the settings and shown as it is.
+6. **Controls of the group,** directly under its lines and in the order of its settings. Each select has its own row and a placeholder that names its setting ("Select the wish channel"). Buttons share rows of up to five. When two buttons of a page would read the same (**Edit Item** for every item, **Turn Off** for every switch), each button goes beside its own line instead, and `Setting(..., alone=True)` asks for that for one entry. Buttons are gray; red is only for one that deletes or turns off, and it is the last of its row; green is only **Turn On**; blue is only the open tab.
+7. **Groups.** `Heading("Chest Tiers")` starts a new group, shown as `### Chest Tiers`, with its own lines and controls. Use one when a page has more than about five settings or two kinds of them.
+8. **Pages of settings.** Five gray buttons in one row under the last group, only when there are more than 10 settings: first page, **Previous**, **Page 1 of 3**, **Next**, last page. The first two are disabled on the first page and the last two on the last; pages never wrap round. `panels.pager()` is the only place this row is built, and `utils/pagination.py` uses the same labels and emoji for embed lists. The arrows are Fischl's own emotes on every bot; Discord takes a button's emote from any server.
+9. **The divider,** a line with large spacing, then **the bottom row.** It holds the ways to another page and nothing else: one `tab` per page of the panel, in a fixed order, the open one blue and the others gray, or `back` (↩️ **Back**) alone on a page opened from inside a page. A panel with one page has no divider and no bottom row.
+10. **Expiry.** `EXPIRED` under everything. Every button and select stays where it was, disabled; a link button stays usable. Nothing is removed and the text above does not change. The same goes for a question from `confirm()` nobody answered, and for the message designer.
+11. **Small text.** `-# ` is a last resort, for a footnote that would read as a setting in any other style. The base writes none: the intro is normal text, a note is italics, a group has a `###` heading, a name is bold. Before using it, try those.
+12. **Emoji on buttons.** On a settings panel (a `Panel` subclass) a button that does something (**Add**, **Edit**, **Remove**, **Change …**, **Save**) carries no emoji; its label says it. A button that goes somewhere carries its emoji: a tab, ↩️ **Back**, the five page buttons, a link. A button that shows a state carries its emote: `YES` on **Turn On**, `NO` on **Turn Off**, the out-of-stock emote on a sold-out item. The red **Turn Off** of the question that follows carries `NO` too. Outside the settings panels, the buttons members play with (the minigames, the chest, the drop pack, a hug, the ticket buttons) and the buttons of the message editor and the message designer carry an emoji that pictures what the button does: 🎲 **Roll Dice**, 💰 **Claim**, 💾 **Save**. In one such view either every button has an emoji or none has; when you add a button to a view whose buttons have one, give it a fitting one too. The designer and the embed editor use the same emoji for the same thing: 📝 text, 🖼️ images, 📋 fields, 🔗 links, 💾 **Save**. **Cancel** has no emoji anywhere, whatever the other buttons of its view have. The co-op request buttons (**Claim**, **Unclaim**, **Close Request**, **Copy UID**) are posted in servers already and stay as they are, all without one.
+
+The same in every state:
+
+| State | What the panel shows |
+|---|---|
+| Never set up, nothing to show | Title, `{NO} **Off**`, the intro, the line `start` ("Press **Turn On** to set it up."), and **Turn On**. |
+| Never set up, something must be picked first | The same, with the settings as `Not set`, their controls, and a `Note` saying what to pick before **Turn On**. |
+| Turned off, settings kept | Like on, with `{NO} **Off**`, the gray frame and **Turn On**. The settings stay changeable. |
+| On | `{YES} **On**`, the green frame, **Turn Off**. |
+
+The same workflow everywhere:
+
+- **Change a value:** pick in a select, or press **Change <Name>** and send the form. The value is saved at once and the panel is drawn again with it. Nothing else is sent, no "saved" message and no Save button. The message designer is the one place with **Save** and **Cancel**.
+- **Refused value:** a private `{NO} What is wrong, and how to fix it.`, and the panel keeps the old value.
+- **Delete or turn off:** a red button, then the question from `ask()` or `confirm()` that names what is deleted, with the same verb on its button (**Turn Off**, **Remove Boost**) and **Cancel**. The answer replaces the question, `{YES} Chests turned off.` or `Cancelled, nothing was changed.`
+- **Another page:** a tab or **Back** in the bottom row. The panel is edited in place and never sends a second message for a page of the same panel.
+- **Another member's press, a press during a save, 14 minutes without a press:** as under [What the base does for you](#what-the-base-does-for-you).
+
 ## What the base does for you
 
 - Every press is acknowledged before your handler runs, so a save may take longer than three seconds and nothing shows "interaction failed". Because of that, answer in a handler with `say()` and never with `interaction.response`.
 - Only the member who opened the panel can press. Anyone else gets `NOT_YOURS`.
 - A handler that raises is logged, and the member gets the apology in `apology`. Fischl's own systems set `apology = WENT_WRONG` from `utils.replies`, which adds the support server link.
-- 14 minutes after the last press the controls are disabled and the panel says `EXPIRED`. Discord stops accepting edits a minute later, so the notice always arrives. A form sent after that still saves, and the member gets a fresh panel.
+- 14 minutes after the last press the controls are disabled where they are and the panel says `EXPIRED` under them. Discord stops accepting edits a minute later, so the notice always arrives. A form sent after that still saves, and the member gets a fresh panel.
 - `refresh(interaction)` reads the settings again and redraws. It runs after every handler; call it yourself only from somewhere else, such as the designer's `done`.
 - While a handler runs, another press on the panel, or a form sent to it, is not run: the member is told `I'm still working on your last press. Try again in a moment.` So a double press saves once.
 - A handler that deletes something asks first with `press = await self.ask(interaction, "Remove this group? This deletes its partners.", "Remove")`, not with `confirm()` directly. `ask` gives what `confirm()` gives (the press to answer on, or `None`), and while the question is open the rest of the panel, Turn Off included, keeps working. A handler that calls `confirm()` itself holds the whole panel for up to a minute.
 - A form left open is dropped after 14 minutes, like the panel.
-- A value longer than 300 characters is cut with `…`, before a mention, emoji or timestamp it would otherwise break. Show a long text (a sticky message, a greeting) as its first line or as `Opens with a preview.`, and let the designer show the whole of it.
+- A value longer than 300 characters is cut with `…`, before a mention, emoji or timestamp it would otherwise break. Show a long text (a sticky message, a greeting) as its first line or as `Written`, and let the designer show the whole of it.
 - A panel that Discord would refuse raises `ValueError` when it is drawn, naming its class and its size, so a test of your panel catches it. It can only happen with very long names or an `intro` of thousands of characters, or when a subclass adds components of its own.
 
 ### More than 10 settings
 
-One message holds 40 components and 4000 characters, which is room for 10 settings. `settings()` may return more: from the 11th on, the base shows 8 to a page with **Previous**, **Page 1 of 3** and **Next** under them. Nothing has to be written for it. Put the settings in a fixed order, so a page shows the same ones after each press.
+One message holds 40 components and 4000 characters, which is room for 10 settings with a select each, five groups and a full bottom row. `settings()` may return more: from the 11th on, the base shows 8 to a page with the five page buttons under them. A panel that already fills all 40 components says it has expired on a line under its last text instead of under a line of its own. A `Heading` goes with the setting after it and a `Note` with the one before. Nothing has to be written for it. Put the settings in a fixed order, so a page shows the same ones after each press.
 
 For a list that grows without end (sticky messages, partner groups), prefer a second panel to many pages. Give the first panel one setting whose button opens the second, a `Panel` subclass of its own that lists the entries:
 
 ```python
-panels.Setting("Groups", f"{len(groups)} groups", self.button("Manage Groups", GroupsPanel.open))
+panels.Setting("Groups", f"{len(groups)} groups", self.opens("Manage Groups", GroupsPanel))
 ```
 
-The second panel opens as its own private message under the first, with its own pages and expiry. It sets `status = False`, which leaves out the Status line, so it needs no `turn_on`, `turn_off` or `off_warning`, and its `load` only reads the entries.
+The second panel takes the place of the first in the same message, with its own pages. Its bottom row, under the large divider, is **Back** alone, which shows the first panel again, read fresh; the base adds it, so the second panel writes nothing for it. While the second is open the first has no timer; when the second expires both end. A panel opens another as a separate private message only where it cannot share one: from a public message (the shop and milestone lists open their admin panels privately), or into the message designer, whose preview is an embed message that a panel's message cannot turn into. The second panel sets `status = False`, which leaves out On, Off and the switch, so it needs no `turn_on`, `turn_off` or `off_warning`, and its `load` only reads the entries.
 
 Your subclass keeps no arguments of its own in `__init__`, because the base makes a fresh panel with `type(self).open(interaction)` when the old one expired. Read everything in `load`.
 
@@ -77,6 +134,7 @@ class CheckInPanel(panels.Panel):
     """The /check-in settings panel."""
 
     title = "Check-Ins"
+    emoji = "📍"
     intro = "Members press a button on the check-in message and get a role for a while."
     apology = WENT_WRONG
 
@@ -96,21 +154,31 @@ class CheckInPanel(panels.Panel):
             panels.Setting(
                 "Channel",
                 f"<#{channel}>" if channel else "Not set",
-                self.channel_select(self.set_channel, channel),
+                self.channel_select(
+                    self.set_channel, channel, placeholder="Select the check-in channel"
+                ),
             ),
             panels.Setting(
                 "Role",
                 f"<@&{role}>" if role else "Not set",
-                self.role_select(self.set_role, role),
+                self.role_select(
+                    self.set_role, role, placeholder="Select the check-in role"
+                ),
             ),
             panels.Setting(
                 "Keep Role For",
                 times.format_duration(keep),
-                self.form("Change Time", "Keep Role For", [typed], self.set_keep),
+                self.form(
+                    "Change Time",
+                    "Keep Role For",
+                    [typed],
+                    self.set_keep,
+                    hint="How long a member keeps the role, such as 12h or 2d.",
+                ),
             ),
             panels.Setting(
                 "Message",
-                "Opens with a preview.",
+                "Opens with a preview",
                 self.button("Edit Message", self.edit_message),
             ),
         ]
@@ -200,7 +268,9 @@ async def setup(bot):
 What to copy from it:
 
 - `load` reads, `settings` only turns what was read into lines. Blocking reads (Firebase, `requests`) go through `asyncio.to_thread` in `load` and in the handlers.
-- `self.button(label, handler)` runs `handler(interaction)`. `self.form(label, title, boxes, handler)` opens a modal and runs `handler(interaction, *typed)`. `self.role_select(handler, current)` and `self.channel_select(handler, current)` run `handler(interaction, picked or None)`, and refuse by themselves a role I can't give or a channel I can't post in. `self.choice(handler, {value: label}, current)` is a plain menu.
+- `settings()` returns `Setting(name, value, control)` lines, and between them `Heading(text)` and `Note(text)`. A setting's control is one button or select, a list of them, or nothing. A setting with an empty name is its value alone, for a list under a heading.
+- `tabs()` returns the bottom row: `self.tab(label, handler, opened, emoji)` for each page, or `[self.back(handler)]`. The handler sets which page is shown and the base draws it.
+- `self.button(label, handler)` runs `handler(interaction)`. `self.form(label, title, boxes, handler, hint=...)` opens a modal and runs `handler(interaction, *typed)`; `hint`, up to 100 characters, explains the setting under the first box. `self.role_select(handler, current)` and `self.channel_select(handler, current)` run `handler(interaction, picked or None)`, and refuse by themselves a role I can't give or a channel I can't post in. `self.choice(handler, {value: label}, current)` is a plain menu.
 - A role that is only mentioned and never given takes `assignable=False`. A channel that needs more than sending takes `needs=("view_channel", "send_messages", "embed_links")`, and a category takes `types=(discord.ChannelType.category,)`.
 - A select shows the role or channel set now as picked, unless the server no longer has it.
 - A select shows as picked no more than it takes, so a stored list longer than `max_values` still opens.
@@ -234,7 +304,7 @@ The designer refuses to save what Discord would refuse to post: an image link or
 
 A text longer than its box in **Edit Text** (a description of 4001 to 4096 characters) shows cut in the box, and is kept whole unless the member changes it.
 
-14 minutes after the last press that redrew it, the designer says it has expired. A form sent after that still counts, and brings the designer back.
+14 minutes after the last press that redrew it, the designer disables its controls where they are and says it has expired under the preview. A form sent after that still counts, and brings the designer back.
 
 ### Stored formats
 

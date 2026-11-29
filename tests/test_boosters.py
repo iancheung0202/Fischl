@@ -24,8 +24,9 @@ from shared.Boosters.booster import (
     script,
 )
 from shared.Utility import panels
+from shared.Utility.replies import NO, YES
 from tests import pressing
-from tests.pressing import control, use
+from tests.pressing import control, entries, notes, use
 
 GUILD, AMY, BEN = 5, 7, 8
 SYSTEM, PUBLIC, LOG, BASE = 50, 51, 52, 60
@@ -432,7 +433,7 @@ async def test_panel_submit_and_reset(firebase, monkeypatch):
     asked, _ = agree(monkeypatch, answer=False)
     await view.reset_button.callback(it)
     assert asked.call_args.args[1:] == (
-        "Reset your auto response? Your saved response will be deleted.",
+        "Reset your auto response? Your saved response will be removed.",
         "Reset",
     )
     assert firebase(f"Booster Role/{GUILD}/autoresponses/{AMY}").get()
@@ -809,7 +810,7 @@ async def test_the_auto_response_panel_says_what_it_does(firebase):
     assert embed.fields[2].value == (
         "Staff are reviewing your response. You can change it once they answer."
     )
-    assert embed.footer.text == "This panel closes after 3 minutes."
+    assert embed.footer.text == "The buttons turn off after 3 minutes."
 
 
 # The /boosterrole settings panel.
@@ -886,12 +887,9 @@ async def panel_of():
 
 
 def texts(panel):
-    """Gives everything a panel says, one text per block."""
-    return [
-        item.content
-        for item in panel.walk_children()
-        if isinstance(item, discord.ui.TextDisplay)
-    ]
+    """Gives what the panel does, its title with On or Off, then a text per line of its settings."""
+    head, intro, *lines = entries(panel)
+    return [intro, head, *lines]
 
 
 def labels(panel):
@@ -923,14 +921,16 @@ def refused(it):
 
 
 INTRO = (
-    "## Booster Roles\nI thank members who boost the server. Boosters can ask for a"
+    "I thank members who boost the server. Boosters can ask for a"
     " role of their own and for an auto response, and staff approve every request."
 )
+OFF, ON = f"## 💎 Booster Roles\n{NO} **Off**", f"## 💎 Booster Roles\n{YES} **On**"
+START = "Press **Turn On** to set it up."
 
 
 async def test_panel_when_off(firebase, panel_of):
     panel = await panel_of(town())
-    assert texts(panel) == [INTRO, "**Status**\nTurned off"]
+    assert texts(panel) == [INTRO, OFF, START]
     assert labels(panel) == ["Turn On"]
     assert panel.on is False
 
@@ -942,22 +942,22 @@ async def test_panel_shows_every_value_of_a_server_set_up_with_the_old_commands(
     panel = await panel_of(town())
     assert texts(panel) == [
         INTRO,
-        "**Status**\nTurned on",
-        "**Custom Roles Go Above**\n<@&60>",
-        "**Discord's Boost Messages**\n<#50>",
-        "**Thank-You Channel**\n<#51>",
-        "**Thank-You Message**\nOpens with a preview.",
-        "**Staff Channel**\n<#52>",
-        "**Custom Roles**\n2 roles, 1 request waiting",
-        "**Auto Responses**\n1 response, 1 request waiting",
+        ON,
+        "**Custom Roles Go Above:** <@&60>",
+        "**Discord's Boost Messages:** <#50>",
+        "**Thank-You:** <#51>",
+        "**Staff:** <#52>",
+        "**Thank-You Message:** Written",
+        "**Custom Roles:** 2 roles, 1 request waiting",
+        "**Auto Responses:** 1 response, 1 request waiting",
     ]
     assert labels(panel) == [
         "Turn Off",
-        "Select a role",
-        "Select a channel",
-        "Select a channel",
+        "Select the role custom roles go above",
+        "Where Discord posts its own boost messages",
+        "Where I post the thank-you message",
+        "Where staff approve requests and read the log",
         "Edit Message",
-        "Select a channel",
         "View Roles",
         "View Responses",
     ]
@@ -979,24 +979,20 @@ async def test_panel_just_turned_on_and_with_deleted_role_and_channels(
     firebase(f"Booster Role/{GUILD}").set({"base_role": BASE})
     panel = await panel_of(town())
     assert texts(panel)[2:] == [
-        "**Custom Roles Go Above**\n<@&60>",
-        "**Discord's Boost Messages**\nNot set. Pick the channel where Discord posts"
-        " its own boost messages.",
-        "**Thank-You Channel**\nNot set. Pick where I post the thank-you message.",
-        "**Thank-You Message**\nNot set",
-        "**Staff Channel**\nNot set. Pick where staff approve requests and read the"
-        " booster log.",
-        "**Custom Roles**\nNone yet",
-        "**Auto Responses**\nNone yet",
+        "**Custom Roles Go Above:** <@&60>",
+        "**Discord's Boost Messages:** Not set",
+        "**Thank-You:** Not set",
+        "**Staff:** Not set",
+        "**Thank-You Message:** Not set",
+        "**Custom Roles:** None yet",
+        "**Auto Responses:** None yet",
     ]
     firebase(f"Booster Role/{GUILD}").set({**CONFIG, "base_role": 61, "log": 59})
     panel = await panel_of(town())
     assert texts(panel)[2] == (
-        "**Custom Roles Go Above**\nThe role was deleted. Pick another one."
+        "**Custom Roles Go Above:** The role was deleted. Pick another one."
     )
-    assert texts(panel)[6] == (
-        "**Staff Channel**\nThe channel was deleted. Pick another one."
-    )
+    assert texts(panel)[5] == ("**Staff:** The channel was deleted. Pick another one.")
     sent = [select.to_component_dict() for select in selects(panel)]
     assert "default_values" not in sent[0] or sent[0]["default_values"] == []
 
@@ -1006,10 +1002,8 @@ async def test_panel_says_when_the_bot_is_below_the_role(firebase, panel_of):
     guild = town()
     guild.me.top_role = Rank(1, 2, "Bot")
     panel = await panel_of(guild)
-    assert texts(panel)[2] == (
-        "**Custom Roles Go Above**\n<@&60>\nMy highest role is not above this one, so"
-        " I can't create custom roles. Move my role above it."
-    )
+    assert texts(panel)[2] == "**Custom Roles Go Above:** <@&60>"
+    assert notes(panel) == [module.BELOW]
 
 
 async def test_turn_on_uses_the_booster_role_and_keeps_what_was_there(
@@ -1020,7 +1014,7 @@ async def test_turn_on_uses_the_booster_role_and_keeps_what_was_there(
     it = tap(guild)
     await use(panel, control(panel, "Turn On"), it)
     assert firebase(f"Booster Role/{GUILD}").get() == {"base_role": BASE}
-    assert panel.on and "**Status**\nTurned on" in texts(panel)
+    assert panel.on and ON in texts(panel)
     it.followup.send.assert_not_awaited()
 
 
@@ -1064,13 +1058,13 @@ async def test_a_record_without_its_role_is_shown_and_turn_on_brings_it_back(
     guild = town()
     panel = await panel_of(guild)
     assert texts(panel)[1:] == [
-        "**Status**\nTurned off",
-        "**Kept From Before**\nThe thank-you message, 1 auto response. Turn on to use"
+        OFF,
+        "**Kept From Before:** The thank-you message, 1 auto response. Turn on to use"
         " them again.",
     ]
     await use(panel, control(panel, "Turn On"), tap(guild))
     assert firebase(f"Booster Role/{GUILD}").get() == {**left, "base_role": BASE}
-    assert "**Thank-You Message**\nOpens with a preview." in texts(panel)
+    assert "**Thank-You Message:** Written" in texts(panel)
 
 
 async def test_each_channel_is_picked_and_cleared(firebase, panel_of):
@@ -1083,7 +1077,7 @@ async def test_each_channel_is_picked_and_cleared(firebase, panel_of):
         it = await pick(panel, selects(panel)[index], guild, new)
         it.followup.send.assert_not_awaited()
         assert firebase(f"Booster Role/{GUILD}").get() == {**FULL, key: new}
-        assert f"<#{new}>" in texts(panel)[index + 2 + (index == 3)]
+        assert f"<#{new}>" in texts(panel)[index + 2]
         await pick(panel, selects(panel)[index], guild, None)
         saved = firebase(f"Booster Role/{GUILD}").get()
         assert key not in saved and saved == {k: v for k, v in FULL.items() if k != key}
@@ -1128,7 +1122,7 @@ async def test_the_role_custom_roles_go_above_is_picked(firebase, panel_of):
     it = await pick(panel, selects(panel)[0], guild, 71)
     it.followup.send.assert_not_awaited()
     assert firebase(f"Booster Role/{GUILD}").get() == {**CONFIG, "base_role": 71}
-    assert texts(panel)[2] == "**Custom Roles Go Above**\n<@&71>"
+    assert texts(panel)[2] == "**Custom Roles Go Above:** <@&71>"
     await pick(panel, selects(panel)[0], guild, None)
     assert firebase(f"Booster Role/{GUILD}/base_role").get() == 71
 
@@ -1172,7 +1166,7 @@ async def test_a_change_after_turning_off_elsewhere_saves_nothing(firebase, pane
     firebase(f"Booster Role/{GUILD}").delete()
     await pick(panel, selects(panel)[1], guild, PUBLIC)
     assert firebase("Booster Role").get() is None
-    assert texts(panel)[1] == "**Status**\nTurned off"
+    assert texts(panel)[1] == OFF
 
 
 async def design(panel, guild):
@@ -1241,7 +1235,7 @@ async def test_the_message_is_designed_previewed_and_sent_as_saved(firebase, pan
         "image": "",
     }
     assert firebase(f"Booster Role/{GUILD}").get() == {**CONFIG, "embed": saved}
-    assert "**Thank-You Message**\nOpens with a preview." in texts(panel)
+    assert "**Thank-You Message:** Written" in texts(panel)
     amy = person()
     message = MagicMock(type=discord.MessageType.premium_guild_subscription)
     message.guild, message.author = server([amy]), amy
@@ -1383,7 +1377,7 @@ async def test_turn_off_deletes_what_the_old_disable_deleted(
     answer.edit_original_response.assert_awaited_once_with(
         content=f"{module.YES} Booster Roles turned off.", view=None
     )
-    assert texts(panel) == [INTRO, "**Status**\nTurned off"]
+    assert texts(panel) == [INTRO, OFF, START]
 
 
 async def test_turn_off_cancelled_or_without_manage_roles_changes_nothing(
@@ -1458,3 +1452,13 @@ async def test_approving_a_response_after_the_staff_channel_was_cleared(firebase
     await AutoResponseApprovalView().approve.callback(it)
     assert said(it.followup.send) == module.NO_LOG
     assert firebase(f"Booster Role/{GUILD}").get() == saved
+
+
+async def test_a_timed_out_panel_keeps_its_buttons_greyed_out():
+    view = AutoResponsePanelView(AMY, "active", {"response": "y"})
+    view.message = MagicMock(edit=AsyncMock(), delete=AsyncMock())
+    await view.on_timeout()
+    view.message.edit.assert_awaited_once_with(view=view)
+    view.message.delete.assert_not_awaited()
+    assert view.setup_button.disabled and view.reset_button.disabled
+    await AutoResponsePanelView(AMY, "not_set").on_timeout()

@@ -32,10 +32,8 @@ PLACEHOLDERS = {
 # What the preview shows for the role while none is chosen.
 NO_ROLE = SimpleNamespace(mention="@role", name="role", members=[])
 INTRO = "Members who put your server's invite link in their status get a role."
-SAVED_INTRO = (
-    f"{INTRO}\nThis server's settings are saved, but vanity roles are turned off."
-    " Press **Turn On** to start giving the role."
-)
+KEPT = "Kept while vanity roles are turned off."
+UNWRITTEN = "Members are not thanked until you write the message."
 DELETES = (
     "This deletes the link, role and log channel settings and the thank-you"
     " message. Members keep the roles they already have."
@@ -58,7 +56,7 @@ NOT_READY = f"{NO} Before I can turn vanity roles on, set {{}}."
 ROUNDS = set()
 
 TURNED_ON_MEANWHILE = (
-    f"{NO} Vanity roles were turned on in the meantime, so nothing was deleted. Open"
+    f"{NO} Vanity roles were turned on in the meantime, so nothing was removed. Open"
     " the settings again to turn them off."
 )
 
@@ -118,6 +116,7 @@ class VanityPanel(panels.Panel):
     """The /vanity settings panel."""
 
     title = "Vanity Roles"
+    emoji = "🔗"
     intro = INTRO
     apology = WENT_WRONG
 
@@ -135,8 +134,6 @@ class VanityPanel(panels.Panel):
         self.saved = {**BLANK, **(found or self.draft)}
         self.thanks = await store.message(pool, guild_id)
         self.on = self.has_roles and await store.is_enabled(pool, guild_id)
-        kept = self.has_roles or self.thanks is not None
-        self.intro = SAVED_INTRO if kept and not self.on else INTRO
 
     def role(self):
         """Gives the saved role, or None when it is not set or was deleted."""
@@ -155,8 +152,8 @@ class VanityPanel(panels.Panel):
             return "Not set"
         slug = slug_of(link)
         if slug is None:
-            return f"`{link}`\nThis isn't an invite link I can look for. Change it."
-        return f"`{link}`\nI look for `{slug}` in a member's status."
+            return f"`{link}` isn't an invite link I can look for. Change it."
+        return f"`{link}`, found as `{slug}` in a member's status"
 
     @staticmethod
     def named(saved_id, found, mention, what):
@@ -168,29 +165,29 @@ class VanityPanel(panels.Panel):
         return mention
 
     def thanks_lines(self):
-        """Gives what the thank-you channel, DM and message lines say."""
+        """Gives the thank-you's channel, whether it goes by DM, and what its lines say."""
         thanks = self.thanks
         dm = bool(thanks and thanks["dm"])
         channel_id = thanks["channel_id"] if thanks and thanks["dm"] is False else None
         found = channel_id and self.guild.get_channel_or_thread(channel_id)
         place = self.named(channel_id, found, f"<#{channel_id}>", "channel")
+        sent = f"In <#{channel_id}>" if found else "Not sent"
         if dm:
-            place = "Not used, thank-yous go by DM."
+            place, sent = "Not used, thank-yous go by DM", "By DM"
         written = thanks and any(
             thanks[key] for key in ("content", "title", "description", "image")
         )
-        message = "Opens with a preview." if written else "Not written yet."
-        if not written and thanks and thanks["dm"] is not None:
-            message += " Members are not thanked until you write one."
-        return channel_id, dm, place, message
+        waiting = not written and thanks and thanks["dm"] is not None
+        message = "Written" if written else "Not written yet"
+        return channel_id, dm, place, sent, message, waiting
 
     def settings(self):
-        """Lists the link, role, log channel and the thank-you's channel, DM choice and message."""
+        """Lists the link, role and log channel, then the thank-you's group: where it goes and its message."""
         saved = self.saved
         role_id, log_id = saved.get("role_id"), saved.get("log_channel_id")
         typed = panels.box("Invite Link", saved.get("link"), max_length=100)
-        channel_id, dm, place, message = self.thanks_lines()
-        rows = [
+        channel_id, dm, place, sent, message, waiting = self.thanks_lines()
+        return [
             panels.Setting(
                 "Invite Link",
                 self.link_line(),
@@ -199,7 +196,12 @@ class VanityPanel(panels.Panel):
             panels.Setting(
                 "Role",
                 self.named(role_id, self.role(), f"<@&{role_id}>", "role"),
-                self.role_select(self.set_role, role_id, clearable=False),
+                self.role_select(
+                    self.set_role,
+                    role_id,
+                    clearable=False,
+                    placeholder="Select the role",
+                ),
             ),
             panels.Setting(
                 "Log Channel",
@@ -210,38 +212,41 @@ class VanityPanel(panels.Panel):
                     needs=POSTING,
                     clearable=False,
                     types=PLACES,
+                    placeholder="Select a log channel",
                 ),
             ),
+            panels.Heading("Thank-You"),
             panels.Setting(
-                "Thank-You Channel",
+                "Sent",
+                sent,
+                self.button("Send in Channel" if dm else "Send by DM", self.toggle_dm),
+            ),
+            panels.Setting(
+                "Channel",
                 place,
                 self.channel_select(
-                    self.set_thanks_channel, channel_id, needs=POSTING, types=PLACES
+                    self.set_thanks_channel,
+                    channel_id,
+                    needs=POSTING,
+                    types=PLACES,
+                    placeholder="Select a thank-you channel",
                 ),
             ),
             panels.Setting(
-                "Thank-You by DM",
-                "On" if dm else "Off",
-                self.button("Stop DMs" if dm else "Send by DM", self.toggle_dm),
-            ),
-            panels.Setting(
-                "Thank-You Message",
+                "Message",
                 message,
                 self.button("Edit Message", self.edit_message),
             ),
+            *([panels.Note(UNWRITTEN)] if waiting else []),
+            *self.kept(),
         ]
-        if not self.on and (self.has_roles or self.thanks is not None):
-            delete = self.button(
-                "Delete Settings", self.delete_saved, discord.ButtonStyle.danger
-            )
-            rows.append(
-                panels.Setting(
-                    "Saved Settings",
-                    "Kept while vanity roles are turned off.",
-                    delete,
-                )
-            )
-        return rows
+
+    def kept(self) -> list:
+        """Gives the group that deletes what is saved while turned off."""
+        if self.on or not (self.has_roles or self.thanks is not None):
+            return []
+        delete = self.button("Remove Settings", self.delete_saved)
+        return [panels.Heading("Saved Settings"), panels.Setting("", KEPT, delete)]
 
     def off_warning(self):
         """Names what turning off deletes."""
@@ -286,8 +291,8 @@ class VanityPanel(panels.Panel):
 
     async def delete_saved(self, interaction):
         """Asks first, then forgets the settings of a server that is turned off."""
-        question = f"Delete the saved vanity role settings? {DELETES}"
-        press = await self.ask(interaction, question, "Delete")
+        question = f"Remove the saved vanity role settings? {DELETES}"
+        press = await self.ask(interaction, question, "Remove Settings")
         if press is None:
             return
         await press.response.defer()
@@ -296,7 +301,7 @@ class VanityPanel(panels.Panel):
                 done = TURNED_ON_MEANWHILE
             else:
                 await store.disable(self.bot.pool, self.guild.id)
-                done = f"{YES} The saved vanity role settings were deleted."
+                done = f"{YES} The saved vanity role settings were removed."
         except Exception:
             log.exception("Vanity settings could not be deleted")
             done = WENT_WRONG

@@ -1,22 +1,32 @@
 import asyncio
 import io
+import logging
 import random
 import time
 from collections import Counter
 from pathlib import Path
 
 import discord
-from PIL import Image, ImageDraw, ImageFont
 
 from commands.Events.config import (
-    MORA_EMOTE,
     NO_EMOTE,
     TYPERACER_BG_PATH,
     TYPERACER_FONT_PATH,
     WORDS,
     YES_EMOTE,
 )
-from commands.Events.games.common import count, earn, prize, took_part, user_and_title
+from commands.Events.games.common import (
+    WON,
+    coins,
+    count,
+    earn,
+    fact,
+    prize,
+    show,
+    timed_out,
+    took_part,
+    user_and_title,
+)
 
 IMAGE_CHANNEL = 1026968305208131645
 REVERSE_BG_PATH = "./assets/94e3fe.png"
@@ -27,6 +37,8 @@ PHRASES = Path(__file__).with_name("phrases.txt")
 
 def draw(text: str, background: str) -> io.BytesIO:
     """Gives a PNG of the text written on a background picture."""
+    from PIL import Image, ImageDraw, ImageFont
+
     image = Image.open(background)
     font = ImageFont.truetype(TYPERACER_FONT_PATH, 55)
     ImageDraw.Draw(image).text((120, 60), text, font=font, fill=(0, 0, 0))
@@ -38,7 +50,10 @@ def draw(text: str, background: str) -> io.BytesIO:
 
 async def picture_url(client, text: str, background: str = TYPERACER_BG_PATH) -> str:
     """Uploads the text as a picture and gives the link to it."""
-    picture = await asyncio.to_thread(draw, text, background)
+    from commands.Events.cardBase import DRAW_LOCK
+
+    async with DRAW_LOCK:
+        picture = await asyncio.to_thread(draw, text, background)
     upload = await client.get_channel(IMAGE_CHANNEL).send(
         file=discord.File(picture, filename="typeracer.png")
     )
@@ -60,7 +75,7 @@ async def race(client, channel, message, reward, right, near, won, lost, label) 
                 "message", check=here, timeout=max(start + SECONDS - time.time(), 0)
             )
         except asyncio.TimeoutError:
-            await message.edit(embed=lost)
+            await show(message, embed=lost)
             break
         try:
             if right(answer.content):
@@ -71,7 +86,7 @@ async def race(client, channel, message, reward, right, near, won, lost, label) 
                 winner = answer.author.id
                 text, earned = await earn(client, channel, winner, reward)
                 name = await user_and_title(winner, channel.guild.id, client.pool)
-                await message.edit(embed=won(name, text))
+                await show(message, embed=won(name, text))
                 await count(client, channel, winner, earned, start)
                 break
             if near(answer.content):
@@ -80,8 +95,8 @@ async def race(client, channel, message, reward, right, near, won, lost, label) 
                     await answer.add_reaction(NO_EMOTE)
                 except Exception:
                     continue
-        except Exception as error:
-            print(f"{label} error: {error}")
+        except Exception:
+            logging.exception("%s stopped", label)
             return
     await took_part(client, channel, close, but={winner})
 
@@ -107,7 +122,7 @@ async def quicktype(channel, client):
     message = await channel.send(
         embed=embed(
             title,
-            f"First to type the following phrase in chat wins {MORA_EMOTE} `{reward}`.",
+            f"First to type this phrase in chat wins {coins(reward)}.",
             discord.Color.blurple(),
             url,
         )
@@ -120,18 +135,12 @@ async def quicktype(channel, client):
         lambda typed: typed.strip() == wanted,
         lambda typed: matches(typed.strip(), wanted) >= 10,
         lambda name, text: embed(
-            title,
-            f"{name} won {MORA_EMOTE} `{text}`.",
-            discord.Color.brand_green(),
-            url,
+            title, f"{name} typed it first and won {coins(text)}.", WON, url
         ),
-        embed(
-            "Quicktype Racer - Time Out! ⌛",
-            f"No one typed the phrase in time!\n**Correct answer:** `{wanted}`",
-            discord.Color.light_grey(),
-            url,
-        ),
-        "Type Racer",
+        timed_out(
+            title, "Nobody typed the phrase.", fact("Answer", f"`{wanted}`")
+        ).set_image(url=url),
+        title,
     )
 
 
@@ -144,7 +153,7 @@ async def reverseQuicktype(channel, client):
     message = await channel.send(
         embed=embed(
             title,
-            f"First to type the following numbers **IN REVERSE** in chat wins {MORA_EMOTE} `{reward}`.",
+            f"First to type these numbers **in reverse** in chat wins {coins(reward)}.",
             discord.Color.blurple(),
             url,
         )
@@ -157,18 +166,12 @@ async def reverseQuicktype(channel, client):
         lambda typed: typed.strip() == wanted,
         lambda typed: matches(typed.strip(), wanted) >= 5,
         lambda name, text: embed(
-            title,
-            f"{name} won {MORA_EMOTE} `{text}`.",
-            discord.Color.brand_green(),
-            url,
+            title, f"{name} typed it first and won {coins(text)}.", WON, url
         ),
-        embed(
-            "Reverse Quicktype - Time Out! ⌛",
-            f"**Original Numbers:** `{digits}`\n**Reversed Answer:** `{wanted}`\nNo one answered in time!",
-            discord.Color.light_grey(),
-            url,
-        ),
-        "Reverse Quicktype",
+        timed_out(
+            title, "Nobody typed the numbers.", fact("Answer", f"`{wanted}`")
+        ).set_image(url=url),
+        title,
     )
 
 
@@ -185,10 +188,10 @@ async def unscrambleWords(channel, client):
     reward = await prize(client, channel, 3000, 5000)
     word = random.choice(WORDS).strip().lower()
     scrambled = scramble_string(word)
-    title = "Unscramble the Scrambled"
+    title = "Unscramble Words"
     opening = embed(
         title,
-        f"First to unscramble the following word wins {MORA_EMOTE} `{reward}`.",
+        f"First to unscramble this word in chat wins {coins(reward)}.",
         discord.Color.blurple(),
     )
     opening.add_field(name="Scrambled Word", value=f"`{scrambled}`", inline=True)
@@ -202,19 +205,17 @@ async def unscrambleWords(channel, client):
         lambda typed: not Counter(scrambled) - Counter(typed.lower().strip()),
         lambda name, text: embed(
             title,
-            f"{name} won {MORA_EMOTE} `{text}`.\n\n"
-            f"**Scrambled:** `{scrambled}`\n"
-            f"**Correct:** `{word}`",
-            discord.Color.brand_green(),
+            f"{name} unscrambled it first and won {coins(text)}.\n"
+            f"{fact('Scrambled', f'`{scrambled}`')}\n{fact('Answer', f'`{word}`')}",
+            WON,
         ),
-        embed(
-            "Unscramble - Time Out! ⌛",
-            f"**Scrambled:** `{scrambled}`\n"
-            f"**Correct Answer:** `{word}`\n"
-            "No one guessed in time!",
-            discord.Color.light_grey(),
+        timed_out(
+            title,
+            "Nobody unscrambled the word.",
+            fact("Scrambled", f"`{scrambled}`"),
+            fact("Answer", f"`{word}`"),
         ),
-        "Unscramble",
+        title,
     )
 
 

@@ -63,8 +63,7 @@ def flat(components) -> list:
     found = []
     for one in components or []:
         inner = list(one.get("components", []))
-        if "accessory" in one:
-            inner.append(one["accessory"])
+        inner += [one[key] for key in ("accessory", "component") if key in one]
         found += [one, *flat(inner)]
     return found
 
@@ -137,8 +136,15 @@ def check_modal(data) -> None:
     boxes = [one for one in flat(data["components"]) if one["type"] == 4]
     assert 1 <= len(boxes) <= 5, "a modal holds 1 to 5 boxes"
     assert 1 <= len(data["title"]) <= 45, "a modal title is 1 to 45 characters"
+    labels = {
+        one["component"]["custom_id"]: one
+        for one in data["components"]
+        if one["type"] == 18
+    }
     for one in boxes:
-        assert 1 <= len(one["label"]) <= 45, "a box label is 1 to 45 characters"
+        named = labels.get(one["custom_id"], one)
+        assert 1 <= len(named["label"]) <= 45, "a box label is 1 to 45 characters"
+        assert len(named.get("description") or "") <= 100, "a description is over 100"
         assert len(one.get("value") or "") <= one.get(
             "max_length", 4000
         ), "long default"
@@ -353,19 +359,14 @@ class Wire:
     async def submit(self, message, *values, who=AMY):
         """Sends the modal that was opened last with these values typed in."""
         modal = self.modal()
-        rows = [
-            {
-                "type": 1,
-                "components": [
-                    {
-                        "type": 4,
-                        "custom_id": row["components"][0]["custom_id"],
-                        "value": value,
-                    }
-                ],
-            }
-            for row, value in zip(modal["components"], values)
-        ]
+        rows = []
+        for row, value in zip(modal["components"], values):
+            box = row["component"] if row["type"] == 18 else row["components"][0]
+            sent = {"type": 4, "custom_id": box["custom_id"], "value": value}
+            if row["type"] == 18:
+                rows.append({"type": 18, "component": sent})
+            else:
+                rows.append({"type": 1, "components": [sent]})
         data = {"custom_id": modal["custom_id"], "components": rows}
         token = self.interaction(5, data, who, message)
         await self.settle()

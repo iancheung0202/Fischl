@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 import discord
 import pytest
 from discord.ext import commands
-from discord.ui import Button, MediaGallery, Select, TextDisplay
+from discord.ui import Button, Select, TextDisplay
 
 from commands.Events import config, domain, helperFunctions, mora, quests
 from shared.Utility import panels
@@ -25,7 +25,7 @@ LONG_AGO = (TODAY - datetime.timedelta(days=5)).isoformat()
 
 class Role:
     def __init__(self, id):
-        self.id, self.mention = id, f"<@&{id}>"
+        self.id, self.mention, self.name = id, f"<@&{id}>", f"role{id}"
 
 
 class Member:
@@ -113,16 +113,24 @@ async def game(pool, monkeypatch, tmp_path):
     bot.get_cog = lambda name: None
     bot.cards = []
 
-    async def draw(user, *numbers, **look):
-        bot.cards.append((numbers, look))
+    async def draw(user, numbers, **look):
+        bot.cards.append((tuple(numbers), look))
         card = io.BytesIO(b"card")
-        card.name = "card.png"
-        return card
+        card.name = "profile.png"
+        return [card]
 
-    monkeypatch.setattr(mora, "createProfileCard", draw)
-    monkeypatch.setattr(
-        mora, "draw_earnings", lambda history, name: io.BytesIO(b"graph")
-    )
+    monkeypatch.setattr(mora, "profile_card", draw)
+    bot.drawn = []
+
+    async def render(draw, look, data):
+        bot.drawn.append((draw.__name__, look, data))
+        return io.BytesIO(b"png")
+
+    async def no_icons(emotes):
+        return {emote: None for emote in emotes}
+
+    monkeypatch.setattr(mora, "render", render)
+    monkeypatch.setattr(mora, "icon_paths", no_icons)
     mora.PAYING.clear()
     bot.cog = mora.Mora(bot)
     return bot
@@ -184,6 +192,8 @@ async def press(game, view, custom_id, user=None, choice=None):
     """Presses a button or picks from a menu of a panel, as Discord would."""
     item = find(view, custom_id)
     sent = Sent(game, user or game.me, item.custom_id)
+    if choice:
+        sent.data["values"] = [choice]
     if await view.interaction_check(sent):
         if choice:
             item._values = [choice]
@@ -191,52 +201,50 @@ async def press(game, view, custom_id, user=None, choice=None):
     return sent
 
 
-def texts(view):
-    """Gives each text block of a panel, top to bottom."""
+def notice(view):
+    """Gives each text block of a components-v2 message, top to bottom."""
     return [
         item.content for item in view.walk_children() if isinstance(item, TextDisplay)
     ]
 
 
-def text(view):
-    return "\n".join(texts(view))
+def labels(view):
+    """Gives the labels of the buttons row by row, with a star on the one of the open page; an arrow is named by its ID."""
+    return [
+        [
+            f"{item.label or item.custom_id}{'*' if item.style is discord.ButtonStyle.primary else ''}"
+            for item in row.children
+        ]
+        for row in view.children[0].children
+        if isinstance(row, discord.ui.ActionRow) and isinstance(row.children[0], Button)
+    ]
 
 
 def pictures(view):
-    """Gives the links of the pictures a panel shows."""
+    """Gives the link of each picture of a message, top to bottom."""
     return [
-        item.items[0].media.url
-        for item in view.walk_children()
-        if isinstance(item, MediaGallery)
+        item.media.url
+        for gallery in view.walk_children()
+        if isinstance(gallery, discord.ui.MediaGallery)
+        for item in gallery.items
     ]
 
 
-def labels(view):
-    """Gives the labels of a panel's buttons, with a star on the ones that cannot be pressed."""
+def drawn(game, name):
+    """Gives what the last card of this kind was drawn from."""
+    return [data for draw, _, data in game.drawn if draw == name][-1]
+
+
+def rows(game):
+    """Gives the rows of the last long list drawn, as (heading or name, note) pairs."""
     return [
-        f"{item.label}{'*' if item.disabled else ''}"
-        for item in view.walk_children()
-        if isinstance(item, Button)
+        (row.get("head") or row["name"], row.get("note"))
+        for row in drawn(game, "draw_list")["rows"]
     ]
 
 
-def payload(view):
-    """Gives how many components and characters of text Discord is sent for a panel."""
-    sent = json.dumps(view.to_components())
-    count, characters = 0, 0
-
-    def walk(part):
-        nonlocal count, characters
-        count += 1
-        characters += len(part.get("content", ""))
-        for child in part.get("components", []):
-            walk(child)
-        if "accessory" in part:
-            walk(part["accessory"])
-
-    for part in json.loads(sent):
-        walk(part)
-    return count, characters
+TABS = ["Profile", "Stats", "Track", config.KINGDOM_NAME, "Settings"]
+LINKS = ["Earn Daily Rewards", "Elite Track"]
 
 
 async def test_standing_counts_a_members_total_and_place(game):
@@ -256,149 +264,6 @@ async def test_standing_counts_a_members_total_and_place(game):
     )
 
 
-async def test_mora_of_a_new_member_opens_on_the_profile(game):
-    sent, view = await open_mora(game)
-    assert sent.deferred == {"thinking": True} and len(sent.followups) == 1
-    assert texts(view) == [
-        f"## Name20\n{MORA} **`0`** Mora {BLANK}{config.SIGIL_EMOTE} **`0`** Sigils\n-# Server",
-        "### Inventory\nNothing bought yet. Browse the `/shop` and buy with `/buy`.",
-        "### Milestones\nNo `/milestones` earned yet. Keep earning Mora to reach one.",
-        texts(view)[3],
-        "-# Give your profile a background, frame and title with `/customize`.\n"
-        "-# Choose what includes you in this server with `/mora-settings`.",
-    ]
-    assert texts(view)[3].startswith(
-        "### Sigils From Chat\n`0/60` Sigils earned today. The count resets <t:"
-    )
-    assert texts(view)[3].endswith(
-        "-# Send 15-20 messages in a channel that has Sigils on to earn a batch."
-    )
-    assert pictures(view) == ["link/card.png"]
-    assert game.cards == [
-        (
-            ("0", "N/A", "0", "N/A", "0", "N/A", "0", "N/A"),
-            {"accent_color_hex": None, "font_name": None},
-        )
-    ]
-    assert labels(view) == [
-        "Profile*",
-        "Progress",
-        config.KINGDOM_NAME,
-        "Earn Daily Rewards",
-        "Elite Track",
-    ]
-    assert view.children[0].accent_color == discord.Color.gold()
-
-
-async def test_mora_shows_totals_items_milestones_title_and_kingdom(game):
-    pool = game.pool
-    await earn(pool, USER, 2500)
-    await earn(pool, OTHER, 9000)
-    await pool.execute(
-        "INSERT INTO minigame_sigils VALUES ($1, $2, '2026-01-01', 40)", USER, GUILD
-    )
-    for title, cost, when, pinned in (
-        ("501", 100, 50, False),
-        ("501", 100, 40, False),
-        ("Hat", 300, 60, True),
-        ("Winner", 0, 70, False),
-    ):
-        await helperFunctions.add_inventory_item(
-            pool, USER, GUILD, title, "about", cost, when, pinned
-        )
-    await pool.execute(
-        "INSERT INTO minigame_rewards (gid, item_type, name, description, threshold) VALUES ($1, 'milestone', 'Winner', 'd', 2000), ($1, 'milestone', 'Later', 'd', 9999)",
-        GUILD,
-    )
-    await pool.execute(
-        "INSERT INTO minigame_cosmetics (gid, uid, titles, selected_title, selected_profile_frame, selected_font, selected_embed_color_hex) VALUES ($1, $2, $3, '7', 'gold', 'Fancy', 'ff0000')",
-        GUILD,
-        USER,
-        [["7", "Liyue Harbor"]],
-    )
-    await progress(pool, kingdom_schloss=2)
-
-    sent, view = await open_mora(game, game.me, user=game.friend)
-
-    shown = texts(view)
-    assert shown[0] == (
-        "## Name20\n### <:rank:1364439165189488854>Liyue Harbor\n"
-        f"{MORA} **`2,500`** Mora {BLANK}{config.SIGIL_EMOTE} **`40`** Sigils\n-# Server"
-    )
-    assert shown[1] == (
-        f"**All Servers**\n{config.GLOBAL_MORA_EMOTE} **`2,500`** Mora {BLANK}"
-        f"{config.GLOBAL_SIGIL_EMOTE} **`40`** Sigils"
-    )
-    assert shown[2] == (
-        "### Inventory\n📌 **Pinned:** Hat - *Acquired <t:60:R>*\n"
-        "- <@&501> **(x2)** - *First acquired <t:40:R>*"
-    )
-    assert shown[3] == f"### Milestones\n- Winner - *Earned at {MORA} `2,000` <t:70:R>*"
-    # Someone else's profile has no tips for the one looking, only the kingdom rank.
-    assert shown[5] == f"-# {config.KINGDOM_NAME} Rank Subject (Lv. 2)"
-    assert view.children[0].accent_color == discord.Color.gold()  # colour is Elite only
-    numbers, look = game.cards[0]
-    assert numbers == ("2,500", 2, "40", 1, "2,500", 2, "40", 1)
-    assert look == {
-        "accent_color_hex": None,
-        "font_name": None,
-        "bg": f"{config.INVENTORY_BG_PATH}/{USER}.png",
-        "profile_frame": "gold",
-    }
-    assert len(sent.followups) == 1
-
-
-async def test_mora_of_an_elite_member_uses_their_colour_and_font(game):
-    await game.pool.execute(
-        "INSERT INTO minigame_cosmetics (gid, uid, selected_font, selected_embed_color_hex) VALUES ($1, $2, 'Fancy', 'ff0000')",
-        GUILD,
-        USER,
-    )
-    await game.pool.execute(
-        "INSERT INTO minigame_elite (user_id, guild_id, expires_at) VALUES ($1, $2, 99999999999)",
-        USER,
-        GUILD,
-    )
-    _, view = await open_mora(game)
-    assert view.children[0].accent_color.value == 0xFF0000
-    assert game.cards[0][1] == {"accent_color_hex": "ff0000", "font_name": "Fancy"}
-    assert labels(view)[-1] == "Elite Patron*"
-
-
-def test_inventory_text_is_cut_to_one_list():
-    items = [(f"Item {n:03}", "", 5, GUILD, n, False, None) for n in range(60)]
-    text = mora.inventory_text(items)
-    assert len(text) <= 1024
-    shown = text.count("Acquired")
-    assert text.endswith(f"*({60 - shown} more...)*")
-    assert text.startswith("- Item 000 - *Acquired <t:0:R>*\n- Item 001")
-
-
-def test_milestones_text_is_cut_to_one_list():
-    """It was not cut before, and 20 milestones made a field Discord refused."""
-    milestones = [(GUILD, f"Milestone {n:03}", n * 1000) for n in range(40)]
-    items = [(f"Milestone {n:03}", "", 0, GUILD, n, False, None) for n in range(40)]
-    text = mora.milestones_text(milestones, items)
-    assert len(text) <= 1024
-    assert text.endswith(f"*({40 - text.count('Earned at')} more...)*")
-
-
-def test_title_line_prefers_the_custom_title():
-    titles = [["1", "Plain"], ["2", "<a:x:1> Moving"]]
-    assert mora.title_line({}) is None
-    assert mora.title_line({"selected_custom_title": "Mine"}) == "### Mine"
-    assert (
-        mora.title_line({"titles": titles, "selected_title": "1"})
-        == "### <:rank:1364439165189488854>Plain"
-    )
-    assert (
-        mora.title_line({"titles": titles, "selected_title": "2"})
-        == "### <a:x:1> Moving"
-    )
-    assert mora.title_line({"titles": titles, "selected_title": "9"}) is None
-    assert mora.title_line({"titles": None, "selected_title": "9"}) is None
-
-
 def test_streak_state_breaks_after_a_missed_day():
     day = datetime.timedelta(days=1)
     saved = {"streak": 4, "max_streak": 9, "last_claimed": (TODAY - day).isoformat()}
@@ -409,325 +274,14 @@ def test_streak_state_breaks_after_a_missed_day():
     assert mora.days(0) == "`0` days" and mora.days(1) == "`1` day"
 
 
-async def test_tabs_light_the_open_one_and_progress_has_three_pages(game):
-    _, view = await open_mora(game)
-    sent = await press(game, view, "mora:progress")
-    assert sent.deferred == {} and sent.edits == [{"view": view}]
-    assert view.page == "quests"
-    assert labels(view) == [
-        "Quests*",
-        "Track",
-        "Stats",
-        "Profile",
-        "Progress*",
-        config.KINGDOM_NAME,
-        "Earn Daily Rewards",
-        "Elite Track",
-    ]
-    assert find(view, "mora:progress").style == discord.ButtonStyle.primary
-    await press(game, view, "mora:track")
-    assert "+ Current Tier: 0 (0 total XP)" in text(view)
-    assert labels(view)[:3] == ["Quests", "Track*", "Stats"]
-    await press(game, view, "mora:kingdom")
-    assert labels(view)[:3] == ["Profile", "Progress", f"{config.KINGDOM_NAME}*"]
-    await press(game, view, "mora:profile")
-    assert labels(view)[0] == "Profile*" and pictures(view) == ["link/card.png"]
-    assert len(game.cards) == 1  # the card is drawn once for a panel
-
-
-async def test_someone_elses_press_on_a_tab_gives_them_a_private_panel(game):
-    await chests(game.pool, 3, 8, LONG_AGO)
-    _, view = await open_mora(game)
-    await press(game, view, "mora:progress")
-
-    sent = await press(game, view, "mora:kingdom", user=game.friend)
-    assert sent.deferred == {"ephemeral": True, "thinking": True}
-    content, shown = sent.followups[0]
-    own = shown["view"]
-    assert shown["ephemeral"] and own is not view
-    assert (own.member, own.viewer_id, own.page) == (game.me, OTHER, "kingdom")
-    assert find(own, "mora:upgrade") is None  # it is not their kingdom
-    assert view.page == "quests" and len(game.cards) == 1  # the card is not redrawn
-
-    sent = await press(game, view, "mora:track", user=game.friend)
-    assert sent.followups[0][1]["view"].page == "track"
-    sent = await press(game, view, "mora:restore", user=game.friend)
-    assert sent.said == [NOT_YOURS] and sent.modals == []
-
-    buy = find(view, "Elite Track")
-    buy.callback = AsyncMock()
-    await press(game, view, buy.custom_id, user=game.friend)
-    buy.callback.assert_awaited_once()
-
-
-async def test_the_member_shown_gets_their_own_controls_in_a_private_copy(game):
-    await chests(game.pool, 3, 8, LONG_AGO, user=OTHER)
-    _, view = await open_mora(game, game.friend)
-    await press(game, view, "mora:progress")
-    assert find(view, "mora:restore") is None
-    sent = await press(game, view, "mora:quests", user=game.friend)
-    assert find(sent.followups[0][1]["view"], "mora:restore")
-
-
-async def test_stats_page_needs_earnings_then_shows_the_graph(game, monkeypatch):
-    _, view = await open_mora(game)
-    sent = await press(game, view, "mora:progress")
-    sent = await press(game, view, "mora:stats")
-    assert sent.deferred == {} and sent.said == [mora.NO_STATS]
-    assert sent.edits == [] and view.page == "quests"
-
-    await earn(game.pool, USER, 500)
-    await chests(game.pool, 0, 0, None)
-    acknowledged = []
-    pressed = Sent(game, game.me, "mora:stats")
-
-    def draw(history, name):
-        acknowledged.append(pressed.deferred)
-        return io.BytesIO(b"graph")
-
-    monkeypatch.setattr(mora, "draw_earnings", draw)
-    monkeypatch.setattr(
-        mora.asyncio, "to_thread", lambda work, *given: asyncio.sleep(0, work(*given))
-    )
-    await find(view, "mora:stats").callback(pressed)
-    assert acknowledged == [{}]  # the press is acknowledged before anything is drawn
-    assert pictures(view) == [f"link/{USER}.png"]
-    assert game.images[-1].fp.read() == b"graph"
-    assert "`✌️` Minigame Wins `-3` total wins" in texts(view)[1]
-    assert texts(view)[1].startswith(
-        "### Statistics\n`📅` First Played <t:1700000000:D>"
-    )
-    assert labels(view)[:3] == ["Quests", "Track", "Stats*"]
-
-
-async def test_the_graph_is_drawn_in_a_thread(game, monkeypatch):
-    await earn(game.pool, USER, 500)
-    threads = []
-
-    async def to_thread(work, *given):
-        threads.append(work)
-        return work(*given)
-
-    monkeypatch.setattr(mora.asyncio, "to_thread", to_thread)
-    await mora.generate_mora_graph(game.pool, USER, GUILD, "Me")
-    assert threads == [mora.draw_earnings]
-
-
-def test_draw_earnings_gives_a_png():
-    image = mora.draw_earnings([(1_700_000_000, 50), (1_700_090_000, 2_000_000)], "Me")
-    assert image.read(8) == b"\x89PNG\r\n\x1a\n"
-
-
-def tiers(count):
-    return [
-        {
-            "tier": n,
-            "xp_req": 100,
-            "cumulative_xp": 100 * n,
-            "free": f"F{n}",
-            "elite": "Title | x",
-        }
-        for n in range(1, count + 1)
-    ]
-
-
-async def test_track_page_shows_tier_progress_and_perks(game, monkeypatch):
-    season = SimpleNamespace(id=6, name="Test", end_ts=99)
-    monkeypatch.setattr(mora, "get_current_track", lambda: tiers(6))
-    monkeypatch.setattr(mora, "get_current_season", lambda: season)
-    await progress(game.pool, xp=250, prestige=2, gift_tax=15)
-    shown = await mora.track_text(game.pool, game.me)
-    assert (
-        "+ Current Tier: 2 (250 total XP)\n- Status: Free Track Only\n\n Next Tier: 50 / 100 XP\n"
-        in shown
-    )
-    assert f" 𝟐 {'━' * 10}{'-' * 10} 𝟑\n" in shown
-    assert "\u001b[1;37m 2\u001b[0m  ✅  F2" in shown
-    assert "\u001b[1;37m 3\u001b[0m  🔄  F3" in shown
-    assert "\u001b[1;37m 5\u001b[0m  🔐  F5" in shown
-    assert "... (1 more)\n```" in shown
-    assert "\u001b[1;2m\u001b[1;36mTitle\u001b[0m\u001b[0m" in shown
-    assert "### Perks\n" in shown
-    assert "\n:gift: Gift Tax `15%`\n" in shown
-    assert f"\n{config.PRESTIGE_EMOTE} Prestige `2`\n" in shown
-    assert "\n🎨 Custom Accent Color `Not unlocked`\n" in shown
-    assert mora.tier_reached(tiers(6), 99) == 0
-    assert mora.tier_reached(tiers(6), 9999) == 6
-
-
-def test_track_table_leaves_out_the_earliest_tiers_when_room_is_short():
-    whole = mora.track_table(tiers(31), 31)
-    assert "earlier" not in whole and whole.count("✅") == 31
-    short = mora.track_table(tiers(31), 31, room=1000)
-    assert len(short) <= 1000
-    hidden = 31 - short.count("✅")
-    assert hidden > 0 and f"... ({hidden} earlier)\n" in short
-    assert "\u001b[1;37m31\u001b[0m  ✅" in short and short.endswith("```")
-
-
-async def test_quests_page_without_quests_names_no_past_season(game, monkeypatch):
-    monkeypatch.setattr(mora, "update_quest", AsyncMock())
-    monkeypatch.setattr(mora, "SEASONS", [SimpleNamespace(start_ts=5)])
-    assert await mora.quests_text(game, game.me, CHANNEL) == "No active quests."
-    monkeypatch.setattr(mora, "SEASONS", [SimpleNamespace(start_ts=9_999_999_999)])
-    assert (
-        await mora.quests_text(game, game.me, CHANNEL)
-        == "No active quests. The next season starts <t:9999999999:R>."
-    )
-
-
-async def test_quests_page_lists_each_cycle(game, monkeypatch):
-    monkeypatch.setattr(mora, "update_quest", AsyncMock())
-    saved = {
-        "daily": {
-            "quests": {"earn_mora": {"current": 5, "goal": 9}},
-            "completed": {},
-            "end_time": 77,
-        },
-        "weekly": {
-            "quests": {"gift_mora": {"current": 2, "goal": 2}},
-            "completed": {"gift_mora": True},
-            "bonus_awarded": True,
-        },
-    }
-    monkeypatch.setattr(mora, "get_quest_data", AsyncMock(return_value=saved))
-    shown = await mora.quests_text(game, game.me, CHANNEL)
-    daily, weekly = mora.QUEST_XP_REWARDS["daily"], mora.QUEST_XP_REWARDS["weekly"]
-    assert shown.split("\n") == [
-        f"### Daily Quests - `{daily}` XP each *(resets <t:77:R>)*",
-        f"- {mora.QUEST_DESCRIPTIONS['earn_mora']}: `5/9`",
-        f"-# {config.REPLY_EMOTE} *Complete all for `+{mora.QUEST_BONUS_XP['daily']}` XP bonus! {config.UNRESOLVED_EMOTE}*",
-        f"### Weekly Quests - `{weekly}` XP each *(resets Unknown)*",
-        f"- {mora.QUEST_DESCRIPTIONS['gift_mora']}: `2/2` {YES}",
-        f"-# {config.REPLY_EMOTE} *`{mora.QUEST_BONUS_XP['weekly']}` XP bonus already claimed! {config.RESOLVED_EMOTE}*",
-    ]
-    mora.update_quest.assert_awaited_once_with(
-        USER, GUILD, CHANNEL, 0, game, refresh_only=True
-    )
-
-
-async def test_sigils_on_the_profile_are_about_the_member_shown(game):
-    pool = game.pool
-    game.friend.roles = [game.roles[501], game.roles[502]]
-    await pool.execute(
-        "INSERT INTO minigame_settings (channel_id, chat_boosted_roles, chat_msg_range) VALUES ($1, $2, $3)",
-        CHANNEL,
-        ["501:102", "502:+5", "777:900"],
-        [7],
-    )
-    await pool.execute(
-        "INSERT INTO minigame_sigils VALUES ($1, $2, $3, 12)",
-        OTHER,
-        GUILD,
-        TODAY.isoformat(),
-    )
-    _, view = await open_mora(game, game.friend)
-    assert texts(view)[0].startswith(
-        f"## Name21\n{MORA} **`0`** Mora {BLANK}{config.SIGIL_EMOTE} **`12`** Sigils"
-    )
-    shown = texts(view)[4]
-    assert "`12/107` Sigils earned today." in shown
-    assert (
-        "**Roles That Raise the Daily Limit**\n"
-        f"{config.DOT_EMOTE} <@&501> `102` {YES}\n"
-        f"{config.DOT_EMOTE} <@&502> `+5` {YES}\n"
-    ) in shown
-    assert shown.endswith(
-        "-# Send 7 messages in a channel that has Sigils on to earn a batch."
-    )
-
-
-async def test_sigils_count_a_role_gained_since_the_command(game):
-    await game.pool.execute(
-        "INSERT INTO minigame_settings (channel_id, chat_boosted_roles) VALUES ($1, $2)",
-        CHANNEL,
-        ["501:+10"],
-    )
-    _, view = await open_mora(game, game.me)
-    assert "`0/60` Sigils earned today." in text(view)
-    assert f"-# {config.DOT_EMOTE} <@&501> `+10`" in text(view)
-    await press(game, view, "mora:kingdom")
-    now = Member(game.guild, USER, roles=[game.roles[501]])
-    await press(game, view, "mora:profile", user=now)
-    assert "`0/70` Sigils earned today." in text(view)
-
-
-async def test_a_streak_that_holds_shows_in_progress_with_nothing_to_restore(game):
-    await chests(game.pool, 3, 8, TODAY.isoformat())
-    _, view = await open_mora(game)
-    await press(game, view, "mora:progress")
-    chest = texts(view)[2]
-    assert chest.split("\n") == [
-        f"### {config.MORA_CHEST_NAME}",
-        f"{config.EMOTE_STREAK} **Streak** `3` days {BLANK}{config.EMOTE_MAX_STREAK} **Best** `8` days",
-        chest.split("\n")[2],
-        "**Opened** `4`",
-        "-# Claim your chest every day to keep your streak.",
-    ]
-    assert chest.split("\n")[2].count("`3`") == 1
-    assert find(view, "mora:restore") is None
-    assert texts(view)[1].endswith("-# Quests reset at the same time chests do.")
-
-
-async def test_a_broken_streak_is_restored_for_mora(game):
-    await chests(game.pool, 3, 8, LONG_AGO)
-    await earn(game.pool, USER, 25_000)
-    _, view = await open_mora(game)
-    await press(game, view, "mora:progress")
-    assert (
-        f"💔 Your streak broke. You can restore up to `8` days towards your best streak for {MORA} `10,000` a day."
-        in texts(view)[2]
-    )
-    assert "**Streak** `0` days" in texts(view)[2]
-    opened = await press(game, view, "mora:restore")
-    modal = opened.modals[0]
-    assert modal.days.label == "Days to Restore (1 to 8)"
-    assert modal.days.placeholder is None
-
-    async def submit(typed):
-        modal.days._value = typed
-        sent = Sent(game, game.me)
-        await modal.on_submit(sent)
-        assert sent.deferred == {}  # acknowledged before the payment
-        return sent
-
-    assert (await submit("two")).said == [f"{NO} Enter a whole number of days."]
-    assert (await submit("0")).said == [f"{NO} You need to restore at least `1` day."]
-    assert (await submit("9")).said == [f"{NO} You can restore up to `8` days."]
-    refused = await submit("3")
-    assert refused.said == [
-        f"{NO} Restoring `3` days costs {MORA} `30,000`, but you only have {MORA} `25,000`."
-    ]
-    assert await balance(game.pool, USER) == 25_000
-
-    done = await submit("2")
-    assert done.said == [
-        f"{YES} Your streak is back at `2` days. You paid {MORA} `20,000`."
-    ]
-    assert done.edits == [{"view": view}]
-    assert "**Streak** `2` days" in texts(view)[2] and "💔" not in text(view)
-    assert find(view, "mora:restore") is None
-    assert f"{MORA} **`5,000`** Mora" in texts(view)[0]
-    assert await balance(game.pool, USER) == 5_000
-    saved = await helperFunctions.get_chest_streaks(game.pool, GUILD, USER)
-    assert saved == {"streak": 2, "max_streak": 8, "last_claimed": TODAY.isoformat()}
-    await earn(game.pool, USER, 10_000, when=7)
-    assert (await submit("1")).said == [
-        f"{NO} Your streak isn't broken anymore, so there's nothing to restore."
-    ]
-    assert await balance(game.pool, USER) == 15_000
-
-
 async def test_two_restores_at_once_are_paid_once(game):
     await chests(game.pool, 3, 8, LONG_AGO)
     await earn(game.pool, USER, 100_000)
     _, view = await open_mora(game)
-    await press(game, view, "mora:progress")
-    forms = [(await press(game, view, "mora:restore")).modals[0] for _ in range(2)]
-    sents = [Sent(game, game.me), Sent(game, game.me)]
-    for form in forms:
-        form.days._value = "3"
-    await asyncio.gather(*(f.on_submit(s) for f, s in zip(forms, sents)))
+    await press(game, view, "mora:graph")
+    sents = await asyncio.gather(
+        *(press(game, view, "mora:restore", choice="3") for _ in range(2))
+    )
     said = sorted(sent.said[0] for sent in sents)
     assert said == sorted(
         [
@@ -738,63 +292,14 @@ async def test_two_restores_at_once_are_paid_once(game):
     assert await balance(game.pool, USER) == 70_000
     assert mora.PAYING == set()
     # A restore that follows the first one finds the streak mended and takes nothing.
+    form = mora.RestoreStreak(view, 8)
+    form.days._value = "3"
     again = Sent(game, game.me)
-    await forms[1].on_submit(again)
+    await form.on_submit(again)
     assert again.said == [
         f"{NO} Your streak isn't broken anymore, so there's nothing to restore."
     ]
     assert await balance(game.pool, USER) == 70_000
-
-
-async def test_someone_elses_kingdom_is_read_only(game):
-    _, view = await open_mora(game, game.friend)
-    await press(game, view, "mora:kingdom")
-    assert find(view, "mora:upgrade") is None
-    assert texts(view)[1].endswith(
-        f"-# Only Name21 can upgrade this {config.KINGDOM_NAME}."
-    )
-    assert texts(view)[1].startswith(f"### 🏰 Name21's {config.DOMAIN_NAME}\n**Rank**")
-
-
-async def test_kingdom_tab_lists_upgrades_with_the_discount(game):
-    await progress(game.pool, kingdom_schloss=1, domain_discount=10)
-    _, view = await open_mora(game)
-    await press(game, view, "mora:kingdom")
-    menu = find(view, "mora:upgrade")
-    assert isinstance(menu, Select) and len(menu.options) == len(config.BUILDINGS)
-    first = menu.options[0]
-    cost = mora.calculate_cost(1)
-    assert (first.value, first.label) == ("upgrade_schloss", "Schloss")
-    assert (
-        first.description
-        == f"Lv. 1 ➜ Lv. 2 | Cost: {mora.apply_discount(cost, 10):,} (discounted)"
-    )
-    assert (
-        menu.options[1].description
-        == f"Lv. 0 ➜ Lv. 1 | Cost: {mora.apply_discount(mora.calculate_cost(0), 10):,} (discounted)"
-    )
-    assert "**🏰 Schloss `Lv. 1`**" in texts(view)[1]
-    assert texts(view)[1].endswith("-# +1% per level • Max rewards capped at Lv. 50")
-
-
-async def test_an_upgrade_is_paid_and_shown(game, monkeypatch):
-    monkeypatch.setattr(domain, "update_quest", AsyncMock())
-    price = mora.calculate_cost(0)
-    await earn(game.pool, USER, price + 5)
-    _, view = await open_mora(game)
-    await press(game, view, "mora:kingdom")
-    sent = await press(game, view, "mora:upgrade", choice="upgrade_schloss")
-    assert sent.deferred == {} and sent.edits == [{"view": view}]
-    assert sent.said == [
-        f"{YES} **Schloss** is now Level 1.\nYou have {MORA} `5` left."
-    ]
-    assert "**🏰 Schloss `Lv. 1`**" in texts(view)[1]
-    assert f"{MORA} **`5`** Mora" in texts(view)[0]
-    sent = await press(game, view, "mora:upgrade", choice="upgrade_schloss")
-    assert sent.said == [
-        f"{NO} You need {MORA} `{mora.calculate_cost(1):,}` for this upgrade."
-    ]
-    assert await balance(game.pool, USER) == 5
 
 
 async def test_two_upgrades_at_once_are_paid_once(game, monkeypatch):
@@ -802,9 +307,9 @@ async def test_two_upgrades_at_once_are_paid_once(game, monkeypatch):
     price = mora.calculate_cost(0)
     await earn(game.pool, USER, 10 * price)
     _, view = await open_mora(game)
-    await press(game, view, "mora:kingdom")
+    await press(game, view, "mora:domain")
     _, second = await open_mora(game)
-    await press(game, second, "mora:kingdom")
+    await press(game, second, "mora:domain")
     sents = await asyncio.gather(
         press(game, view, "mora:upgrade", choice="upgrade_schloss"),
         press(game, second, "mora:upgrade", choice="upgrade_schloss"),
@@ -816,45 +321,29 @@ async def test_two_upgrades_at_once_are_paid_once(game, monkeypatch):
     assert levels["schloss"] == 1
 
 
-async def test_a_panel_left_alone_loses_its_controls_and_names_the_command(
-    game, monkeypatch
-):
-    await chests(game.pool, 3, 8, LONG_AGO)
-    sent, view = await open_mora(game)
-    await press(game, view, "mora:progress")
-    view._timer.cancel()
-    monkeypatch.setattr(mora.asyncio, "sleep", AsyncMock())
-    edit = AsyncMock()
-    view._edit = edit
-    await view.close_later()
-    mora.asyncio.sleep.assert_awaited_once_with(mora.LIFETIME)
-    edit.assert_awaited_once_with(view=view)
-    assert view.is_finished()
-    assert labels(view) == ["Earn Daily Rewards"]  # a link never stops working
-    assert texts(view)[-1] == (
-        "-# This panel has closed. Run `/mora` to open a new one."
-    )
-    assert texts(view)[2].startswith(f"### {config.MORA_CHEST_NAME}")
-    # A form that was still open is answered, and the closed panel is left alone.
-    edit.reset_mock()
-    await view.show(Sent(game, game.me), "profile")
-    assert view.page == "quests" and labels(view) == ["Earn Daily Rewards"]
-
-
-async def test_each_press_gives_the_panel_another_fourteen_minutes(game):
+async def test_each_press_gives_the_tabs_another_fourteen_minutes(game):
     sent, view = await open_mora(game)
     first = view._timer
-    pressed = await press(game, view, "mora:kingdom")
+    pressed = await press(game, view, "mora:domain")
     await asyncio.sleep(0)
     assert first.cancelled() and not view._timer.done()
     assert view._edit == pressed.edit_original_response
     view._timer.cancel()
 
 
+async def test_a_press_that_fails_is_answered_with_the_apology(game):
+    _, view = await open_mora(game)
+    sent = Sent(game, game.me)
+    await sent.defer()
+    await view.on_error(sent, RuntimeError("x"), None)
+    assert sent.said == [replies.WENT_WRONG]
+
+
 async def worst_case(game, monkeypatch):
     """Fills the server with the longest names and lists a member can have, and gives that member."""
     pool = game.pool
     game.guild.name = "S" * 100
+    game.guild.get_channel = lambda id: SimpleNamespace(name="c" * 100)
     game.roles.update({600 + n: Role(10**18 + n) for n in range(25)})
     game.guild.get_role = lambda id: game.roles.get(id) or Role(id)
     member = Member(game.guild, USER)
@@ -930,122 +419,6 @@ async def worst_case(game, monkeypatch):
     return member
 
 
-async def test_every_page_fits_one_message_with_the_longest_real_data(
-    game, monkeypatch
-):
-    """Discord takes 40 components and 4,000 characters; a menu takes 25 choices."""
-    member = await worst_case(game, monkeypatch)
-    sizes = {}
-    for viewer in (member, game.friend):
-        sent = Sent(game, viewer)
-        await game.cog.mora.callback(game.cog, sent, member)
-        view = sent.followups[0][1]["view"]
-        for page in ("profile", "quests", "track", "stats", "kingdom"):
-            await view.show(Sent(game, viewer), page)
-            assert view.page == page
-            sizes[viewer.id, page] = payload(view)
-            menu = find(view, "mora:upgrade")
-            assert menu is None or len(menu.options) <= 25
-            view.closed = True
-            view.draw()
-            sizes[viewer.id, page, "closed"] = payload(view)
-            view.closed = False
-        view._timer.cancel()
-    assert max(count for count, _ in sizes.values()) <= 40
-    assert max(characters for _, characters in sizes.values()) <= 4000
-    # The fullest pages come close, so the cuts are what keeps them inside.
-    assert sizes[USER, "profile"][1] > 3000 and sizes[USER, "track"][1] > 3800
-
-
-async def test_the_full_track_is_shown_with_everyday_names(game, monkeypatch):
-    monkeypatch.setattr(mora, "update_quest", AsyncMock())
-    await progress(game.pool, xp=10**7)
-    _, view = await open_mora(game)
-    await press(game, view, "mora:progress")
-    await press(game, view, "mora:track")
-    assert "earlier" not in text(view) and text(view).count("✅") == 31 + 1
-    assert payload(view)[1] <= 4000
-
-
-async def open_settings(game, user=None, target=None):
-    """Runs /mora-settings and gives the interaction and the panel it answered with."""
-    sent = Sent(game, user or game.me, options={"user": target})
-    await game.cog.settings.callback(game.cog, sent, target)
-    return sent, sent.followups[0][1]["view"]
-
-
-async def test_settings_say_what_each_switch_does_and_turn_it(game):
-    flags = []
-    game.get_cog = lambda name: SimpleNamespace(
-        chest_system=SimpleNamespace(
-            invalidate_flag_cache=lambda guild, user: flags.append((guild, user))
-        )
-    )
-    await game.pool.execute(
-        "INSERT INTO minigame_settings (channel_id, chests_enabled, minigames_enabled, chat_enabled) VALUES ($1, TRUE, FALSE, TRUE)",
-        CHANNEL,
-    )
-    sent, panel = await open_settings(game)
-    assert sent.deferred == {"ephemeral": True}
-    assert sent.followups[0][1]["ephemeral"]
-    assert texts(panel) == [
-        "## Your Minigame Settings\nChoose what includes you in this server. A change here is only for you.",
-        f"**{config.MORA_CHEST_NAME}**\nOn. Your messages count towards your daily chest.",
-        "**Minigames**\nOn. Your messages can make a random minigame appear in chat.",
-        "**Sigils From Chat**\nOn. Chatting earns you Sigils.",
-        f"**This Channel**\n{config.MORA_CHEST_NAME} and Sigils From Chat are on in <#{CHANNEL}>."
-        " Each one works only in channels where an admin has it on, with `/events settings`.",
-    ]
-    assert labels(panel) == ["Turn Off", "Turn Off", "Turn Off"]
-
-    pressed = Sent(game, game.me)
-    await [i for i in panel.walk_children() if isinstance(i, Button)][2].callback(
-        pressed
-    )
-    assert pressed.said == [] and pressed.deferred == {}
-    own = await helperFunctions.get_user_minigame_settings(game.pool, GUILD, USER)
-    assert own == {
-        "chest_disabled": False,
-        "minigame_disabled": False,
-        "sigils_disabled": True,
-    }
-    assert flags == [(GUILD, USER)]
-    assert texts(panel)[3] == "**Sigils From Chat**\nOff. Chatting earns you no Sigils."
-    assert labels(panel) == ["Turn Off", "Turn Off", "Turn On"]
-
-    await [i for i in panel.walk_children() if isinstance(i, Button)][2].callback(
-        Sent(game, game.me)
-    )
-    own = await helperFunctions.get_user_minigame_settings(game.pool, GUILD, USER)
-    assert not own["sigils_disabled"] and flags == [(GUILD, USER)] * 2
-    for button, wording in zip(range(2), mora.SWITCHES):
-        await [i for i in panel.walk_children() if isinstance(i, Button)][
-            button
-        ].callback(Sent(game, game.me))
-        assert texts(panel)[button + 1].endswith(f"Off. {wording[4]}")
-    count, characters = payload(panel)
-    assert count <= 40 and characters + len(replies.EXPIRED) <= 4000
-    panel._timer.cancel()
-
-
-async def test_someone_elses_settings_are_shown_without_switches(game):
-    await helperFunctions.upsert_user_minigame_setting(
-        game.pool, GUILD, OTHER, "chest_disabled", True
-    )
-    sent, panel = await open_settings(game, target=game.friend)
-    assert sent.followups[0][1]["ephemeral"]
-    assert texts(panel) == [
-        "## Name21's Minigame Settings\nWhat this member has on for themselves in this server.",
-        f"**{config.MORA_CHEST_NAME}**\nOff",
-        "**Minigames**\nOn",
-        "**Sigils From Chat**\nOn",
-        f"**This Channel**\nNone of these is on in <#{CHANNEL}>."
-        " Each one works only in channels where an admin has it on, with `/events settings`.",
-    ]
-    assert labels(panel) == []
-    panel._timer.cancel()
-
-
 async def gift(game, target, amount, answer="yes", presses=1):
     """Runs /gift, answers its question when it asks one, and gives the command's and the answer's interactions."""
     sent = Sent(game, game.me)
@@ -1115,17 +488,17 @@ async def test_gift_asks_first_with_the_tax_then_sends_one_message(game, monkeyp
     assert pressed.edits == [{"content": f"{YES} Your gift was sent.", "view": None}]
     ((content, public),) = pressed.followups
     assert content is None and "ephemeral" not in public and "embed" not in public
-    assert texts(public["view"]) == [
+    assert notice(public["view"]) == [
         f"### {mora.GIFT_STAR} Gift Sent\n"
         f"<@{USER}> gifted <@{OTHER}> {MORA} `500`.\n"
-        f"-# Name20 paid {MORA} `600`, which is the gift plus 20% gift tax of {MORA} `100`."
+        f"Name20 paid {MORA} `600`: the gift plus 20% gift tax of {MORA} `100`."
     ]
     allowed = public["allowed_mentions"].to_dict()
     assert (allowed["parse"], allowed["users"]) == (
         [],
         [OTHER],
     )  # only the recipient is pinged
-    assert payload(public["view"])[0] == 2
+    assert len(list(public["view"].walk_children())) == 2
     assert await balance(game.pool, USER) == 400
     assert await balance(game.pool, OTHER) == 500  # a gift is not boosted
     assert await balance(game.pool, 999) == 100
@@ -1167,10 +540,12 @@ async def test_a_gift_left_alone_loses_its_buttons_and_names_the_command(game):
         await asyncio.sleep(0.01)
     sent.followup.send.await_args.kwargs["view"].stop()
     await task
+    offer = sent.followup.send.await_args.kwargs["view"]
     message.edit.assert_awaited_once_with(
         content=f"{NO} You didn't confirm in time, so nothing was sent. Run `/gift` again to send it.",
-        view=None,
+        view=offer,
     )
+    assert all(button.disabled for button in offer.children)
 
 
 async def test_a_gift_confirmed_after_the_mora_was_spent_is_refused(game, monkeypatch):
@@ -1349,11 +724,9 @@ async def test_a_restore_whose_streak_cannot_be_saved_takes_nothing(game):
     await earn(game.pool, USER, 25_000)
     await break_writes(game.pool, "minigame_chests", "TRUE")
     _, view = await open_mora(game)
-    await press(game, view, "mora:progress")
-    modal = (await press(game, view, "mora:restore")).modals[0]
-    modal.days._value = "2"
+    await press(game, view, "mora:graph")
     with pytest.raises(Exception, match="broken"):
-        await modal.on_submit(Sent(game, game.me))
+        await press(game, view, "mora:restore", choice="2")
     assert await entries(game.pool) == [(USER, 25_000)]
     assert mora.PAYING == set()
     helperFunctions.delayed_check_milestones.assert_not_called()
@@ -1363,7 +736,7 @@ async def test_an_upgrade_whose_level_cannot_be_saved_takes_nothing(game, monkey
     monkeypatch.setattr(domain, "update_quest", AsyncMock())
     await earn(game.pool, USER, 50_000)
     _, view = await open_mora(game)
-    await press(game, view, "mora:kingdom")
+    await press(game, view, "mora:domain")
     await break_writes(game.pool, "minigame_progression", "NEW.kingdom_schloss > 0")
     with pytest.raises(Exception, match="broken"):
         await press(game, view, "mora:upgrade", choice="upgrade_schloss")
@@ -1372,11 +745,11 @@ async def test_an_upgrade_whose_level_cannot_be_saved_takes_nothing(game, monkey
     domain.update_quest.assert_not_awaited()
 
 
-async def test_the_commands_registered_are_mora_its_settings_gift_and_fixstreak():
+async def test_the_commands_registered_are_mora_gift_and_fixstreak():
     bot = commands.Bot(command_prefix="-", intents=discord.Intents.none())
     await mora.setup(bot)
     everywhere = {command.name: command for command in bot.tree.get_commands()}
-    assert set(everywhere) == {"mora", "mora-settings", "gift"}
+    assert set(everywhere) == {"mora", "gift"}
     assert all(command.guild_only for command in everywhere.values())
     options = {
         name: [(option.name, option.required) for option in command.parameters]
@@ -1384,7 +757,6 @@ async def test_the_commands_registered_are_mora_its_settings_gift_and_fixstreak(
     }
     assert options == {
         "mora": [("user", False)],
-        "mora-settings": [("user", False)],
         "gift": [("user", True), ("amount", True)],
     }
     home = bot.tree.get_commands(guild=discord.Object(id=mora.HOME))
@@ -1540,7 +912,9 @@ async def test_a_milestone_is_still_announced_when_the_member_left(game, monkeyp
     assert [item[0] for item in held] == ["501"]
     embed = channel.send.call_args.kwargs["embed"]
     assert embed.title == "🏆 Milestone Achieved!"
-    assert embed.description.endswith("`100` and earned **<@&501>**\n")
+    assert embed.description.endswith(
+        "`100` and earned **<@&501>**.\n<:reply:1036792837821435976> *See every milestone with `/milestones`.*"
+    )
     await helperFunctions.check_milestones(game.pool, USER, GUILD, CHANNEL, game)
     assert channel.send.call_count == 1
 
@@ -1558,3 +932,635 @@ async def test_two_members_gifting_each_other_at_once_both_send(pool, monkeypatc
             return_exceptions=True,
         )
         assert sent == [True, True]
+
+
+async def test_mora_of_a_new_member_opens_on_the_profile_card(game):
+    sent, view = await open_mora(game)
+    assert sent.deferred == {"thinking": True}  # acknowledged before anything is drawn
+    assert sent.followups[0][1]["files"] == []
+    assert pictures(view) == ["link/profile.png"]
+    assert notice(view) == []  # the picture carries everything
+    assert labels(view) == [
+        ["Profile*", "Stats", "Track", config.KINGDOM_NAME, "Settings"],
+        LINKS,
+    ]
+    menu = find(view, "mora:sub")
+    assert [(o.label, o.value, o.default) for o in menu.options] == [
+        ("Profile", "home", True),
+        ("Items", "items", False),
+        ("Milestones", "milestones", False),
+        (config.SIGIL_CURRENCY_NAME, "sigils", False),
+    ]
+    numbers, look = game.cards[0]
+    assert numbers == ("0", "N/A", "0", "N/A", "0", "N/A", "0", "N/A")
+    more = look.pop("more")
+    assert look == {
+        "bg": None,
+        "profile_frame": None,
+        "accent_color_hex": None,
+        "font_name": None,
+        "title": None,
+    }
+    assert more["items"] == [] and more["owned"] == 0
+    assert more["milestones"] == {"earned": 0, "total": 0, "next": None}
+    assert more["kingdom"] == {
+        "rank": "Subject",
+        "level": 0,
+        "part": 0,
+        "next": "Baron at Lv. 10",
+    }
+    assert more["sigils"]["today"] == 0 and more["sigils"]["cap"] == 60
+    tip = sent.followups[1]
+    assert tip[0].startswith("💡 Tip:") and tip[1] == {"ephemeral": True}
+
+
+def test_rank_progress_runs_from_one_rank_to_the_next():
+    assert mora.rank_progress(0) == (0, "Baron at Lv. 10")
+    assert mora.rank_progress(15) == (1 / 3, "Viscount at Lv. 25")
+    assert mora.rank_progress(87) == (12 / 25, "Duke at Lv. 100")
+    assert mora.rank_progress(300) == (1, "") and mora.rank_progress(9999) == (1, "")
+
+
+async def test_a_moving_profile_is_sent_as_its_banner_over_its_page(game, monkeypatch):
+    async def moving(user, numbers, **look):
+        pictures = [io.BytesIO(b"gif"), io.BytesIO(b"png")]
+        pictures[0].name, pictures[1].name = "profile.gif", "page.png"
+        return pictures
+
+    monkeypatch.setattr(mora, "profile_card", moving)
+    _, view = await open_mora(game)
+    assert pictures(view) == ["link/profile.gif", "link/page.png"]
+
+
+async def test_profile_shows_totals_items_milestones_title_and_kingdom(game):
+    pool = game.pool
+    await earn(pool, USER, 5_000)
+    await earn(pool, USER, 2_000, guild=11)
+    await earn(pool, OTHER, 9_000)
+    add = helperFunctions.add_inventory_item
+    await add(pool, USER, GUILD, "Sword", "about", 5, 100, False)
+    await add(pool, USER, GUILD, "Sword", "about", 5, 200, False)
+    await add(pool, USER, GUILD, "501", "about", 5, 300, True)
+    await add(pool, USER, GUILD, "First Steps", "about", 0, 400, False)
+    for name, threshold in (("First Steps", 1_000), ("Big Spender", 10_000)):
+        await pool.execute(
+            "INSERT INTO minigame_rewards (gid, item_type, name, description, threshold) VALUES ($1, 'milestone', $2, 'd', $3)",
+            GUILD,
+            name,
+            threshold,
+        )
+    await pool.execute(
+        "INSERT INTO minigame_cosmetics (gid, uid, selected_custom_title) VALUES ($1, $2, 'The Brave')",
+        GUILD,
+        USER,
+    )
+    await progress(pool, kingdom_schloss=3, kingdom_garten=2)
+    _, view = await open_mora(game)
+    assert game.cards[0][0] == ("5,000", 2, "0", "N/A", "7,000", 2, "0", "N/A")
+    assert game.cards[0][1]["title"] == "The Brave"
+    more = game.cards[0][1]["more"]
+    assert more["items"] == [("@role501", 1, True), ("Sword", 2, False)]
+    assert more["owned"] == 3
+    assert more["milestones"]["earned"] == 1 and more["milestones"]["total"] == 2
+    assert (more["kingdom"]["rank"], more["kingdom"]["level"]) == ("Subject", 5)
+    assert more["kingdom"]["part"] == 0.5
+
+    sent = await press(game, view, "mora:sub", choice="items")
+    assert sent.deferred == {}  # acknowledged before the page is drawn
+    assert view.state == "items" and pictures(view) == ["attachment://items1.png"]
+    assert labels(view) == [
+        ["Profile*", "Stats", "Track", config.KINGDOM_NAME, "Settings"],
+        LINKS,  # one page, so nothing to leaf through
+    ]
+    assert [o.default for o in find(view, "mora:sub").options] == [
+        False,
+        True,
+        False,
+        False,
+    ]
+    assert drawn(game, "draw_list")["title"] == "Items"
+    assert rows(game) == [
+        ("Inventory", "3 owned"),
+        ("@role501", ""),
+        ("Sword", "x2"),
+    ]
+    pinned, sword = drawn(game, "draw_list")["rows"][1:]
+    assert pinned["pinned"] is True and "tag" not in pinned
+    assert (pinned["aside"], sword["aside"]) == (mora.day(300), mora.day(100))
+    assert drawn(game, "draw_list")["rows"][2]["pinned"] is False
+
+    await press(game, view, "mora:sub", choice="milestones")
+    assert view.state == "milestones" and labels(view)[0][0] == "Profile*"
+    assert rows(game) == [
+        ("Rewards", "1 / 2 earned"),
+        ("First Steps", "1,000"),
+        ("Big Spender", "10,000"),
+    ]
+    earned, ahead = drawn(game, "draw_list")["rows"][1:]
+    assert earned["done"] is True and "part" not in earned
+    assert earned["aside"] == mora.day(400) and "aside" not in ahead
+    assert ahead["done"] is False and ahead["part"] == 0.5
+
+    await press(game, view, "mora:sub", choice="sigils")
+    listed = rows(game)
+    assert listed[:3] == [
+        (mora.SIGIL_CURRENCY_NAME, None),
+        ("Balance", "0"),
+        ("Messages per Payout", "15-20"),
+    ]
+    assert listed[3][0] == "Today" and listed[3][1].startswith("Resets in ")
+    assert listed[4] == ("Earned from chat", "0 / 60")
+    await press(game, view, "mora:sub", choice="home")
+    assert view.state == "home" and pictures(view) == ["link/profile.png"]
+
+
+async def test_the_lists_of_a_member_with_nothing_say_so(game):
+    _, view = await open_mora(game)
+    await press(game, view, "mora:sub", choice="items")
+    empty = drawn(game, "draw_list")
+    assert empty["rows"] == [] and empty["empty"] == "Nothing bought yet"
+    assert "hint" not in empty
+    await press(game, view, "mora:sub", choice="milestones")
+    empty = drawn(game, "draw_list")
+    assert empty["rows"] == [] and empty["empty"] == "No milestones"
+
+
+async def test_an_elite_members_cards_use_their_colour_font_and_background(
+    game, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(mora, "is_elite_active", AsyncMock(return_value=True))
+    monkeypatch.setattr(mora, "ANIMATED_INVENTORY_BG_PATH", str(tmp_path))
+    (tmp_path / "waves.gif").write_bytes(b"gif")
+    await game.pool.execute(
+        "INSERT INTO minigame_cosmetics (gid, uid, selected_embed_color_hex, selected_font, selected_animated_background, selected_profile_frame) VALUES ($1, $2, 'ff0000', 'Serif', 'waves', 'gold')",
+        GUILD,
+        USER,
+    )
+    sent, view = await open_mora(game)
+    look = view.look
+    assert look["bg"] == f"{tmp_path}/waves.gif" and look["frame"] == "gold"
+    assert look["accent"] == mora.accent_of("ff0000")
+    assert look["font"] == mora.resolve_font_path("Serif")
+    assert {**game.cards[0][1], "more": None} == {
+        "accent_color_hex": "ff0000",
+        "font_name": "Serif",
+        "bg": f"{tmp_path}/waves.gif",
+        "profile_frame": "gold",
+        "title": None,
+        "more": None,
+    }
+    assert view.to_components()[0]["accent_color"] == 0xFF0000
+    assert find(view, "Elite Patron") and not find(view, "Elite Track")
+    assert len(sent.followups) == 1  # no tip for a member who customized
+    await press(game, view, "mora:graph")
+    assert game.drawn[-1][1] is look  # every page is drawn with the same look
+
+
+async def test_the_five_pages_sit_in_one_row_and_the_open_one_is_blurple(game):
+    _, view = await open_mora(game)
+    for state, label in zip(mora.TABS, TABS):
+        sent = await press(game, view, f"mora:{state}")
+        assert sent.deferred == {}  # acknowledged before the page is drawn
+        assert len(sent.edits) == 1 and sent.edits[0]["view"] is view
+        assert labels(view)[0] == [name + "*" * (name == label) for name in TABS]
+        assert not any(find(view, name).disabled for name in TABS)
+        files = [file.filename for file in sent.edits[0]["attachments"]]
+        assert pictures(view) == (
+            ["link/profile.png"]
+            if state == "home"
+            else [f"attachment://{name}" for name in files]
+        )
+        assert notice(view) == []
+    assert len(game.cards) == 1  # the profile card is drawn once and kept
+
+
+async def test_someone_elses_press_on_a_page_gives_them_a_private_copy(game):
+    _, view = await open_mora(game)
+    sent = await press(game, view, "mora:track", user=game.friend)
+    assert sent.deferred == {"ephemeral": True, "thinking": True}
+    assert sent.edits == [] and view.state == "home"
+    copy = sent.followups[0][1]
+    assert copy["ephemeral"] and copy["view"] is not view
+    assert copy["view"].state == "track" and not copy["view"].own
+    assert [file.filename for file in copy["files"]] == ["track1.png", "track2.png"]
+    await press(game, view, "mora:domain")
+    refused = await press(
+        game, view, "mora:upgrade", user=game.friend, choice="upgrade_schloss"
+    )
+    assert refused.said == [NOT_YOURS]
+
+
+async def test_the_member_shown_gets_their_own_controls_in_a_private_copy(game):
+    _, view = await open_mora(game, game.friend)
+    assert not view.own
+    sent = await press(game, view, "mora:settings", user=game.friend)
+    copy = sent.followups[0][1]["view"]
+    assert copy.own and find(copy, "mora:toggle") and not find(copy, "mora:locked")
+
+
+async def test_stats_card_has_the_graph_numbers_chests_and_streak(game):
+    _, view = await open_mora(game)
+    await press(game, view, "mora:graph")
+    empty = drawn(game, "draw_stats")
+    assert empty["history"] == [] and empty["chest_total"] == 0
+    assert empty["numbers"][0] == ("First played", "Not yet", "")
+    assert empty["streak"]["current"] == 0 and empty["streak"]["restorable"] == 0
+    assert labels(view)[1] == LINKS  # nothing to restore before a first chest
+
+    await earn(game.pool, USER, 3_000, when=1_700_000_000)
+    await earn(game.pool, USER, 1_000, when=1_700_100_000)
+    await chests(game.pool, 4, 9, TODAY.isoformat())
+    await press(game, view, "mora:graph")
+    stats = drawn(game, "draw_stats")
+    assert stats["history"] == [(1_700_000_000, 3_000), (1_700_100_000, 1_000)]
+    assert [count for _, count, _ in stats["chests"]] == [3, 1, 0, 0]
+    assert stats["chest_total"] == 4
+    assert dict((name, value) for name, value, *_ in stats["numbers"]) == {
+        "First played": mora.day(1_700_000_000),
+        "Active days": "2",
+        "Minigame wins": "0",
+        "Average daily": stats["numbers"][3][1],
+        "Largest day": "3,000",
+        "Chests opened": "4",
+    }
+    assert stats["total"] == "4,000"
+    assert stats["streak"]["current"] == 4 and stats["streak"]["longest"] == 9
+    assert stats["streak"]["restorable"] == 0 and not find(view, "mora:restore")
+    assert pictures(view) == ["attachment://graph1.png"]
+
+
+async def test_the_streak_is_on_stats_and_not_with_the_quests(game):
+    await chests(game.pool, 3, 8, LONG_AGO)
+    _, view = await open_mora(game)
+    await press(game, view, "mora:track")
+    assert not find(view, "mora:restore")
+    assert "streak" not in drawn(game, "draw_track")
+    assert "streak" not in drawn(game, "draw_quests")
+    await press(game, view, "mora:graph")
+    assert drawn(game, "draw_stats")["streak"]["restorable"] == 8
+    assert labels(view)[1] == LINKS and find(view, "mora:restore")
+    # Someone looking at another member sees the streak but cannot restore it.
+    _, other = await open_mora(game, game.me, user=game.friend)
+    await press(game, other, "mora:graph", user=game.friend)
+    streak = drawn(game, "draw_stats")["streak"]
+    assert (streak["current"], streak["longest"], streak["restorable"]) == (0, 8, 0)
+    assert not find(other, "mora:restore")
+
+
+async def test_a_broken_streak_is_restored_for_mora_from_stats(game):
+    await chests(game.pool, 3, 8, LONG_AGO)
+    await earn(game.pool, USER, 25_000)
+    _, view = await open_mora(game)
+    await press(game, view, "mora:graph")
+    menu = find(view, "mora:restore")
+    assert menu.placeholder == "Select how many days of your streak to restore"
+    assert [(o.label, o.description, o.value) for o in menu.options] == [
+        (
+            f"Restore {n} Day{'s' * (n != 1)}",
+            f"Costs {n * 10_000:,} {config.CURRENCY_NAME}",
+            str(n),
+        )
+        for n in range(1, 9)
+    ]
+    refused = await press(game, view, "mora:restore", choice="3")
+    assert refused.deferred == {}  # acknowledged before the payment
+    assert refused.said == [
+        f"{NO} Restoring `3` days costs {MORA} `30,000`, but you only have {MORA} `25,000`."
+    ]
+    assert await balance(game.pool, USER) == 25_000
+    modal = mora.RestoreStreak(view, 8)
+    assert modal.days.label == "Days to Restore (1 to 8)"
+
+    async def submit(typed):
+        modal.days._value = typed
+        sent = Sent(game, game.me)
+        await modal.on_submit(sent)
+        assert sent.deferred == {}  # acknowledged before the payment
+        return sent
+
+    assert (await submit("two")).said == [f"{NO} Enter a whole number of days."]
+    assert (await submit("0")).said == [f"{NO} You need to restore at least `1` day."]
+    assert (await submit("9")).said == [f"{NO} You can restore up to `8` days."]
+    done = await press(game, view, "mora:restore", choice="2")
+    assert done.said == [
+        f"{YES} Your streak is back at `2` days. You paid {MORA} `20,000`."
+    ]
+    assert len(done.edits) == 1 and done.edits[0]["view"] is view
+    assert view.state == "graph" and not find(view, "mora:restore")
+    streak = drawn(game, "draw_stats")["streak"]
+    assert (streak["current"], streak["longest"], streak["restorable"]) == (2, 8, 0)
+    assert await balance(game.pool, USER) == 5_000
+    # The Profile page is drawn again after a payment, so it shows what is left.
+    await press(game, view, "mora:home")
+    assert len(game.cards) == 2 and game.cards[1][0][0] == "5,000"
+    saved = await helperFunctions.get_chest_streaks(game.pool, GUILD, USER)
+    assert saved == {"streak": 2, "max_streak": 8, "last_claimed": TODAY.isoformat()}
+    await earn(game.pool, USER, 10_000, when=7)
+    assert (await submit("1")).said == [
+        f"{NO} Your streak isn't broken anymore, so there's nothing to restore."
+    ]
+    assert await balance(game.pool, USER) == 15_000
+
+
+async def test_track_page_has_the_tier_card_the_quests_card_and_every_tier(game):
+    await progress(game.pool, xp=1_500, prestige=2)
+    _, view = await open_mora(game)
+    await press(game, view, "mora:track")
+    assert pictures(view) == ["attachment://track1.png", "attachment://track2.png"]
+    assert labels(view)[1] == LINKS
+    assert [(o.label, o.value) for o in find(view, "mora:sub").options] == [
+        ("Track and Quests", "track"),
+        ("Every Tier", "tiers"),
+    ]
+    track, real = drawn(game, "draw_track"), mora.get_current_track()
+    reached = mora.tier_reached(real, 1_500)
+    assert track["tier"] == f"Tier {reached}" and track["xp"] == 1_500
+    assert track["prestige"] == 2 and 0 <= track["part"] <= 1
+    assert [tier for tier, *_ in track["rewards"]] == [
+        entry["tier"] for entry in real[reached - 1 : reached + 3]
+    ]
+    assert [done for _, done, *_ in track["rewards"]] == [True, False, False, False]
+    assert [name for name, _ in track["perks"]] == [
+        f"{config.CURRENCY_NAME} boost",
+        "Upgrade Tries",
+        "Gift tax",
+        "Summons",
+        "Shop discount",
+        f"{config.KINGDOM_NAME} discount",
+        "Accent color",
+        "Prestige",
+    ]
+    cycles = drawn(game, "draw_quests")["cycles"]
+    assert [cycle["name"] for cycle in cycles] == ["Daily", "Weekly", "Monthly"]
+    assert all(cycle["quests"] and cycle["reset"] for cycle in cycles)
+
+    assert set(track["icons"]) == {"mora", "prestige", "chest"}
+
+    await press(game, view, "mora:sub", choice="tiers")
+    assert view.state == "tiers" and labels(view)[0][2] == "Track*"
+    assert drawn(game, "draw_list")["title"] == "Every Tier"
+    # It opens on the page of the member's tier, between a first and a last page.
+    assert view.page == (reached - 1) // (mora.LIST_ROWS - 1) and view.pages == 3
+    assert labels(view)[1:] == [
+        LINKS,
+        ["mora:first", "Previous", f"Page {view.page + 1} of 3", "Next", "mora:last"],
+    ]
+    pager = view.children[0].children[-2]
+    assert isinstance(view.children[0].children[-1].children[0], discord.ui.Select)
+    assert [(str(one.emoji), one.style) for one in pager.children] == [
+        (mark, discord.ButtonStyle.secondary)
+        for mark in (
+            panels.FIRST_EMOJI,
+            panels.PREVIOUS_EMOJI,
+            "None",
+            panels.NEXT_EMOJI,
+            panels.LAST_EMOJI,
+        )
+    ]
+    assert find(view, "mora:page").disabled
+    await press(game, view, "mora:last")
+    assert view.page == 2
+    assert find(view, "mora:next").disabled and find(view, "mora:last").disabled
+    await press(game, view, "mora:first")
+    assert view.page == 0
+    assert find(view, "mora:prev").disabled and find(view, "mora:first").disabled
+    await press(game, view, "mora:next")
+    while not find(view, "mora:prev").disabled:
+        sent = await press(game, view, "mora:prev")
+        assert sent.deferred == {} and sent.edits[0]["view"] is view
+    assert view.page == 0 and labels(view)[2][2] == "Page 1 of 3"
+    assert rows(game)[0] == ("Free", None)
+    assert drawn(game, "draw_list")["rows"][0]["middle"] == "Elite"
+    seen = []
+    for page in range(view.pages):
+        listed = drawn(game, "draw_list")["rows"]
+        assert listed[0] == {"head": "Free", "middle": "Elite", "repeat": True}
+        seen += [row["lead"] for row in listed if row.get("lead")]
+        if page < view.pages - 1:
+            await press(game, view, "mora:next")
+    assert find(view, "mora:next").disabled and not find(view, "mora:prev").disabled
+    assert seen[-1] == f"{mora.LAST_TIER}+"  # the bonus row keeps the tier column
+    assert seen[:-1] == [str(entry["tier"]) for entry in real]  # no tier is left out
+    assert rows(game)[-1] == ("Bonus Drop Pack", "2,500 XP")
+
+
+async def test_quests_card_without_quests_says_so(game, monkeypatch):
+    monkeypatch.setattr(mora, "update_quest", AsyncMock())
+    monkeypatch.setattr(mora, "get_quest_data", AsyncMock(return_value={}))
+    _, view = await open_mora(game)
+    await press(game, view, "mora:track")
+    quests_card = drawn(game, "draw_quests")
+    assert quests_card["cycles"] == []
+    assert quests_card["empty"] == "No quests"
+
+
+async def test_the_full_list_counts_a_role_gained_since_the_command(game):
+    await game.pool.execute(
+        "INSERT INTO minigame_settings (channel_id, chat_boosted_roles) VALUES ($1, $2)",
+        CHANNEL,
+        ["501:+20", "502:+50"],
+    )
+    await game.pool.execute(
+        "INSERT INTO minigame_sigils VALUES ($1, $2, $3, 12)",
+        OTHER,
+        GUILD,
+        TODAY.isoformat(),
+    )
+    _, view = await open_mora(game, game.friend)
+    presser = Member(game.guild, USER, roles=[game.roles[501]])
+    await press(game, view, "mora:sub", user=presser, choice="sigils")
+    listed = dict(rows(game))
+    assert listed["Balance"] == "12" and listed["Earned from chat"] == "12 / 60"
+    assert listed["Boosted Roles"] == "Daily Cap"
+    assert listed["@role501"] == "+20" and listed["@role502"] == "+50"
+    assert [row.get("done") for row in drawn(game, "draw_list")["rows"][-2:]] == [
+        False,
+        False,
+    ]  # the roles of the member shown, not of who pressed
+
+
+async def test_someone_elses_kingdom_and_settings_are_read_only(game):
+    _, view = await open_mora(game, game.friend)
+    await press(game, view, "mora:domain")
+    assert find(view, "mora:upgrade") is None
+    menu = find(view, "mora:locked")
+    assert menu.disabled
+    assert menu.placeholder == f"Viewing {config.KINGDOM_NAME} (Read Only)"
+    await press(game, view, "mora:settings")
+    menu = find(view, "mora:locked")
+    assert menu.disabled and menu.placeholder == "Viewing Settings (Read Only)"
+    assert find(view, "mora:toggle") is None
+    assert drawn(game, "draw_settings")["you"] == "Name21"
+
+
+async def test_kingdom_card_lists_buildings_and_the_menu_has_the_discount(game):
+    await progress(game.pool, kingdom_schloss=2, domain_discount=10)
+    _, view = await open_mora(game)
+    await press(game, view, "mora:domain")
+    kingdom = drawn(game, "draw_kingdom")
+    assert kingdom["rank"] == domain.get_rank_title(2) and kingdom["level"] == 2
+    assert [b["name"] for b in kingdom["buildings"]] == [
+        info["name"] for info in config.BUILDINGS.values()
+    ]
+    first, cost = kingdom["buildings"][0], mora.calculate_cost(2)
+    lower = mora.apply_discount(cost, 10)
+    assert (first["level"], first["cost"], first["full"]) == (2, lower, cost)
+    options = find(view, "mora:upgrade").options
+    assert len(options) == len(config.BUILDINGS)
+    assert options[0].description == f"Lv. 2 ➜ Lv. 3, Cost: {lower:,}, was {cost:,}"
+    first = mora.calculate_cost(0)
+    assert (
+        options[1].description
+        == f"Lv. 0 ➜ Lv. 1, Cost: {mora.apply_discount(first, 10):,}, was {first:,}"
+    )
+    assert not any("|" in option.description for option in options)
+
+
+async def test_an_upgrade_is_paid_and_drawn(game, monkeypatch):
+    monkeypatch.setattr(domain, "update_quest", AsyncMock())
+    price = mora.calculate_cost(0)
+    await earn(game.pool, USER, price + 100)
+    _, view = await open_mora(game)
+    await press(game, view, "mora:domain")
+    sent = await press(game, view, "mora:upgrade", choice="upgrade_schloss")
+    assert sent.deferred == {} and sent.said[0].startswith(YES)
+    assert len(sent.edits) == 1 and sent.edits[0]["view"] is view
+    assert drawn(game, "draw_kingdom")["buildings"][0]["level"] == 1
+    assert await balance(game.pool, USER) == 100
+    again = await press(game, view, "mora:upgrade", choice="upgrade_schloss")
+    assert again.said[0].startswith(NO) and await balance(game.pool, USER) == 100
+    await press(game, view, "mora:home")
+    assert len(game.cards) == 2 and game.cards[1][0][0] == "100"
+
+
+async def test_settings_card_shows_each_choice_and_the_menu_turns_it(game):
+    await game.pool.execute(
+        "INSERT INTO minigame_settings (channel_id, chests_enabled) VALUES ($1, TRUE)",
+        CHANNEL,
+    )
+    _, view = await open_mora(game)
+    await press(game, view, "mora:settings")
+    card = drawn(game, "draw_settings")
+    assert card["you"] == "Name20" and card["channel"] == "#general"
+    assert card["rows"] == [
+        ("Daily Chest Spawning", True, True),
+        ("Minigame Spawning", True, True),
+        (f"{config.SIGIL_CURRENCY_NAME} Chat Earning", True, False),
+    ]
+    menu = find(view, "mora:toggle")
+    assert [(o.label, o.description) for o in menu.options] == [
+        (name, does) for _, _, name, _, does in mora.SETTINGS.values()
+    ]
+    cleared = MagicMock()
+    game.get_cog = lambda name: SimpleNamespace(chest_system=cleared)
+    sent = await press(game, view, "mora:toggle", choice="toggle_chest_spawn")
+    assert sent.deferred == {} and sent.edits[0]["view"] is view
+    assert sent.said == [f"{YES} Daily chest spawning is now turned **off** for you."]
+    cleared.invalidate_flag_cache.assert_called_once_with(GUILD, USER)
+    assert drawn(game, "draw_settings")["rows"][0][1] is False
+    saved = await helperFunctions.get_user_minigame_settings(game.pool, GUILD, USER)
+    assert saved["chest_disabled"] is True
+    sent = await press(game, view, "mora:toggle", choice="toggle_chest_spawn")
+    assert sent.said == [f"{YES} Daily chest spawning is now turned **on** for you."]
+
+
+async def test_pages_left_alone_keep_their_controls_switched_off_and_name_the_command(
+    game, monkeypatch
+):
+    _, view = await open_mora(game)
+    monkeypatch.setattr(mora, "LIFETIME", 0.05)
+    sent = await press(game, view, "mora:domain")
+    before = labels(view)
+    await asyncio.sleep(0.2)
+    assert view.closed and view.is_finished()
+    assert list(sent.edits[-1]) == ["view"]  # the picture attached stays
+    left = sent.edits[-1]["view"]
+    assert pictures(left) == ["attachment://domain1.png"]
+    assert notice(left) == [replies.EXPIRED]
+    assert labels(left) == before
+    controls = [
+        item
+        for item in left.walk_children()
+        if isinstance(item, (Button, Select)) and not getattr(item, "url", None)
+    ]
+    assert any(isinstance(item, Select) for item in controls)
+    assert len(controls) >= 6 and all(item.disabled for item in controls)
+    assert len(list(left.walk_children())) <= 40
+    late = await press(game, view, "mora:track")
+    assert late.edits == [] and view.state == "domain"
+
+
+def rows_of(game, state):
+    """Gives the rows of the long list a state drew last, or nothing for a page that is no list."""
+    return drawn(game, "draw_list")["rows"] if state in mora.LISTS else []
+
+
+def payload(view):
+    """Gives a message as Discord receives it."""
+    return {"flags": 32768, "components": view.to_components()}
+
+
+def count(parts):
+    """Counts the components of a message, the nested ones too."""
+    return sum(1 + count(part.get("components", [])) for part in parts)
+
+
+async def test_every_page_fits_one_message_with_the_longest_real_data(
+    game, monkeypatch
+):
+    game.me = await worst_case(game, monkeypatch)
+    _, view = await open_mora(game)
+    seen = []
+    for state in [*mora.TABS, *mora.LISTS]:
+        if state in mora.TABS:
+            await press(game, view, f"mora:{state}")
+        else:
+            await press(game, view, f"mora:{mora.PARENTS[state]}")
+            await press(game, view, "mora:sub", choice=state)
+        while find(view, "mora:prev") and not find(view, "mora:prev").disabled:
+            await press(game, view, "mora:prev")
+        for _ in range(view.pages):
+            sent = payload(view)
+            assert count(sent["components"]) <= 40
+            assert len(json.dumps(sent)) < 6000
+            assert len(pictures(view)) <= 2 and notice(view) == []
+            parts = sent["components"][0]["components"]
+            for part in parts:
+                assert len(part.get("components", part.get("items"))) <= 5
+            # Always the page buttons, then the links with the arrows, then at most one menu.
+            kinds = [[one["type"] for one in part["components"]] for part in parts[-3:]]
+            assert [2] * 5 in kinds and kinds.index([2] * 5) + 1 < len(kinds)
+            assert kinds[-1] == [3] or len(kinds[-1]) in (2, 5)
+            for menu in view.walk_children():
+                if isinstance(menu, Select):
+                    assert len(menu.options) <= 25
+                    assert all(len(o.label) <= 100 for o in menu.options)
+                    assert all(len(o.description or "") <= 100 for o in menu.options)
+            seen.append(
+                (state, view.page, [r.get("name") for r in rows_of(game, state)])
+            )
+            if find(view, "mora:next") and not find(view, "mora:next").disabled:
+                await press(game, view, "mora:next")
+    assert len([page for state, page, _ in seen if state == "items"]) > 5
+    # Every item, milestone and role of the worst case is on some page of its list.
+    names = [name for _, _, page in seen for name in page if name]
+    assert len([name for name in names if name.startswith("Milestone ")]) == 60
+    assert len([name for name in names if name.startswith("@role1000")]) == 60 + 25
+    # A streak of 99,999 days offers what one menu holds, the last choice asking for a number.
+    await press(game, view, "mora:graph")
+    options = find(view, "mora:restore").options
+    assert len(options) == 25 and options[-1].value == mora.ANOTHER
+    asked = await press(game, view, "mora:restore", choice=mora.ANOTHER)
+    assert asked.modals[0].days.label == "Days to Restore (1 to 99999)"
+
+
+async def test_pages_that_close_while_a_page_is_drawn_stay_closed(game, monkeypatch):
+    _, view = await open_mora(game)
+
+    async def slow(draw, look, data):
+        view.closed = True
+        return io.BytesIO(b"png")
+
+    monkeypatch.setattr(mora, "render", slow)
+    late = await press(game, view, "mora:graph")
+    assert late.edits == []

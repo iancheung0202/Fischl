@@ -6,15 +6,15 @@ from discord.ext import commands, tasks
 
 from commands.Tag import tagStore as store
 from utils.config import MASTER_LOG_CHANNEL, THANKS_COOLDOWN
-from utils.replies import NO
+from utils.replies import NO, YES
 
 SWEEP_INTERVAL = 3600  # seconds between full member scans of one server
 RECENT_WINDOW = 60  # seconds in which the same role change is not repeated
 MEMBER_EVENTS = ("GUILD_MEMBER_ADD", "GUILD_MEMBER_UPDATE")
 # A log line: (what happened, what was done with the role, embed colour).
-GIVEN = ("🟢 {} is wearing the server tag.", "Role added", 0x00FF00)
-HELD = ("🟢 {} was already wearing the server tag.", "Role added", 0x00FF00)
-REMOVED = ("🔴 {} is not wearing the server tag.", "Role removed", 0xFF0000)
+GIVEN = (f"{YES} {{}} is wearing the server tag.", "Role added", 0x00FF00)
+HELD = (f"{YES} {{}} was already wearing the server tag.", "Role added", 0x00FF00)
+REMOVED = (f"{NO} {{}} is not wearing the server tag.", "Role removed", 0xFF0000)
 ROLE_TOO_HIGH = (
     f"{NO} I can't give or remove {{}} because it is not below my highest role. "
     "Move my role above it in the server's role list."

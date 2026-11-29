@@ -2,36 +2,43 @@ import random
 
 import discord
 
-from commands.Events.config import MORA_EMOTE, NO_EMOTE, TTOL_EMOJIS, YES_EMOTE
+from commands.Events.config import NO_EMOTE, REPLY_EMOTE, TTOL_EMOJIS, YES_EMOTE
 from commands.Events.games.common import (
-    ALREADY_GUESSED,
-    TOO_FEW,
+    ONE_GUESS,
+    WON,
+    coins,
     count,
+    fact,
+    notice,
     prize,
+    show,
+    timed_out,
+    too_few,
     user_and_title,
 )
-from commands.Events.games.guess import GuessView, refusal
+from commands.Events.games.guess import GuessView
+from shared.Utility.replies import switch_off
 
 TITLE = "Two Truths, One Lie"
 
 
-class TwoTruthAndALieModal(discord.ui.Modal, title="Enter your two truths and one lie"):
+class TwoTruthAndALieModal(discord.ui.Modal, title=TITLE):
     truth1 = discord.ui.TextInput(
-        label="Truth #1",
+        label="Truth 1",
         style=discord.TextStyle.short,
-        placeholder="Enter a TRUE statement about yourself.",
+        placeholder="Something true about you",
         max_length=256,
     )
     truth2 = discord.ui.TextInput(
-        label="Truth #2",
+        label="Truth 2",
         style=discord.TextStyle.short,
-        placeholder="Enter another TRUE statement about yourself.",
+        placeholder="Something else true about you",
         max_length=256,
     )
     lie = discord.ui.TextInput(
         label="Lie",
         style=discord.TextStyle.short,
-        placeholder="Enter a FALSE statement about yourself.",
+        placeholder="Something false about you",
         max_length=256,
     )
 
@@ -51,29 +58,30 @@ class TwoTruthAndALieModal(discord.ui.Modal, title="Enter your two truths and on
         random.shuffle(statements)
         lie = statements.index(str(self.lie))
         name = await user_and_title(seat.uid, seat.channel.guild.id, seat.client.pool)
-        embed = discord.Embed(
-            title=TITLE,
-            description=(
-                f"First to determine which of the following statement by "
-                f"{name} "
-                f"is a lie wins {MORA_EMOTE} `{seat.reward}`!\n\n"
-                + "\n".join(
-                    f'{emoji} "{statement}"'
-                    for emoji, statement in zip(TTOL_EMOJIS, statements)
-                )
-            ),
+        listed = "\n".join(
+            f'{emoji} "{statement}"'
+            for emoji, statement in zip(TTOL_EMOJIS, statements)
+        )
+        embed = notice(
+            TITLE,
+            f"Which of these statements by {name} is the lie? First to spot it"
+            f" wins {coins(seat.reward)}. {ONE_GUESS}\n\n{listed}",
+            discord.Color.blurple(),
         )
 
         def won(button, winner: str, text: str) -> discord.Embed:
-            embed.color = discord.Color.green()
-            embed.description += f"\n\n🏆 {winner} chose {button.emoji} correctly and earned {MORA_EMOTE} `{text}`!"
-            return embed.set_footer(
-                text="Now y'all know a little bit more about each other."
+            embed.color = WON
+            embed.description += (
+                f"\n\n{winner} picked {button.emoji} and won {coins(text)}."
             )
+            return embed.set_footer(text="Now you know each other a little better.")
 
-        await seat.message.edit(
-            embed=discord.Embed(title=TITLE, description=seat.intro), view=None
+        lost = timed_out(
+            TITLE, "Nobody spotted the lie.", fact("Lie", TTOL_EMOJIS[lie])
         )
+        lost.description = f"{listed}\n\n{lost.description}"
+        switch_off(seat)
+        await show(seat.message, embed=notice(TITLE, seat.intro, None), view=seat)
         await interaction.response.send_message(
             f"{YES_EMOTE} Your statements are in.", ephemeral=True
         )
@@ -83,14 +91,13 @@ class TwoTruthAndALieModal(discord.ui.Modal, title="Enter your two truths and on
             seat.channel,
             seat.reward,
             won,
+            lost,
             [
                 (place == lie, {"emoji": emoji})
                 for place, emoji in enumerate(TTOL_EMOJIS[:3])
             ],
-            already=ALREADY_GUESSED,
             barred=seat.uid,
             barred_text=f"{NO_EMOTE} You can't guess on your own statements.",
-            timed_out=None,
         )
         view.message = await seat.channel.send(embed=embed, view=view)
 
@@ -110,14 +117,12 @@ class HotSeatView(discord.ui.View):
         self.submitted = False
 
     @discord.ui.button(
-        label="Enter your two truths and one lie",
-        emoji="🤫",
-        style=discord.ButtonStyle.grey,
+        label="Enter Statements", emoji="🤫", style=discord.ButtonStyle.grey
     )
     async def enter(self, interaction: discord.Interaction, button):
         if interaction.user.id != self.uid:
             return await interaction.response.send_message(
-                f"{NO_EMOTE} Only the chosen member can use this button.",
+                f"{NO_EMOTE} Only the member in the hot seat can use this button.",
                 ephemeral=True,
             )
         if not self.opened:
@@ -125,13 +130,27 @@ class HotSeatView(discord.ui.View):
             name = await user_and_title(
                 self.uid, self.channel.guild.id, self.client.pool
             )
-            await self.message.edit(
-                embed=discord.Embed(
-                    title=TITLE,
-                    description=f"{self.intro}\n\n> *{name} is entering their truths and lies...*",
-                )
+            await show(
+                self.message,
+                embed=notice(
+                    TITLE,
+                    f"{self.intro}\n{REPLY_EMOTE} *{name} is writing their"
+                    " statements.*",
+                    discord.Color.blurple(),
+                ),
             )
         await interaction.response.send_modal(TwoTruthAndALieModal(self))
+
+    async def on_timeout(self):
+        """Leaves the button in place, turned off, and says the hot seat was left empty."""
+        if self.submitted:
+            return
+        switch_off(self)
+        await show(
+            self.message,
+            embed=timed_out(TITLE, f"<@{self.uid}> didn't send their statements."),
+            view=self,
+        )
 
 
 async def twoTruthsAndALie(channel, client):
@@ -142,15 +161,16 @@ async def twoTruthsAndALie(channel, client):
             user = message.author
             break
     if user is None:
-        return await channel.send(embed=refusal(TOO_FEW))
+        return await too_few(channel)
     name = await user_and_title(user.id, channel.guild.id, client.pool)
-    intro = f"{name} will be entering their **three statements**. First to determine which statement is a lie wins {MORA_EMOTE} `{reward}`!"
+    intro = (
+        f"{name} writes **two truths and one lie** about themselves. First to"
+        f" spot the lie wins {coins(reward)}."
+    )
     view = HotSeatView(client, channel, user.id, reward, intro)
     view.message = await channel.send(
-        content=f"{user.mention}, you have been put in the hot seat!",
-        embed=discord.Embed(
-            title=TITLE, description=intro, color=discord.Color.blurple()
-        ),
+        content=f"{user.mention}, you're in the hot seat!",
+        embed=notice(TITLE, intro, discord.Color.blurple()),
         view=view,
     )
 
