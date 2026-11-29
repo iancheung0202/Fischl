@@ -236,7 +236,7 @@ class VanityCommands(commands.GroupCog, name="vanity"):
         if press is None:
             return
         try:
-            found = await store.disable(pool, guild_id)
+            await store.disable(pool, guild_id)
         except Exception:
             log.exception("/vanity disable failed")
             await refresh(self.bot)
@@ -247,9 +247,7 @@ class VanityCommands(commands.GroupCog, name="vanity"):
             f"You can set them up again with {SlashCommand('vanity enable')}."
         )
         await refresh(self.bot)
-        await press.response.edit_message(
-            content=text if found else not_set_up, view=None
-        )
+        await press.response.edit_message(content=text, view=None)
 
     @app_commands.command(
         name="thanks",

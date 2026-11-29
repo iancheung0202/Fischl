@@ -532,7 +532,8 @@ async def test_disable_command_deletes_nothing_when_cancelled(env, interaction):
 async def test_disable_command_clears_a_thank_you_left_without_roles(env, interaction):
     await store.set_thanks(env.pool, GUILD, THANKS_CHANNEL, False)
     await store.drop_roles(env.pool, GUILD)
-    await press(interaction, commands(env).disable(interaction), "yes")
+    click = await press(interaction, commands(env).disable(interaction), "yes")
+    assert "turned off" in click.response.edit_message.call_args.kwargs["content"]
     assert await store.thanks(env.pool, GUILD) is None
 
 
