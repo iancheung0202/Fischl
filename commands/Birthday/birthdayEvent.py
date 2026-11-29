@@ -100,6 +100,8 @@ class BirthdayCog(commands.Cog):
         )
         embed.set_footer(text=footer)
         message = await self.post(guild, place, member, embed, character, icon)
+        if message is not None:
+            self.bot.dispatch("usage", "birthday", "wished", guild.id)
         if message is not None and place["create_thread"]:
             try:
                 await message.create_thread(

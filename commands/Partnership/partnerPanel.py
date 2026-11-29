@@ -528,6 +528,9 @@ class PartnershipRequestModal(Modal, title="Partnership Request"):
         embed.set_thumbnail(url=icon)
         ping = f"<@&{manager}>" if manager not in [None, ""] else ""
         await thread.send(content=f"{ping} {self.invite_link}", embed=embed)
+        interaction.client.dispatch(
+            "usage", "partner", "request", interaction.guild.id, interaction.user.id
+        )
 
         await _log_action(
             interaction.client,

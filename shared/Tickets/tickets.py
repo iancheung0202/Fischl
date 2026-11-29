@@ -389,6 +389,7 @@ async def open_ticket(interaction, config, topic, opening_message, closing_messa
     await interaction.followup.send(
         f"{YES} Ticket created at <#{channel.id}>.", ephemeral=True
     )
+    interaction.client.dispatch("usage", "ticket", "opened", guild.id, user.id)
     if closing_message:
         await write(f"/Ticket Closing Messages/{channel.id}", closing_message)
     await write(
@@ -978,6 +979,9 @@ async def perform_ticket_close(interaction: discord.Interaction, closing_message
     closing.add(channel.id)
     try:
         await close_ticket(interaction, closing_message)
+        interaction.client.dispatch(
+            "usage", "ticket", "closed", interaction.guild_id, interaction.user.id
+        )
     finally:
         closing.discard(channel.id)
 

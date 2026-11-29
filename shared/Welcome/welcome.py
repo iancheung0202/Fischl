@@ -517,6 +517,7 @@ async def greet(client, member, dm=True):
         if not (message["content"] or message["embed"]):
             return UNSET
         await channel.send(**message)
+        client.dispatch("usage", "welcome", "sent", guild.id)
         if dm and guild.id in DM_COPY_SERVERS:
             message["files"] = []
             with contextlib.suppress(discord.Forbidden):
@@ -530,6 +531,7 @@ async def greet(client, member, dm=True):
     if not channel:
         return GONE
     await channel.send(**await legacy_greeting(client, member, settings, content))
+    client.dispatch("usage", "welcome", "sent", guild.id)
     return channel
 
 

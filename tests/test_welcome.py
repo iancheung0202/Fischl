@@ -212,6 +212,7 @@ async def test_join_with_text_only_sends_no_embed(firebase):
     assert await greet(bot, member()) is bot.channel
     sent = bot.channel.send.call_args.kwargs
     assert sent["embed"] is None and sent["view"] is None
+    bot.dispatch.assert_called_once_with("usage", "welcome", "sent", GUILD)
 
 
 @pytest.mark.parametrize(

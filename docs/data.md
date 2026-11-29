@@ -47,6 +47,21 @@ Each system keeps its tables and queries in one store file. `scripts/firebase_to
 | Reputation | `commands/CoOp/reputationStore.py` | `reputation_servers`, `reputation_roles`, `reputation_points` | `Global Reps System` (a reward keyed by a name, not a role id, could never be given and is not copied), `Global Reps` |
 | Weekly leaderboard (Meropide Bulletin) | `commands/Custom/winnerStore.py` | `weekly_winners` | `Weekly Leaderboard` |
 
+## Usage numbers
+
+`cogs/metrics.py` counts what the bot does and serves the numbers to Prometheus on port 9091; Grafana draws them. A feature reports its work with `bot.dispatch("usage", feature, kind, guild_id, user_id)` and the metrics cog listens, so a bot that loads `shared/` without that cog counts nothing. The member is left out when nobody caused it, as with a welcome.
+
+| Number | Split by | Counts |
+|---|---|---|
+| `commands_total` | `command` (full name, such as `birthday settings`), `status` (`ok`, `failed`) | Slash and menu commands. Every slash command starts at 0 when the bot starts |
+| `command_seconds` | `command` | Seconds from a command being used to it finishing |
+| `guild_commands_total` | `guild_id`, `guild` (its name) | Commands in each server |
+| `interactions_total` | `kind` (`command`, `button`, `menu`, `form`, `autocomplete`) | Everything a member presses or sends |
+| `feature_events_total` | `feature`, `kind` | `ticket` `opened` and `closed`, `welcome` `sent`, `coop` `request`, `minigame` by the game's function name, `chest` `claimed`, `birthday` `wished`, `sticky` `reposted`, `partner` `request` |
+| `active_users`, `active_servers` | `window` (`1d`, `7d`, `30d`) | Members and servers that used a command, button, menu or form |
+
+The active counts are read from the Postgres table `usage_active` (`cogs/usageStore.py`): one row per member per server per day in UTC, server 0 for a DM, deleted after 35 days.
+
 ## What `/events settings` writes
 
 The panel writes the same two tables the old panel wrote, with the same columns, types and meanings. The games, the chests and the chat read them as before.

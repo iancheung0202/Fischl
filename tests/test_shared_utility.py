@@ -299,6 +299,7 @@ async def test_a_command_error_is_printed_and_sent_to_the_phone(monkeypatch, cap
     it.command.qualified_name = "mora"
     await cog.on_app_command_error(it, RuntimeError("b" * 600))
     assert web.posts == [("https://ntfy/x", "Command: mora\nError: " + "b" * 500)]
+    assert client.dispatch.call_args.args[:2] == ("app_command_failure", it)
     assert "Error in app command: bbb" in capsys.readouterr().out
     it.command = None
     await cog.on_app_command_error(it, RuntimeError("no"))

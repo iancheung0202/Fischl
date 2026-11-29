@@ -271,6 +271,7 @@ class TheEventItself(commands.Cog):
             )
             await asyncio.sleep(2.4)
             logging.warning(f"<{event.__name__}>: {place}")
+            self.client.dispatch("usage", "minigame", event.__name__, message.guild.id)
             await event(channel, self.client)
         except Exception as e:
             logging.exception("Event crashed")
@@ -344,6 +345,9 @@ class Summon(commands.Cog):
             interaction.channel.id,
             {"summon_minigame": 1},
             interaction.client,
+        )
+        interaction.client.dispatch(
+            "usage", "minigame", event.__name__, interaction.guild.id
         )
         try:
             await event(interaction.channel, interaction.client)

@@ -64,6 +64,7 @@ class StickyHandler(commands.Cog):
         except discord.HTTPException:
             log.warning("Sticky message not sent in channel %s", channel.id)
             return
+        self.client.dispatch("usage", "sticky", "reposted", channel.guild.id)
         await asyncio.shield(self.keep(row, msg))
 
     async def keep(self, row, msg):

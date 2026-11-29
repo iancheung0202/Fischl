@@ -286,6 +286,7 @@ async def post(interaction, form):
         what = "send messages in the co-op channel"
         return await say(interaction, trouble(error, what))
     await say(interaction, texts.sent(posted.jump_url))
+    client.dispatch("usage", "coop", "request", interaction.guild_id, member.id)
     name = f"{member.name} - {texts.request_title(form.region)}"
     try:
         await posted.create_thread(name=name, auto_archive_duration=1440)

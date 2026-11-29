@@ -276,6 +276,7 @@ class MoraChestView(discord.ui.View):
             client,
         )
         self.cog.pending_chests.discard((self.user_id, self.guild_id))
+        client.dispatch("usage", "chest", "claimed", self.guild_id, self.user_id)
 
         embed = discord.Embed(
             title=f"{MONEYDANCE_EMOTE} {self.tier} {MORA_CHEST_NAME.split(' ')[-1]} Claimed! {MONEYDANCE_EMOTE}",

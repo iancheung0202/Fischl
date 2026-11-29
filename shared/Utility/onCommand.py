@@ -74,6 +74,7 @@ class OnCommand(commands.Cog):
         """Answers a failed command that has no handler of its own, and sends unexpected errors to the owner's phone."""
         command = interaction.command
         name = command.qualified_name if command else "Unknown"
+        self.client.dispatch("app_command_failure", interaction, error)
         apology = getattr(self.client, "apology", replies.WENT_WRONG)
         text = replies.refusal(error, apology)
         handled = getattr(command, "_has_any_error_handlers", lambda: False)()
