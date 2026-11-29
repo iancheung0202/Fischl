@@ -140,7 +140,7 @@ def categories():
         (
             "Co-op System",
             "🎮",
-            f"Lets members ask for co-op help and ping the helpers of their region. Start with {SlashCommand('co-op setup')}.",
+            f"Lets members ask for co-op help and ping the helpers of their region. Start with {SlashCommand('co-op settings')}.",
             named("co-op"),
             full,
         ),

@@ -7,19 +7,13 @@ from discord import app_commands
 from discord.ext import commands
 from enkapy import Enka
 
+from commands.CoOp import coOpSettings
 from commands.CoOp import coOpStore as store
 from commands.CoOp import coOpTexts as texts
-from commands.CoOp import reputationStore
+from shared.Utility import designer
 from utils.commands import SlashCommand
-from utils.replies import NO, YES, confirm, failed, log, say
+from utils.replies import CANCELLED, NO, YES, failed, log, say, trouble
 
-# Each region's name, the setting holding its helper role, and its embed colour.
-REGIONS = (
-    ("NA", "na_role_id", 0x6161F9),
-    ("EU", "eu_role_id", 0x50C450),
-    ("Asia", "asia_role_id", 0xF96262),
-    ("SAR", "sar_role_id", 0xF7D31A),
-)
 # Liyue Harbor's Carry Committee may claim a request in any region.
 CARRY = {1073116154798809098: 1145946099270549535}
 
@@ -28,15 +22,15 @@ def not_set_up():
     """Gives the reply for a server where co-op is off."""
     return (
         f"{NO} Co-op isn't set up in this server yet. "
-        f"An admin can turn it on with {SlashCommand('co-op setup')}."
+        f"An admin can turn it on with {SlashCommand('co-op settings')}."
     )
 
 
 def no_channel():
     """Gives the reply for a server whose co-op channel was deleted."""
     return (
-        f"{NO} The co-op channel no longer exists. An admin can pick a new one by "
-        f"running {SlashCommand('co-op disable')} and then {SlashCommand('co-op setup')}."
+        f"{NO} The co-op channel no longer exists. An admin can select a new one "
+        f"with {SlashCommand('co-op settings')}."
     )
 
 
@@ -111,7 +105,7 @@ class CoOpHelpModal(discord.ui.Modal):
             await interaction.response.send_message(no_channel(), ephemeral=True)
             return
         region, role, embedColor = next(
-            found for found in REGIONS if found[0] in self.title
+            found for found in store.REGIONS if found[0] in self.title
         )
         helperRole = interaction.guild.get_role(settings[role])
         embedTitle = f"{region} Region Co-op Request"
@@ -234,7 +228,7 @@ class CoOpView(discord.ui.View):
             return
         description = interaction.message.embeds[0].description
         wanted = next(
-            (role for region, role, _ in REGIONS if region in description), None
+            (role for region, role, _ in store.REGIONS if region in description), None
         )
         allowed = {
             settings[wanted] if wanted else None,
@@ -354,265 +348,80 @@ class CoOpButtonViewSystem(discord.ui.View):
         await self.ask(interaction, button)
 
 
-def reputation_panel(max_rep, roles):
-    """Gives the embed of the reputation settings with the limit and the role rewards."""
-    embed = discord.Embed(
-        title="Reputation",
-        description=f"Reputation is on. Members can give up to **{max_rep}** rep points at once.",
-        color=discord.Color.blurple(),
-    )
-    shop = "".join(
-        f"{idx}. <@&{role_id}> • {texts.points(cost)} \n"
-        for idx, (role_id, cost) in enumerate(roles.items(), start=1)
-    )
-    embed.add_field(name="Role Rewards", value=shop or "None", inline=False)
-    return embed
+SENT = (
+    f"{YES} Co-op panel sent.{{}} Wrong channel? Delete the panel and run "
+    f"{{}} in the right one.{{}}"
+)
+STICKY = " It will stay the last message in this channel."
+NEEDS_TEXT = (
+    f"{NO} Give the panel a title or a description to use the images, the footer "
+    "and the time."
+)
 
 
-def reputation_off():
-    """Gives the embed of the reputation settings while the system is off."""
-    return discord.Embed(
-        title="Reputation Is Off",
-        description="Reputation is off in this server. Press **Set Up Reputation** to turn it on.",
-        color=0xFF0000,
-    )
+def new_panel(guild):
+    """Gives the message a new request panel starts as: no color, and the server icon beside the footer once it has text."""
+    message = designer.blank()
+    designer.set_part(message, "color", None)
+    designer.set_part(message, "footer_icon", guild.icon.url if guild.icon else "")
+    return message
 
 
-class CoOpRepEnableView(discord.ui.View):
-    def __init__(self):
-        super().__init__()
-
-    async def refresh(self, interaction):
-        """Shows the settings as they are now on the message the buttons sit on."""
-        pool, guild_id = interaction.client.pool, interaction.guild.id
-        max_rep = await reputationStore.max_rep(pool, guild_id)
-        if max_rep is None:
-            embed = reputation_off()
-        else:
-            roles = await reputationStore.rewards(pool, guild_id)
-            embed = reputation_panel(max_rep, roles)
-        await interaction.edit_original_response(embed=embed, view=CoOpRepEnableView())
-
-    @discord.ui.button(
-        label="Set Up Reputation",
-        style=discord.ButtonStyle.green,
-        custom_id="enable_rep_system",
-    )
-    async def enable_rep_system(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ):
-        enableModal = CoOpRepEnableModal()
-        await interaction.response.send_modal(enableModal)
-        await enableModal.wait()
-        await self.refresh(interaction)
-
-    @discord.ui.button(
-        label="Turn Off Reputation",
-        style=discord.ButtonStyle.red,
-        custom_id="disable_rep_system",
-    )
-    async def disable_rep_system(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ):
-        pool, guild_id = interaction.client.pool, interaction.guild.id
-        if await reputationStore.max_rep(pool, guild_id) is None:
-            await say(interaction, f"{NO} Reputation is already off in this server.")
-            return
-        count = len(await reputationStore.rewards(pool, guild_id))
-        answer = await confirm(
-            interaction,
-            "Turn off reputation in this server? This deletes the point limit and "
-            f"all {count} role reward{'' if count == 1 else 's'}. Members keep "
-            "their rep points.",
-            "Turn Off Reputation",
-        )
-        if answer is None:
-            return
-        await reputationStore.disable(pool, guild_id)
-        await answer.response.edit_message(
-            content=f"{YES} Reputation is off in this server.", view=None
-        )
-        try:
-            await interaction.followup.edit_message(
-                interaction.message.id, embed=reputation_off()
-            )
-        except discord.HTTPException:
-            pass
-
-    async def both_on(self, interaction, action):
-        """Says whether co-op and reputation are both on, telling the admin when they are not."""
-        pool, guild_id = interaction.client.pool, interaction.guild.id
-        if (
-            await store.server(pool, guild_id)
-            and await reputationStore.max_rep(pool, guild_id) is not None
-        ):
-            return True
-        await say(
-            interaction,
-            f"{NO} Turn on both co-op and reputation before you {action} a reward.",
-        )
-        return False
-
-    @discord.ui.button(
-        label="Add Reward",
-        style=discord.ButtonStyle.green,
-        custom_id="addrepreward",
-        row=1,
-    )
-    async def addrepreward(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ):
-        if not await self.both_on(interaction, "add"):
-            return
-        addRewardModel = AddRewardModel()
-        await interaction.response.send_modal(addRewardModel)
-        await addRewardModel.wait()
-        await self.refresh(interaction)
-
-    @discord.ui.button(
-        label="Remove Reward",
-        style=discord.ButtonStyle.red,
-        custom_id="removerepreward",
-        row=1,
-    )
-    async def removerepreward(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ):
-        if not await self.both_on(interaction, "remove"):
-            return
-        removeRewardModel = RemoveRewardModel()
-        await interaction.response.send_modal(removeRewardModel)
-        await removeRewardModel.wait()
-        await self.refresh(interaction)
-
-
-def whole(text):
-    """Gives the whole number a member typed, or None when it is not one."""
+async def stick(pool, channel, message):
+    """Makes a message the channel's sticky panel, deleting the one before it."""
     try:
-        return int(text)
-    except ValueError:
-        return None
+        old = await store.take_panel(pool, channel.id)
+        if old is not None:
+            await (await channel.fetch_message(old)).delete()
+    except Exception:
+        pass
+    await store.stick_panel(pool, channel.id, message.id)
 
 
-ROLE_ID_HINT = "Right-click the role and choose Copy Role ID"
-NOT_ROLE_ID = f"{NO} That isn't a role ID. {ROLE_ID_HINT}, then paste the number here."
+async def design_panel(interaction, sticky):
+    """Opens the designer on a new request panel, which Save sends to the channel."""
+    pool, channel, sent = interaction.client.pool, interaction.channel, []
 
-
-class AddRewardModel(discord.ui.Modal, title="Add Role Reward"):
-    role_id = discord.ui.TextInput(
-        label="Role ID",
-        style=discord.TextStyle.short,
-        placeholder=ROLE_ID_HINT,
-        required=True,
-        max_length=50,
-    )
-    cost = discord.ui.TextInput(
-        label="Rep Points Needed",
-        style=discord.TextStyle.short,
-        placeholder="A whole number, such as 25",
-        required=True,
-        max_length=10,
-    )
-
-    async def on_submit(self, interaction: discord.Interaction):
-        pool, guild_id = interaction.client.pool, interaction.guild.id
-        role_id, cost = self.role_id.value.strip(), self.cost.value.strip()
+    async def post(press, message):
+        """Sends the panel, or gives the sentence saying why it cannot be sent."""
+        data = message["embed_data"]
+        extras = (data["thumbnail"], data["image"], data["timestamp"])
+        if not (data["title"] or data["description"]) and (
+            any(extras) or data["footer"]["text"]
+        ):
+            return NEEDS_TEXT
         try:
-            if await reputationStore.max_rep(pool, guild_id) is None:
-                text = f"{NO} Reputation is off in this server. Turn it on first."
-            elif whole(cost) is None:
-                text = f"{NO} The rep points needed must be a whole number."
-            elif not role_id.isdecimal() or int(role_id) >= 2**63:
-                text = NOT_ROLE_ID
-            elif not await reputationStore.add_reward(
-                pool, guild_id, int(role_id), whole(cost)
-            ):
-                text = f"{NO} <@&{role_id}> is already a reward in this server."
-            else:
-                text = (
-                    f"{YES} Added <@&{role_id}> as a reward for members who reach "
-                    f"{texts.points(whole(cost))}."
-                )
-            await say(interaction, text)
-        finally:
-            self.stop()
-
-    async def on_error(self, interaction: discord.Interaction, error: Exception):
-        await failed(interaction, error)
-
-
-class RemoveRewardModel(discord.ui.Modal, title="Remove Role Reward"):
-    role_id = discord.ui.TextInput(
-        label="Role ID",
-        style=discord.TextStyle.short,
-        placeholder=ROLE_ID_HINT,
-        required=True,
-        max_length=50,
-    )
-
-    async def on_submit(self, interaction: discord.Interaction):
-        pool, guild_id = interaction.client.pool, interaction.guild.id
-        role_id = str(self.role_id).strip()
-        try:
-            roles = await reputationStore.rewards(pool, guild_id)
-            if not roles:
-                await say(interaction, f"{NO} This server has no role rewards.")
-            elif not role_id.isdecimal() or int(role_id) not in roles:
-                await say(interaction, f"{NO} That role isn't a reward in this server.")
-            else:
-                answer = await confirm(
-                    interaction,
-                    f"Remove the <@&{role_id}> reward "
-                    f"({texts.points(roles[int(role_id)])})? Members who already "
-                    "earned the role keep it.",
-                    "Remove Reward",
-                )
-                if answer is not None:
-                    await reputationStore.remove_reward(pool, guild_id, int(role_id))
-                    await answer.response.edit_message(
-                        content=f"{YES} Removed the <@&{role_id}> reward.", view=None
-                    )
-        finally:
-            self.stop()
-
-    async def on_error(self, interaction: discord.Interaction, error: Exception):
-        await failed(interaction, error)
-
-
-class CoOpRepEnableModal(discord.ui.Modal, title="Set Up Reputation"):
-
-    maxrep = discord.ui.TextInput(
-        label="Most Rep Points per Gift",
-        style=discord.TextStyle.short,
-        placeholder="A whole number; 999 if left empty",
-        required=False,
-    )
-
-    async def on_submit(self, interaction: discord.Interaction):
-        try:
-            if str(self.maxrep):
-                try:
-                    max_rep = int(str(self.maxrep))
-                    if abs(max_rep) >= 2**63:
-                        raise ValueError
-                except ValueError:
-                    await say(interaction, f"{NO} The limit must be a whole number.")
-                    return
-            else:
-                max_rep = 999  # Default value
-
-            pool, guild_id = interaction.client.pool, interaction.guild.id
-            new = await reputationStore.enable(pool, guild_id, max_rep)
-            await say(
-                interaction,
-                f"{YES} Reputation is {'on' if new else 'updated'}. Members can give "
-                f"up to {texts.points(max_rep)} at once with `-giverep @member amount`.",
+            posted = await channel.send(
+                **designer.COOP_PANEL.dump(message), view=CoOpButtonViewSystem()
             )
-        finally:
-            self.stop()
+        except discord.HTTPException as error:
+            return trouble(error, "send messages in this channel")
+        if sticky:
+            await stick(pool, channel, posted)
+        sent.append(posted)
 
-    async def on_error(self, interaction: discord.Interaction, error: Exception):
-        await failed(interaction, error)
+    async def done(press):
+        """Says the panel was sent, or that nothing was."""
+        if not sent:
+            return await say(press, CANCELLED)
+        off = await store.server(pool, interaction.guild.id) is None
+        hint = (
+            f" Co-op is off, so turn it on with {SlashCommand('co-op settings')} first."
+            if off
+            else ""
+        )
+        text = SENT.format(STICKY if sticky else "", SlashCommand("co-op panel"), hint)
+        await say(press, text)
+
+    await designer.open(
+        interaction,
+        new_panel(interaction.guild),
+        save=post,
+        done=done,
+        parts=designer.COOP_PANEL.parts,
+        title="Co-op Panel",
+        empty_ok=True,
+    )
 
 
 @app_commands.guild_only()
@@ -625,212 +434,39 @@ class CoOp(commands.GroupCog, name="co-op"):
         await store.create(self.bot.pool)
 
     @app_commands.command(
-        name="disable", description="Turn off co-op requests in this server"
+        name="settings",
+        description="Set up and manage co-op requests and reputation in this server",
     )
-    @app_commands.checks.has_permissions(manage_guild=True)
-    async def coop_disable(self, interaction: discord.Interaction) -> None:
-        pool = interaction.client.pool
-        settings = await store.server(pool, interaction.guild.id)
-        if settings is None:
-            await say(interaction, f"{NO} Co-op is already off in this server.")
-            return
-        answer = await confirm(
-            interaction,
-            "Turn off co-op in this server? This deletes the saved co-op channel "
-            f"(<#{settings['channel_id']}>) and the four helper roles. Panels "
-            "already posted will stop taking requests.",
-            "Turn Off Co-op",
-        )
-        if answer is None:
-            return
-        await store.disable(pool, interaction.guild.id)
-        await answer.response.edit_message(
-            content=f"{YES} Co-op is off in this server. Run "
-            f"{SlashCommand('co-op setup')} to turn it on again.",
-            view=None,
-        )
+    @app_commands.checks.has_permissions(manage_messages=True, manage_guild=True)
+    async def coop_settings(self, interaction: discord.Interaction) -> None:
+        """Opens the settings panel."""
+        await coOpSettings.CoOpPanel.open(interaction)
 
-    @coop_disable.error
-    async def coop_disable_error(
+    @coop_settings.error
+    async def coop_settings_error(
         self, interaction: discord.Interaction, error: Exception
     ):
         await failed(interaction, error)
 
     @app_commands.command(
-        name="panel", description="Send a co-op request panel to this channel"
+        name="panel",
+        description="Design a co-op request panel and send it to this channel",
     )
     @app_commands.describe(
         is_sticky_panel="Keep the panel as the last message in this channel",
-        message="Text shown above the panel",
-        title="Title of the panel's embed",
-        description="Description of the panel's embed",
-        color="Color of the embed, as a hex code or a color name",
-        thumbnail="Image URL for the small picture in the embed's top right corner",
-        image="Image URL for the large picture at the bottom of the embed",
-        footer="Small text at the bottom of the embed",
-        footer_icon="Type anything to show the server icon beside the footer text",
-        footer_time="Show the time the panel was sent",
     )
     @app_commands.checks.bot_has_permissions(
         create_public_threads=True, send_messages_in_threads=True
     )
     @app_commands.checks.has_permissions(manage_messages=True, manage_guild=True)
     async def coop_panel(
-        self,
-        interaction: discord.Interaction,
-        is_sticky_panel: bool,
-        message: str = None,
-        title: str = None,
-        description: str = None,
-        color: str = None,
-        thumbnail: str = None,
-        image: str = None,
-        footer: str = None,
-        footer_icon: str = None,
-        footer_time: bool = None,
+        self, interaction: discord.Interaction, is_sticky_panel: bool
     ) -> None:
-        embed = None
-        if color is not None:
-            try:
-                color = await commands.ColorConverter().convert(interaction, color)
-            except commands.BadArgument:
-                color = None
-        if color is None:
-            color = discord.Color.default()
-        if title is not None or description is not None:
-            embed = discord.Embed(color=color)
-        elif thumbnail or image or footer or footer_time:
-            await say(
-                interaction,
-                f"{NO} Give the panel a `title` or a `description` to use the other "
-                "embed options.",
-            )
-            return
-        if title is not None:
-            embed.title = title
-        if description is not None:
-            embed.description = description
-        if thumbnail is not None:
-            embed.set_thumbnail(url=thumbnail)
-        if image is not None:
-            embed.set_image(url=image)
-        if footer is not None:
-            if footer_icon is not None:
-                embed.set_footer(text=footer, icon_url=interaction.guild.icon.url)
-            else:
-                embed.set_footer(text=footer)
-        if footer_time:
-            embed.timestamp = datetime.datetime.now(datetime.timezone.utc)
-        msgContent = ""
-        if message is not None:
-            msgContent = message
-        newMsg = await interaction.channel.send(
-            content=msgContent, embed=embed, view=CoOpButtonViewSystem()
-        )
-        if is_sticky_panel:
-            pool = interaction.client.pool
-            try:
-                old = await store.take_panel(pool, interaction.channel.id)
-                if old is not None:
-                    await (await interaction.channel.fetch_message(old)).delete()
-            except Exception:
-                pass
-            await store.stick_panel(pool, interaction.channel.id, newMsg.id)
-
-        await say(
-            interaction,
-            f"{YES} Co-op panel sent."
-            f"{' It will stay the last message in this channel.' if is_sticky_panel else ''}"
-            f" Wrong channel? Delete the panel and run {SlashCommand('co-op panel')} "
-            "in the right one.",
-        )
+        """Opens the designer on a new request panel."""
+        await design_panel(interaction, is_sticky_panel)
 
     @coop_panel.error
     async def coop_panel_error(
-        self, interaction: discord.Interaction, error: Exception
-    ):
-        await failed(interaction, error)
-
-    @app_commands.command(
-        name="setup", description="Set up co-op requests in this server"
-    )
-    @app_commands.describe(
-        co_op_channel="Channel where co-op requests are posted",
-        na_helper_role="Role pinged for NA requests",
-        eu_helper_role="Role pinged for EU requests",
-        asia_helper_role="Role pinged for Asia requests",
-        sar_helper_role="Role pinged for SAR requests",
-    )
-    @app_commands.checks.bot_has_permissions(
-        create_public_threads=True, send_messages_in_threads=True, manage_channels=True
-    )
-    @app_commands.checks.has_permissions(manage_messages=True, manage_guild=True)
-    async def coop_setup(
-        self,
-        interaction: discord.Interaction,
-        co_op_channel: discord.TextChannel,
-        na_helper_role: discord.Role,
-        eu_helper_role: discord.Role,
-        asia_helper_role: discord.Role,
-        sar_helper_role: discord.Role,
-    ) -> None:
-        pool = interaction.client.pool
-        settings = await store.server(pool, interaction.guild.id)
-        if settings is not None:
-            await say(
-                interaction,
-                f"{NO} Co-op is already on, with requests posted in "
-                f"<#{settings['channel_id']}>. To change the channel or roles, run "
-                f"{SlashCommand('co-op disable')} and then "
-                f"{SlashCommand('co-op setup')} again.",
-            )
-            return
-
-        await store.enable(
-            pool,
-            interaction.guild.id,
-            co_op_channel.id,
-            na_helper_role.id,
-            eu_helper_role.id,
-            asia_helper_role.id,
-            sar_helper_role.id,
-        )
-
-        await interaction.response.send_message(
-            f"{YES} Co-op is on. Requests will be posted in {co_op_channel.mention}.\n"
-            f"Next, run {SlashCommand('co-op panel')} in the channel where members "
-            "should ask for help."
-        )
-
-    @coop_setup.error
-    async def coop_setup_error(
-        self, interaction: discord.Interaction, error: Exception
-    ):
-        await failed(interaction, error)
-
-    @app_commands.command(
-        name="reputation",
-        description="Turn on, edit, or turn off reputation in this server",
-    )
-    @app_commands.checks.has_permissions(manage_guild=True)
-    async def coop_reputation(
-        self,
-        interaction: discord.Interaction,
-    ) -> None:
-        pool, guild_id = interaction.client.pool, interaction.guild.id
-        max_rep = await reputationStore.max_rep(pool, guild_id)
-        if max_rep is None:
-            embed = reputation_off()
-        else:
-            embed = reputation_panel(
-                max_rep, await reputationStore.rewards(pool, guild_id)
-            )
-        await interaction.response.send_message(
-            embed=embed, view=CoOpRepEnableView(), ephemeral=True
-        )
-
-    @coop_reputation.error
-    async def coop_reputation_error(
         self, interaction: discord.Interaction, error: Exception
     ):
         await failed(interaction, error)

@@ -4,14 +4,25 @@ from unittest.mock import AsyncMock, MagicMock
 import discord
 import pytest
 
-from commands.CoOp import coOpStore, coOpSystem
+from commands.CoOp import coOpSettings, coOpStore, coOpSystem
 from commands.CoOp import reputationStore as store
 from commands.CoOp import reputationSystem
-from tests.test_coop import edited, press
-from utils import replies
-from utils.replies import NO, YES
+from tests.pressing import BEN, control, typed, use
+from tests.test_coop import (  # noqa: F401
+    admin,
+    answering,
+    look,
+    no_timers_left,
+    pick,
+    selects,
+    send_form,
+    server,
+    told,
+)
+from utils.replies import CANCELLED, NO, NOT_YOURS, YES
 
 GUILD, OTHER, AUTHOR, MEMBER, ROLE = 10, 11, 50, 60, 70
+TABLES = ("reputation_servers", "reputation_roles", "reputation_points")
 
 
 @pytest.fixture
@@ -190,267 +201,322 @@ async def test_toprep_lists_this_server_and_skips_members_who_left(cog, pool):
     assert sent(found) == "Nobody in this server has rep points yet."
 
 
-def interaction(pool):
-    found = MagicMock()
-    found.client.pool = pool
-    found.guild.id = GUILD
-    found.message.id = 400
-    found.response.send_message = AsyncMock()
-    found.response.send_modal = AsyncMock()
-    found.response.edit_message = AsyncMock()
-    found.response.is_done = MagicMock(return_value=False)
-    found.edit_original_response = AsyncMock()
-    found.followup.edit_message = AsyncMock()
-    return found
+INTRO = (
+    "## Reputation\nMembers give each other rep points with `-giverep`, see them "
+    "with `-rep` and `-toprep`, and earn roles for them."
+)
+ADD = [
+    "**Add Role Reward**\nSelect a role, then type the rep points a member needs "
+    "for it.",
+    "<Select a role to add>",
+]
+NEEDS_COOP = "**Role Rewards**\nTurn on co-op to add or remove role rewards."
+BOTH = f"{NO} Turn on both co-op and reputation before you {{}} a reward."
+BAD_NUMBER = f"{NO} {{}} must be a whole number from 1 up."
 
 
-def said(found):
-    call = found.response.send_message.await_args
-    return call.args[0], call.kwargs["ephemeral"]
+def limit(most):
+    """Gives the panel's lines for a gift limit."""
+    return [f"**Gift Limit**\nUp to {most} at once", "[Change Limit]"]
 
 
-def field(modal, name, value):
-    setattr(modal, name, MagicMock(value=value, __str__=lambda self: value))
-
-
-async def add(pool, role_id, cost):
-    modal, found = coOpSystem.AddRewardModel(), interaction(pool)
-    field(modal, "role_id", role_id)
-    field(modal, "cost", cost)
-    await modal.on_submit(found)
-    assert modal.is_finished()
-    return said(found)
-
-
-async def remove(pool, role_id, yes=True):
-    modal, found = coOpSystem.RemoveRewardModel(), press(interaction(pool), yes)
-    field(modal, "role_id", role_id)
-    await modal.on_submit(found)
-    assert modal.is_finished()
-    return found
-
-
-async def edit(pool, most):
-    modal, found = coOpSystem.CoOpRepEnableModal(), interaction(pool)
-    field(modal, "maxrep", most)
-    await modal.on_submit(found)
-    assert modal.is_finished()
-    return said(found)
-
-
-async def test_forms_are_worded_clearly():
-    words = lambda modal: [(item.label, item.placeholder) for item in modal.children]
-    hint = "Right-click the role and choose Copy Role ID"
-    modal = coOpSystem.AddRewardModel()
-    assert modal.title == "Add Role Reward"
-    assert words(modal) == [
-        ("Role ID", hint),
-        ("Rep Points Needed", "A whole number, such as 25"),
-    ]
-    modal = coOpSystem.RemoveRewardModel()
-    assert (modal.title, words(modal)) == ("Remove Role Reward", [("Role ID", hint)])
-    modal = coOpSystem.CoOpRepEnableModal()
-    assert (modal.title, words(modal)) == (
-        "Set Up Reputation",
-        [("Most Rep Points per Gift", "A whole number; 999 if left empty")],
-    )
-    assert [
-        (item.custom_id, item.label) for item in coOpSystem.CoOpRepEnableView().children
-    ] == [
-        ("enable_rep_system", "Set Up Reputation"),
-        ("disable_rep_system", "Turn Off Reputation"),
-        ("addrepreward", "Add Reward"),
-        ("removerepreward", "Remove Reward"),
-    ]
-
-
-async def test_settings_forms(pool):
+async def settings(pool, coop=True, guild=None, user=None):
+    """Opens the reputation panel from /co-op settings; gives it and the interaction."""
     await store.create(pool)
-    not_id = (
-        f"{NO} That isn't a role ID. Right-click the role and choose Copy Role ID, "
-        "then paste the number here."
+    await coOpStore.create(pool)
+    if coop:
+        await coOpStore.enable(pool, GUILD, 20, 1, 2, 3, 4)
+    it = admin(pool, guild or server(roles=(70, 71, 72)))
+    await coOpSystem.CoOp.coop_settings.callback(MagicMock(), it)
+    first = it.followup.send.await_args.kwargs["view"]
+    it = admin(pool, it.guild)
+    await use(first, control(first, "Manage Reputation"), it)
+    return it.followup.send.await_args.kwargs["view"], it
+
+
+async def add(panel, it, role_id, cost):
+    """Selects a role to add as a reward and types its rep points; gives the sent form."""
+    pressed = await pick(panel, 0, role_id, admin(it.client.pool, it.guild))
+    modal = pressed.response.send_modal.await_args.args[0]
+    assert modal.title == "Add Role Reward"
+    assert [box.label for box in modal.children] == ["Rep Points Needed"]
+    sent = admin(it.client.pool, it.guild)
+    await typed(modal, cost).on_submit(sent)
+    return sent
+
+
+async def test_a_new_server_turns_on_and_starts_with_the_usual_limit(pool):
+    panel, it = await settings(pool, coop=False)
+    assert look(panel) == [INTRO, "**Status**\nTurned off", "[Turn On]"]
+    pressed = admin(pool, it.guild)
+    await use(panel, control(panel, "Turn On"), pressed)
+    assert told(pressed) == [] and await store.max_rep(pool, GUILD) == 999
+    assert look(panel) == [
+        INTRO,
+        "**Status**\nTurned on",
+        "[Turn Off]",
+        *limit("999 rep points"),
+        NEEDS_COOP,
+    ]
+    await coOpStore.enable(pool, GUILD, 20, 1, 2, 3, 4)
+    await panel.refresh()
+    assert look(panel)[5:] == ADD
+
+
+async def test_turn_on_pressed_on_an_old_panel_keeps_the_limit_set_since(pool):
+    panel, it = await settings(pool)
+    await store.enable(pool, GUILD, 5)
+    await use(panel, control(panel, "Turn On"), admin(pool, it.guild))
+    assert await store.max_rep(pool, GUILD) == 5
+
+
+async def test_a_server_set_up_with_the_old_buttons_opens_as_it_is(pool):
+    await store.create(pool)
+    await store.enable(pool, GUILD, 1)
+    await store.add_reward(pool, GUILD, 71, 30)
+    await store.add_reward(pool, GUILD, 70, 1)
+    await store.add_reward(pool, GUILD, 99, -4)
+    saved = [await pool.fetch(f"SELECT * FROM {table}") for table in TABLES]
+    panel, _ = await settings(pool)
+    assert look(panel) == [
+        INTRO,
+        "**Status**\nTurned on",
+        "[Turn Off]",
+        *limit("1 rep point"),
+        *ADD,
+        "**Role Reward 1**\n<@&99> at -4 rep points, a role that no longer exists",
+        "[Remove Reward]",
+        "**Role Reward 2**\n<@&70> at 1 rep point",
+        "[Remove Reward]",
+        "**Role Reward 3**\n<@&71> at 30 rep points",
+        "[Remove Reward]",
+    ]
+    assert [await pool.fetch(f"SELECT * FROM {table}") for table in TABLES] == saved
+
+
+async def test_the_limit_is_changed_in_a_form_and_read_by_giverep(cog, pool):
+    await store.enable(pool, GUILD, 5)
+    panel, it = await settings(pool)
+    button = control(panel, "Change Limit")
+    pressed = admin(pool, it.guild)
+    await use(panel, button, pressed)
+    modal = pressed.response.send_modal.await_args.args[0]
+    assert (modal.title, [(box.label, box.default) for box in modal.children]) == (
+        "Gift Limit",
+        [("Most Rep Points per Gift", "5")],
     )
-    assert await add(pool, "70", "5") == (
-        f"{NO} Reputation is off in this server. Turn it on first.",
-        True,
+    for bad in ("lots", "0", "-3", "1.5", str(2**63)):
+        sent = await send_form(panel, "Change Limit", admin(pool, it.guild), bad)
+        assert told(sent) == [BAD_NUMBER.format("The limit")]
+    assert await store.max_rep(pool, GUILD) == 5
+    sent = await send_form(panel, "Change Limit", admin(pool, it.guild), " 20 ")
+    assert told(sent) == [] and await store.max_rep(pool, GUILD) == 20
+    assert look(panel)[3] == "**Gift Limit**\nUp to 20 rep points at once"
+
+    found = message(f"-giverep <@{MEMBER}> 21")
+    await cog.on_message(found)
+    found.reply.assert_awaited_once_with(
+        f"{NO} You can give at most 20 rep points at once."
     )
-    assert await edit(pool, "") == (
-        f"{YES} Reputation is on. Members can give up to 999 rep points at once "
-        "with `-giverep @member amount`.",
-        True,
-    )
-    assert said(await remove(pool, "70")) == (
-        f"{NO} This server has no role rewards.",
-        True,
-    )
-    assert await add(pool, "70", "many") == (
-        f"{NO} The rep points needed must be a whole number.",
-        True,
-    )
-    assert await add(pool, "Eu helper", "5") == (not_id, True)
-    assert await add(pool, str(2**63), "5") == (not_id, True)
+    found = message(f"-giverep <@{MEMBER}> 20")
+    await cog.on_message(found)
+    assert await store.points(pool, GUILD, MEMBER) == 20
+
+
+async def test_a_limit_sent_after_reputation_was_turned_off_does_not_turn_it_on(pool):
+    await store.create(pool)
+    await store.enable(pool, GUILD, 5)
+    panel, it = await settings(pool)
+    pressed = admin(pool, it.guild)
+    await use(panel, control(panel, "Change Limit"), pressed)
+    modal = typed(pressed.response.send_modal.await_args.args[0], "9")
+    await store.disable(pool, GUILD)
+    sent = admin(pool, it.guild)
+    await modal.on_submit(sent)
+    assert told(sent) == [f"{NO} Reputation is off in this server. Turn it on first."]
+    assert await store.max_rep(pool, GUILD) is None
+
+
+async def test_a_reward_is_added_by_selecting_its_role_and_given_by_giverep(cog, pool):
+    await store.enable(pool, GUILD, 5)
+    panel, it = await settings(pool)
+    for bad in ("many", "0", "-2", str(2**63)):
+        sent = await add(panel, it, 70, bad)
+        assert told(sent) == [BAD_NUMBER.format("The rep points needed")]
     assert await store.rewards(pool, GUILD) == {}
-    assert await add(pool, " 70 ", "5") == (
-        f"{YES} Added <@&70> as a reward for members who reach 5 rep points.",
-        True,
-    )
+    sent = await add(panel, it, 70, "5")
+    assert told(sent) == [] and await store.rewards(pool, GUILD) == {70: 5}
+    assert look(panel)[7:] == [
+        "**Role Reward 1**\n<@&70> at 5 rep points",
+        "[Remove Reward]",
+    ]
+    assert selects(panel)[0].default_values == []
+    sent = await add(panel, it, 70, "8")
+    assert told(sent) == [
+        f"{NO} <@&70> is already a reward in this server. Remove it first to "
+        "change its rep points."
+    ]
     assert await store.rewards(pool, GUILD) == {70: 5}
-    assert await add(pool, "70", "8") == (
-        f"{NO} <@&70> is already a reward in this server.",
-        True,
-    )
-    assert await edit(pool, "20") == (
-        f"{YES} Reputation is updated. Members can give up to 20 rep points at once "
-        "with `-giverep @member amount`.",
-        True,
-    )
-    assert said(await remove(pool, "71")) == (
-        f"{NO} That role isn't a reward in this server.",
-        True,
-    )
-    assert await store.rewards(pool, GUILD) == {70: 5}
+
+    found = message(f"-giverep <@{MEMBER}> 5")
+    await cog.on_message(found)
+    found.members[MEMBER].add_roles.assert_awaited_once()
+
+
+async def test_a_role_i_cannot_give_is_refused_as_a_reward(pool):
+    await store.create(pool)
+    await store.enable(pool, GUILD, 5)
+    panel, it = await settings(pool)
+    it.guild.get_role(71).managed = True
+    pressed = await pick(panel, 0, 71, admin(pool, it.guild))
+    pressed.response.send_modal.assert_not_awaited()
+    assert told(pressed) == [
+        f"{NO} <@&71> is managed by Discord or by another app, so I can't give it "
+        "to members. Pick another role."
+    ]
+    it.guild.get_role(72).__ge__ = lambda self, other: True
+    pressed = await pick(panel, 0, 72, admin(pool, it.guild))
+    assert told(pressed)[0].startswith(f"{NO} I can't give or remove <@&72>")
+    pressed = await pick(panel, 0, 12345, admin(pool, it.guild))
+    assert told(pressed) == [f"{NO} I couldn't find that role. Pick another one."]
+    assert await store.rewards(pool, GUILD) == {}
 
 
 async def test_removing_a_reward_asks_first(pool):
     await store.create(pool)
     await store.enable(pool, GUILD, 5)
     await store.add_reward(pool, GUILD, 70, 1)
-    found = await remove(pool, "70", yes=False)
-    assert (found.question, found.button) == (
+    await store.add_reward(pool, GUILD, 71, 9)
+    panel, it = await settings(pool)
+    pressed = answering(admin(pool, it.guild), yes=False)
+    await use(panel, control(panel, "Remove Reward"), pressed)
+    assert (pressed.question, pressed.button) == (
         "⚠️ Remove the <@&70> reward (1 rep point)? Members who already earned the "
         "role keep it.",
         "Remove Reward",
     )
-    assert edited(found) == {"content": "Cancelled, nothing was changed.", "view": None}
+    pressed.pressed.response.edit_message.assert_awaited_once_with(
+        content=CANCELLED, view=None
+    )
+    assert await store.rewards(pool, GUILD) == {70: 1, 71: 9}
+    pressed = answering(admin(pool, it.guild))
+    await use(panel, control(panel, "Remove Reward"), pressed)
+    pressed.pressed.response.edit_message.assert_awaited_once_with(
+        content=f"{YES} Removed the <@&70> reward.", view=None
+    )
+    assert await store.rewards(pool, GUILD) == {71: 9}
+    assert look(panel)[7:] == [
+        "**Role Reward 1**\n<@&71> at 9 rep points",
+        "[Remove Reward]",
+    ]
+
+    button = control(panel, "Remove Reward")
+    await store.remove_reward(pool, GUILD, 71)
+    pressed = answering(admin(pool, it.guild))
+    await use(panel, button, pressed)
+    assert told(pressed) == [f"{NO} That role isn't a reward any more."]
+
+
+async def test_rewards_need_co_op_on_as_before(pool):
+    await store.create(pool)
+    await store.enable(pool, GUILD, 5)
+    await store.add_reward(pool, GUILD, 70, 1)
+    panel, it = await settings(pool)
+    select, button = selects(panel)[0], control(panel, "Remove Reward")
+    await coOpStore.disable(pool, GUILD)
+    pressed = await pick(panel, 0, 71, admin(pool, it.guild))
+    sent = admin(pool, it.guild)
+    await typed(pressed.response.send_modal.await_args.args[0], "5").on_submit(sent)
+    assert told(sent) == [BOTH.format("add")]
+    assert look(panel)[5:] == [
+        NEEDS_COOP,
+        "**Role Reward 1**\n<@&70> at 1 rep point",
+    ]
+    assert select not in selects(panel)
+    pressed = answering(admin(pool, it.guild))
+    await use(panel, button, pressed)
+    assert told(pressed) == [BOTH.format("remove")]
     assert await store.rewards(pool, GUILD) == {70: 1}
-    found = await remove(pool, "70")
-    assert edited(found) == {
-        "content": f"{YES} Removed the <@&70> reward.",
-        "view": None,
-    }
-    assert await store.rewards(pool, GUILD) == {}
 
 
-async def test_bad_limit_changes_nothing(pool):
+async def test_turn_off_asks_first_and_keeps_the_points(pool):
     await store.create(pool)
-    for typed in ("lots", str(2**63)):
-        assert await edit(pool, typed) == (
-            f"{NO} The limit must be a whole number.",
-            True,
-        )
-    assert await store.max_rep(pool, GUILD) is None
-
-
-@pytest.mark.parametrize(
-    "form",
-    [
-        coOpSystem.AddRewardModel,
-        coOpSystem.RemoveRewardModel,
-        coOpSystem.CoOpRepEnableModal,
-    ],
-)
-async def test_a_form_that_breaks_apologises_and_lets_go(form, caplog):
-    modal, found = form(), interaction(None)
-    for name in ("role_id", "cost", "maxrep"):
-        field(modal, name, "70")
-    with pytest.raises(AttributeError) as error:
-        await modal.on_submit(found)
-    assert modal.is_finished()
-    await modal.on_error(found, error.value)
-    assert said(found) == (replies.WENT_WRONG, True)
-    assert caplog.records[-1].exc_info[1] is error.value
-
-
-async def test_command_and_disable_button(pool):
-    await store.create(pool)
-    await coOpStore.create(pool)
-    cog = coOpSystem.CoOp(MagicMock())
-    found = interaction(pool)
-    await coOpSystem.CoOp.coop_reputation.callback(cog, found)
-    embed = found.response.send_message.await_args.kwargs["embed"]
-    assert (embed.title, embed.description) == (
-        "Reputation Is Off",
-        "Reputation is off in this server. Press **Set Up Reputation** to turn it on.",
-    )
-    view = coOpSystem.CoOpRepEnableView()
-    await view.disable_rep_system.callback(found)
-    assert said(found) == (f"{NO} Reputation is already off in this server.", True)
-
     await store.enable(pool, GUILD, 7)
-    await store.add_reward(pool, GUILD, 2, 30)
-    await store.add_reward(pool, GUILD, 1, 1)
+    await store.enable(pool, OTHER, 8)
+    await store.add_reward(pool, GUILD, 71, 30)
+    await store.add_reward(pool, GUILD, 70, 1)
+    await store.add_reward(pool, OTHER, 70, 1)
     await store.give(pool, GUILD, MEMBER, 3)
-    found = interaction(pool)
-    await coOpSystem.CoOp.coop_reputation.callback(cog, found)
-    embed = found.response.send_message.await_args.kwargs["embed"]
-    assert (embed.title, embed.description) == (
-        "Reputation",
-        "Reputation is on. Members can give up to **7** rep points at once.",
-    )
-    assert (embed.fields[0].name, embed.fields[0].value) == (
-        "Role Rewards",
-        "1. <@&1> • 1 rep point \n2. <@&2> • 30 rep points \n",
-    )
-
-    found = press(interaction(pool), yes=False)
-    await view.disable_rep_system.callback(found)
-    assert (found.question, found.button) == (
-        "⚠️ Turn off reputation in this server? This deletes the point limit and "
+    panel, it = await settings(pool)
+    pressed = answering(admin(pool, it.guild), yes=False)
+    await use(panel, control(panel, "Turn Off"), pressed)
+    assert (pressed.question, pressed.button) == (
+        "⚠️ Turn off reputation in this server? This deletes the gift limit and "
         "all 2 role rewards. Members keep their rep points.",
-        "Turn Off Reputation",
+        "Turn Off",
     )
-    assert edited(found) == {"content": "Cancelled, nothing was changed.", "view": None}
     assert await store.max_rep(pool, GUILD) == 7
     assert len(await store.rewards(pool, GUILD)) == 2
 
-    found = press(interaction(pool))
-    await view.disable_rep_system.callback(found)
-    assert edited(found) == {
-        "content": f"{YES} Reputation is off in this server.",
-        "view": None,
-    }
-    shown = found.followup.edit_message.await_args
-    assert shown.args == (400,) and shown.kwargs["embed"].title == "Reputation Is Off"
+    pressed = answering(admin(pool, it.guild))
+    await use(panel, control(panel, "Turn Off"), pressed)
+    pressed.pressed.edit_original_response.assert_awaited_once_with(
+        content=f"{YES} Reputation turned off.", view=None
+    )
+    assert look(panel) == [INTRO, "**Status**\nTurned off", "[Turn On]"]
     assert await store.max_rep(pool, GUILD) is None
     assert await store.rewards(pool, GUILD) == {}
     assert await store.points(pool, GUILD, MEMBER) == 3
+    assert await store.max_rep(pool, OTHER) == 8
+    assert await store.rewards(pool, OTHER) == {70: 1}
 
-
-async def test_settings_buttons_open_the_forms_and_show_the_result(pool):
-    await store.create(pool)
-    await coOpStore.create(pool)
-    view = coOpSystem.CoOpRepEnableView()
-    for button, action in (
-        (view.addrepreward, "add"),
-        (view.removerepreward, "remove"),
-    ):
-        found = interaction(pool)
-        await button.callback(found)
-        assert said(found) == (
-            f"{NO} Turn on both co-op and reputation before you {action} a reward.",
-            True,
-        )
-        found.response.send_modal.assert_not_awaited()
-    await coOpStore.enable(pool, GUILD, 1, 1, 2, 3, 4)
     await store.enable(pool, GUILD, 7)
-    for button, form in (
-        (view.addrepreward, coOpSystem.AddRewardModel),
-        (view.removerepreward, coOpSystem.RemoveRewardModel),
-        (view.enable_rep_system, coOpSystem.CoOpRepEnableModal),
-    ):
-        found = interaction(pool)
-        found.response.send_modal.side_effect = lambda modal: modal.stop()
-        await button.callback(found)
-        assert isinstance(found.response.send_modal.await_args.args[0], form)
-        assert found.edit_original_response.await_args.kwargs["embed"].title == (
-            "Reputation"
-        )
+    await store.add_reward(pool, GUILD, 70, 1)
+    await panel.refresh()
+    pressed = answering(admin(pool, it.guild), yes=False)
+    await use(panel, control(panel, "Turn Off"), pressed)
+    assert "all 1 role reward. Members" in pressed.question
+
+
+async def test_another_member_cannot_use_the_reputation_panel(pool):
+    await store.create(pool)
+    await store.enable(pool, GUILD, 7)
+    panel, it = await settings(pool)
+    other = await pick(panel, 0, 70, admin(pool, it.guild, BEN))
+    other.response.send_message.assert_awaited_once_with(NOT_YOURS, ephemeral=True)
+    other.response.send_modal.assert_not_awaited()
+    for label in ("Turn Off", "Change Limit"):
+        other = admin(pool, it.guild, BEN)
+        await use(panel, control(panel, label), other)
+        other.response.send_message.assert_awaited_once_with(NOT_YOURS, ephemeral=True)
+    assert await store.max_rep(pool, GUILD) == 7
+
+
+async def test_many_rewards_are_shown_in_pages(pool):
+    await store.create(pool)
+    await store.enable(pool, GUILD, 7)
+    for role_id in range(100, 130):
+        await store.add_reward(pool, GUILD, role_id, role_id)
+    panel, it = await settings(pool)
+    shown = look(panel)
+    assert shown[3:7] == [*limit("7 rep points"), *ADD][:4]
+    assert "**Role Reward 6**" in shown[-5] and shown[-3:] == [
+        "[Previous]",
+        "[Page 1 of 4]",
+        "[Next]",
+    ]
+    for _ in range(3):
+        await use(panel, control(panel, "Next"), admin(pool, it.guild))
+    assert "**Role Reward 30**" in look(panel)[-5]
+    pressed = answering(admin(pool, it.guild))
+    await use(panel, control(panel, "Remove Reward"), pressed)
+    assert 122 not in await store.rewards(pool, GUILD)
 
 
 def test_nothing_reads_firebase():
     import inspect
 
-    for module in (coOpSystem, reputationSystem):
+    for module in (coOpSystem, coOpSettings, reputationSystem):
         source = inspect.getsource(module)
         assert "Global Reps" not in source
         assert "firebase" not in source
@@ -474,10 +540,11 @@ async def test_reward_of_a_deleted_role_is_skipped():
 
 @pytest.mark.parametrize(
     "text, number",
-    [("5", 5), ("+5", 5), ("-5", -5), ("1_000", 1000), ("+-5", None), ("x", None)],
+    [("5", 5), (" +5 ", 5), ("1_000", 1000), (str(2**63 - 1), 2**63 - 1)]
+    + [(text, None) for text in ("-5", "0", "+-5", "x", "", "1.5", str(2**63))],
 )
-def test_cost_typed_in_the_form(text, number):
-    assert coOpSystem.whole(text) == number
+def test_number_typed_in_a_form(text, number):
+    assert coOpSettings.counted(text) == number
 
 
 async def test_toprep_shows_between_one_and_fifty(cog, pool):

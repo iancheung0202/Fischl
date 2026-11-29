@@ -220,7 +220,7 @@ async def test_category_intros():
     intros = {title: (await page([], title))[0] for title, _ in CATEGORIES}
     assert intros == {
         "Tickets": "Private channels where members talk to your staff. Start with </ticket settings:1>, then post a panel with a button or a dropdown.",
-        "Co-op System": "Lets members ask for co-op help and ping the helpers of their region. Start with </co-op setup:1>.",
+        "Co-op System": "Lets members ask for co-op help and ping the helpers of their region. Start with </co-op settings:1>.",
         "Partnership Panels": "Handles partnership requests in private threads and keeps your partner panels up to date. Start with </partner setup:1>.",
         "Sticky Messages": "Keeps a message at the bottom of a channel, however many messages are sent after it. Start with </sticky settings:1>.",
         "Welcomer": "Greets new members in a channel you choose, with your own text and image. Start with </welcome settings:1>.",

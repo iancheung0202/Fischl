@@ -1,16 +1,24 @@
+import datetime
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
+from discord.ext import commands
+from discord.ui import Button, TextDisplay
 
-from commands.CoOp import coOpCelestial
+from commands.CoOp import coOpCelestial, coOpSettings
 from commands.CoOp import coOpStore as store
-from commands.CoOp import coOpSystem, coOpTexts, coOpWuwaJinhsi
+from commands.CoOp import coOpSystem, coOpTexts, coOpWuwaJinhsi, reputationStore
 from commands.Help import help as help_page
+from shared.Utility import designer, panels
+from tests.pressing import AMY, BEN, control
+from tests.pressing import press as pressing
+from tests.pressing import typed, use
 from utils import replies
-from utils.replies import NO, YES
+from utils.replies import CANCELLED, NO, NOT_YOURS, YES
 
-GUILD, CHANNEL, MEMBER = 10, 20, 50
+GUILD, CHANNEL, OTHER_CHANNEL, MEMBER = 10, 20, 21, 50
 NA, EU, ASIA, SAR = 1, 2, 3, 4
 LIYUE, CARRY = 1073116154798809098, 1145946099270549535
 
@@ -53,25 +61,6 @@ def interaction(pool, guild=GUILD, roles=()):
     return found
 
 
-def press(found, yes=True):
-    """Makes the member press Confirm or Cancel as soon as they are asked."""
-    found.pressed = MagicMock()
-    found.pressed.response.edit_message = AsyncMock()
-
-    async def asked(text=None, **more):
-        if isinstance(more.get("view"), replies.Confirm):
-            found.question = text
-            found.button = more["view"].yes.label
-            await more["view"].settle(found.pressed, yes)
-
-    found.response.send_message = AsyncMock(side_effect=asked)
-    return found
-
-
-def edited(found):
-    return found.pressed.response.edit_message.await_args.kwargs
-
-
 def answer(found):
     call = found.response.send_message.await_args
     said = call.kwargs.get("embed") or call.kwargs.get("content") or call.args[0]
@@ -82,25 +71,168 @@ async def enable(pool, guild=GUILD):
     return await store.enable(pool, guild, CHANNEL, NA, EU, ASIA, SAR)
 
 
-async def setup(cog, found):
-    await coOpSystem.CoOp.coop_setup.callback(
-        cog, found, role(CHANNEL), role(NA), role(EU), role(ASIA), role(SAR)
-    )
+def server(channels=(CHANNEL, OTHER_CHANNEL), roles=(NA, EU, ASIA, SAR, 70, 71)):
+    """A server called Teyvat with these channels and roles, in which the bot may do anything."""
+    guild = MagicMock(id=GUILD, threads=[])
+    guild.name = "Teyvat"
+    guild.icon.url = "https://cdn/icon.png"
+    guild.me.guild = guild
+    guild.me.guild_permissions = discord.Permissions.all()
+    places, known = {}, {}
+    for channel_id in channels:
+        place = MagicMock(spec=discord.TextChannel, id=channel_id)
+        place.mention = f"<#{channel_id}>"
+        place.permissions_for.return_value = discord.Permissions.all()
+        places[channel_id] = place
+    for role_id in roles:
+        found = MagicMock(id=role_id, managed=False, guild=guild)
+        found.mention = f"<@&{role_id}>"
+        found.is_default.return_value = False
+        found.__ge__ = lambda self, other: False
+        known[role_id] = found
+    guild.channels = list(places.values())
+    guild.get_channel = guild.get_channel_or_thread = places.get
+    guild.get_role = known.get
+    return guild
 
 
-def test_commands_look_the_same():
+def admin(pool, guild=None, user=AMY):
+    """A press by a member of the server, on the bot whose database is `pool`."""
+    it = pressing(user, guild=guild or server())
+    it.client.pool = pool
+    it.channel.id = CHANNEL
+    it.channel.send = AsyncMock()
+    it.channel.fetch_message = AsyncMock()
+    return it
+
+
+def answering(it, yes=True):
+    """Makes the member press Turn Off, Remove or Cancel as soon as they are asked."""
+    it.pressed = pressing()
+
+    async def asked(text=None, **more):
+        if isinstance(more.get("view"), replies.Confirm):
+            it.question, it.button = text, more["view"].yes.label
+            await more["view"].settle(it.pressed, yes)
+        return MagicMock(edit=AsyncMock())
+
+    it.followup.send = AsyncMock(side_effect=asked)
+    return it
+
+
+def told(it):
+    """Gives what a press was told privately after it was acknowledged."""
+    return [call.args[0] for call in it.followup.send.await_args_list if call.args]
+
+
+def look(panel) -> list:
+    """Gives a panel as it reads from top to bottom: its texts, [buttons] and <selects>."""
+    lines = []
+    for item in panel.walk_children():
+        if isinstance(item, TextDisplay):
+            lines.append(item.content)
+        elif isinstance(item, Button):
+            lines.append(f"[{item.label}]")
+        elif hasattr(item, "placeholder"):
+            lines.append(f"<{item.placeholder}>")
+    return lines
+
+
+def selects(panel) -> list:
+    """Gives a panel's selects from top to bottom."""
+    return [item for item in panel.walk_children() if hasattr(item, "placeholder")]
+
+
+async def pick(panel, number, chosen, it):
+    """Picks a role or channel by its ID in the panel's select with this number; None clears it."""
+    select = selects(panel)[number]
+    select._values = [] if chosen is None else [SimpleNamespace(id=chosen)]
+    await use(panel, select, it)
+    return it
+
+
+async def send_form(panel, label, it, *values):
+    """Presses a button that opens a form, types the values and sends it."""
+    await use(panel, control(panel, label), it)
+    modal = typed(it.response.send_modal.await_args.args[0], *values)
+    sent = admin(it.client.pool, it.guild)
+    await modal.on_submit(sent)
+    return sent
+
+
+@pytest.fixture(autouse=True)
+async def no_timers_left(monkeypatch):
+    """Ends the panels and the designers a test opened, so no expiry timer outlives it."""
+    opened, drafts = [], []
+    panel_init, draft_init = panels.Panel.__init__, designer.Draft.__init__
+
+    def remember_panel(self, interaction):
+        panel_init(self, interaction)
+        opened.append(self)
+
+    def remember_draft(self, *args):
+        draft_init(self, *args)
+        drafts.append(self)
+
+    monkeypatch.setattr(panels.Panel, "__init__", remember_panel)
+    monkeypatch.setattr(designer.Draft, "__init__", remember_draft)
+    yield
+    for panel in opened:
+        panel.retire()
+    for draft in drafts:
+        draft.rest()
+
+
+async def row(pool, guild=GUILD):
+    """Gives a server's stored co-op row without its serial number."""
+    found = await store.server(pool, guild)
+    return found and tuple(found)[1:]
+
+
+async def legacy_panel(guild, **options):
+    """Gives the content and embed `/co-op panel` posted while it took the design as arguments."""
+    try:
+        color = await commands.ColorConverter().convert(None, options["color"])
+    except (KeyError, commands.BadArgument):
+        color = discord.Color.default()
+    embed = None
+    if "title" in options or "description" in options:
+        embed = discord.Embed(
+            title=options.get("title"),
+            description=options.get("description"),
+            color=color,
+        )
+        if "thumbnail" in options:
+            embed.set_thumbnail(url=options["thumbnail"])
+        if "image" in options:
+            embed.set_image(url=options["image"])
+        if "footer" in options:
+            icon = guild.icon.url if "footer_icon" in options else None
+            embed.set_footer(text=options["footer"], icon_url=icon)
+        if options.get("footer_time"):
+            embed.timestamp = datetime.datetime.now(datetime.timezone.utc)
+    return {"content": options.get("message", ""), "embed": embed}
+
+
+def test_commands():
     assert coOpSystem.CoOp.__cog_group_name__ == "co-op"
-    commands = {
-        "disable": "Turn off co-op requests in this server",
-        "panel": "Send a co-op request panel to this channel",
-        "setup": "Set up co-op requests in this server",
-        "reputation": "Turn on, edit, or turn off reputation in this server",
-    }
     found = {
-        command.name: command.description
+        command.name: (
+            command.description,
+            [(option.name, option.description) for option in command.parameters],
+        )
         for command in coOpSystem.CoOp.__cog_app_commands__
     }
-    assert found == commands
+    assert found == {
+        "settings": (
+            "Set up and manage co-op requests and reputation in this server",
+            [],
+        ),
+        "panel": (
+            "Design a co-op request panel and send it to this channel",
+            [("is_sticky_panel", "Keep the panel as the last message in this channel")],
+        ),
+    }
 
 
 async def test_buttons_keep_their_ids():
@@ -192,49 +324,291 @@ async def test_store_keeps_one_of_each(pool):
     assert await store.uid(pool, MEMBER) == "not a uid"
 
 
-async def test_setup_saves_once_and_disable_forgets(cog, pool):
-    found = interaction(pool)
-    await setup(cog, found)
-    assert answer(found) == (
-        f"{YES} Co-op is on. Requests will be posted in <@&{CHANNEL}>.\n"
-        "Next, run `/co-op panel` in the channel where members should ask for help.",
-        False,
-    )
-    assert tuple(await store.server(pool, GUILD))[1:] == (GUILD, CHANNEL, 1, 2, 3, 4)
+INTRO = (
+    "## Co-op\nMembers press their region on a request panel, and their request "
+    "is posted for that region's helpers to claim."
+)
+NO_PANELS = "**Sticky Panels**\nNone. Send a panel with `/co-op panel`."
+REP_OFF = ["**Reputation**\nTurned off", "[Manage Reputation]"]
+
+
+def lines(status, channel, *roles):
+    """Gives the co-op panel's lines down to the helper roles."""
+    found = [INTRO, f"**Status**\nTurned {status}"]
+    found += ["[Turn Off]" if status == "on" else "[Turn On]"]
+    found += [f"**Request Channel**\n{channel}", "<Select a channel>"]
+    for region, role in zip(("NA", "EU", "Asia", "SAR"), roles):
+        found += [f"**{region} Helper Role**\n{role}", "<Select a role>"]
+    return found
+
+
+async def settings(pool, guild=None, user=AMY):
+    """Runs /co-op settings; gives the panel and the interaction it was opened with."""
+    await store.create(pool)
+    await reputationStore.create(pool)
+    it = admin(pool, guild, user)
+    await coOpSystem.CoOp.coop_settings.callback(MagicMock(), it)
+    return it.followup.send.await_args.kwargs["view"], it
+
+
+def defaults(panel):
+    """Gives what each select of a panel shows as picked."""
+    return [[one.id for one in select.default_values] for select in selects(panel)]
+
+
+async def test_settings_needs_manage_server_and_manage_messages():
+    checks = coOpSystem.CoOp.coop_settings.checks
+    assert len(checks) == 1
+    it = MagicMock()
+    it.permissions = discord.Permissions(manage_guild=True)
+    with pytest.raises(discord.app_commands.MissingPermissions) as error:
+        checks[0](it)
+    assert error.value.missing_permissions == ["manage_messages"]
+    it.permissions = discord.Permissions(manage_guild=True, manage_messages=True)
+    assert checks[0](it)
+
+
+async def test_a_new_server_selects_everything_and_turns_on(pool):
+    panel, it = await settings(pool)
+    it.response.defer.assert_awaited_once_with(ephemeral=True)
+    assert isinstance(panel, coOpSettings.CoOpPanel)
+    not_set = ["Not set"] * 5
+    assert look(panel) == lines("off", *not_set) + [NO_PANELS] + REP_OFF
+    assert defaults(panel) == [[]] * 5
+
+    pressed = admin(pool, it.guild)
+    await use(panel, control(panel, "Turn On"), pressed)
+    assert told(pressed) == [
+        f"{NO} Select the request channel and all four helper roles first."
+    ]
+    assert await row(pool) is None
+
+    for number, chosen in enumerate((CHANNEL, NA, EU, ASIA), 0):
+        assert told(await pick(panel, number, chosen, admin(pool, it.guild))) == []
+    assert look(panel)[:11] == lines("off", "<#20>", "<@&1>", "<@&2>", "<@&3>")
+    assert look(panel)[11] == "**SAR Helper Role**\nNot set"
+    assert defaults(panel) == [[CHANNEL], [NA], [EU], [ASIA], []]
+    assert await row(pool) is None
+    pressed = admin(pool, it.guild)
+    await use(panel, control(panel, "Turn On"), pressed)
+    assert len(told(pressed)) == 1 and await row(pool) is None
+
+    await pick(panel, 4, SAR, admin(pool, it.guild))
+    await pick(panel, 4, None, admin(pool, it.guild))
+    assert defaults(panel)[4] == []
+    await pick(panel, 4, SAR, admin(pool, it.guild))
+    pressed = admin(pool, it.guild)
+    await use(panel, control(panel, "Turn On"), pressed)
+    assert told(pressed) == []
+    assert await row(pool) == (GUILD, CHANNEL, NA, EU, ASIA, SAR)
+    assert look(panel)[:13] == lines("on", "<#20>", "<@&1>", "<@&2>", "<@&3>", "<@&4>")
+    assert panel.draft == {}
+
+
+async def test_turn_on_needs_manage_channels_as_setup_did(pool):
+    panel, it = await settings(pool)
+    for number, chosen in enumerate((CHANNEL, NA, EU, ASIA, SAR), 0):
+        await pick(panel, number, chosen, admin(pool, it.guild))
+    it.guild.me.guild_permissions = discord.Permissions(manage_channels=False)
+    pressed = admin(pool, it.guild)
+    await use(panel, control(panel, "Turn On"), pressed)
+    assert told(pressed) == [
+        f"{NO} I need the **Manage Channels** permission to do this."
+    ]
+    assert await row(pool) is None
+    assert defaults(panel) == [[CHANNEL], [NA], [EU], [ASIA], [SAR]]
+
+
+async def test_a_server_set_up_with_the_old_command_opens_as_it_is(pool):
+    await store.create(pool)
+    await enable(pool)
+    await store.stick_panel(pool, OTHER_CHANNEL, 100)
+    await store.stick_panel(pool, 999, 101)
+    await reputationStore.create(pool)
+    await reputationStore.enable(pool, GUILD, 5)
+    await reputationStore.add_reward(pool, GUILD, 70, 25)
+    before = await pool.fetch("SELECT * FROM coop_servers")
+    panel, _ = await settings(pool)
+    assert look(panel) == lines("on", "<#20>", "<@&1>", "<@&2>", "<@&3>", "<@&4>") + [
+        "**Sticky Panels**\n<#21>",
+        "**Reputation**\nTurned on, up to 5 rep points at once, 1 role reward",
+        "[Manage Reputation]",
+    ]
+    assert defaults(panel) == [[CHANNEL], [NA], [EU], [ASIA], [SAR]]
+    assert [select.min_values for select in selects(panel)] == [1] * 5
+    assert await pool.fetch("SELECT * FROM coop_servers") == before
+
+
+@pytest.mark.parametrize("number", range(5))
+async def test_each_setting_is_changed_from_the_panel_and_read_by_a_request(
+    pool, number
+):
+    await store.create(pool)
+    await enable(pool)
+    serial = await pool.fetchval("SELECT id FROM coop_servers")
+    panel, it = await settings(pool)
+    new = OTHER_CHANNEL if number == 0 else 70
+    assert told(await pick(panel, number, new, admin(pool, it.guild))) == []
+    expected = [CHANNEL, NA, EU, ASIA, SAR]
+    expected[number] = new
+    assert tuple(await store.server(pool, GUILD)) == (serial, GUILD, *expected)
+    assert defaults(panel) == [[value] for value in expected]
+    shown = f"<#{new}>" if number == 0 else f"<@&{new}>"
+    assert look(panel)[3 + 2 * number].endswith(f"\n{shown}")
 
     found = interaction(pool)
-    await setup(cog, found)
-    assert answer(found) == (
-        f"{NO} Co-op is already on, with requests posted in <#{CHANNEL}>. To change "
-        "the channel or roles, run `/co-op disable` and then `/co-op setup` again.",
-        True,
+    found.guild.get_role = it.guild.get_role
+    posted = found.client.get_channel.return_value
+    posted.send = AsyncMock()
+    posted.send.return_value.create_thread = AsyncMock()
+    region = ("NA", "NA", "EU", "Asia", "SAR")[number]
+    modal = coOpSystem.CoOpHelpModal(title=f"Request Co-op Help - {region}")
+    modal.uid._value = modal.wl._value = modal.runs._value = modal.request._value = ""
+    await modal.on_submit(found)
+    found.client.get_channel.assert_called_once_with(expected[0])
+    role = expected[max(number, 1)]
+    assert posted.send.await_args.kwargs["content"].endswith(f" - <@&{role}>")
+
+
+async def test_a_changed_role_is_the_one_that_may_claim(pool):
+    await store.create(pool)
+    await enable(pool)
+    panel, it = await settings(pool)
+    await pick(panel, 2, 70, admin(pool, it.guild))
+    found = request(pool, GUILD, [EU])
+    await coOpSystem.CoOpView().accepthelpsystem.callback(found)
+    assert answer(found)[0] == coOpTexts.NO_ROLE
+    found = request(pool, GUILD, [70])
+    await coOpSystem.CoOpView().accepthelpsystem.callback(found)
+    assert answer(found) == (f"{YES} Request claimed. Coordinate in <#300>.", True)
+
+
+async def test_a_channel_i_cannot_post_requests_in_is_refused(pool):
+    await store.create(pool)
+    await enable(pool)
+    panel, it = await settings(pool)
+    closed = it.guild.get_channel(OTHER_CHANNEL)
+    closed.permissions_for.return_value = discord.Permissions(
+        view_channel=True, send_messages=True, embed_links=True
     )
+    pressed = await pick(panel, 0, OTHER_CHANNEL, admin(pool, it.guild))
+    assert told(pressed) == [
+        f"{NO} I can't use <#21>. I need the **Create Public Threads, Send Messages "
+        "In Threads** permission there."
+    ]
+    assert await row(pool) == (GUILD, CHANNEL, NA, EU, ASIA, SAR)
+    assert defaults(panel)[0] == [CHANNEL]
 
-    found = press(interaction(pool), yes=False)
-    await coOpSystem.CoOp.coop_disable.callback(cog, found)
-    assert edited(found) == {"content": "Cancelled, nothing was changed.", "view": None}
-    assert await store.server(pool, GUILD) is not None
+    await store.disable(pool, GUILD)
+    await panel.refresh()
+    pressed = await pick(panel, 0, OTHER_CHANNEL, admin(pool, it.guild))
+    assert len(told(pressed)) == 1 and panel.draft == {}
 
-    found = press(interaction(pool))
-    await coOpSystem.CoOp.coop_disable.callback(cog, found)
-    assert (found.question, found.button) == (
-        "⚠️ Turn off co-op in this server? This deletes the saved co-op channel "
+
+async def test_a_helper_role_is_only_mentioned_so_any_role_is_taken(pool):
+    await store.create(pool)
+    await enable(pool)
+    panel, it = await settings(pool)
+    it.guild.get_role(70).managed = True
+    it.guild.me.guild_permissions = discord.Permissions.none()
+    assert told(await pick(panel, 1, 70, admin(pool, it.guild))) == []
+    assert (await row(pool))[2] == 70
+
+
+async def test_a_setting_cannot_be_emptied_while_co_op_is_on(pool):
+    await store.create(pool)
+    await enable(pool)
+    panel, it = await settings(pool)
+    for number in range(5):
+        pressed = await pick(panel, number, None, admin(pool, it.guild))
+        assert told(pressed) == [
+            f"{NO} Co-op needs this while it is on. Select another one instead."
+        ]
+    assert await row(pool) == (GUILD, CHANNEL, NA, EU, ASIA, SAR)
+
+
+async def test_another_member_cannot_use_the_panel(pool):
+    panel, it = await settings(pool)
+    other = await pick(panel, 0, CHANNEL, admin(pool, it.guild, BEN))
+    other.response.send_message.assert_awaited_once_with(NOT_YOURS, ephemeral=True)
+    other = admin(pool, it.guild, BEN)
+    await use(panel, control(panel, "Turn On"), other)
+    other.response.send_message.assert_awaited_once_with(NOT_YOURS, ephemeral=True)
+    assert panel.draft == {} and await row(pool) is None
+
+
+async def test_a_deleted_channel_or_role_is_said_and_can_be_replaced(pool):
+    await store.create(pool)
+    await store.enable(pool, GUILD, 888, NA, 889, ASIA, SAR)
+    panel, it = await settings(pool)
+    assert look(panel)[:13] == lines(
+        "on",
+        "The saved channel no longer exists. Select a new one.",
+        "<@&1>",
+        "The saved role no longer exists. Select a new one.",
+        "<@&3>",
+        "<@&4>",
+    )
+    assert defaults(panel) == [[], [NA], [], [ASIA], [SAR]]
+    await pick(panel, 0, CHANNEL, admin(pool, it.guild))
+    await pick(panel, 2, EU, admin(pool, it.guild))
+    assert await row(pool) == (GUILD, CHANNEL, NA, EU, ASIA, SAR)
+    assert look(panel)[:13] == lines("on", "<#20>", "<@&1>", "<@&2>", "<@&3>", "<@&4>")
+
+
+async def test_turn_off_asks_first_and_deletes_what_disable_deleted(pool):
+    await store.create(pool)
+    await enable(pool)
+    await enable(pool, GUILD + 1)
+    await store.stick_panel(pool, OTHER_CHANNEL, 100)
+    await store.save_uid(pool, MEMBER, "800000001")
+    panel, it = await settings(pool)
+
+    pressed = answering(admin(pool, it.guild), yes=False)
+    await use(panel, control(panel, "Turn Off"), pressed)
+    assert (pressed.question, pressed.button) == (
+        "⚠️ Turn off co-op in this server? This deletes the saved request channel "
         f"(<#{CHANNEL}>) and the four helper roles. Panels already posted will stop "
         "taking requests.",
-        "Turn Off Co-op",
+        "Turn Off",
     )
-    assert edited(found) == {
-        "content": f"{YES} Co-op is off in this server. Run `/co-op setup` to turn "
-        "it on again.",
-        "view": None,
-    }
-    assert await store.server(pool, GUILD) is None
+    pressed.pressed.response.edit_message.assert_awaited_once_with(
+        content=CANCELLED, view=None
+    )
+    assert await row(pool) == (GUILD, CHANNEL, NA, EU, ASIA, SAR)
+
+    pressed = answering(admin(pool, it.guild))
+    await use(panel, control(panel, "Turn Off"), pressed)
+    pressed.pressed.edit_original_response.assert_awaited_once_with(
+        content=f"{YES} Co-op turned off.", view=None
+    )
+    assert await row(pool) is None
+    assert await row(pool, GUILD + 1) is not None
+    assert await pool.fetchval("SELECT message_id FROM coop_panels") == 100
+    assert await store.uid(pool, MEMBER) == "800000001"
+    not_set = ["Not set"] * 5
+    assert look(panel)[:14] == lines("off", *not_set) + ["**Sticky Panels**\n<#21>"]
+
     found = interaction(pool)
-    await coOpSystem.CoOp.coop_disable.callback(cog, found)
-    assert answer(found) == (f"{NO} Co-op is already off in this server.", True)
+    await coOpSystem.CoOpButtonViewSystem().na.callback(found)
+    assert answer(found) == (coOpSystem.not_set_up(), True)
 
 
-@pytest.mark.parametrize("name", ["disable", "panel", "setup", "reputation"])
+async def test_the_panel_names_the_reputation_settings_and_opens_them(pool):
+    panel, it = await settings(pool)
+    await reputationStore.enable(pool, GUILD, 1)
+    await panel.refresh()
+    assert look(panel)[-2] == (
+        "**Reputation**\nTurned on, up to 1 rep point at once, 0 role rewards"
+    )
+    pressed = admin(pool, it.guild)
+    await use(panel, control(panel, "Manage Reputation"), pressed)
+    opened = pressed.followup.send.await_args.kwargs
+    assert isinstance(opened["view"], coOpSettings.ReputationPanel)
+    assert opened["ephemeral"] is True
+
+
+@pytest.mark.parametrize("name", ["settings", "panel"])
 async def test_command_errors_are_put_in_plain_words(cog, pool, name, caplog):
     handler = getattr(cog, f"coop_{name}_error")
     found = interaction(pool)
@@ -250,53 +624,212 @@ async def test_command_errors_are_put_in_plain_words(cog, pool, name, caplog):
     assert caplog.records[-1].exc_info[1].args == ("secret detail",)
 
 
-async def test_panel_reply_and_embed_options(cog, pool):
-    found = interaction(pool)
-    await coOpSystem.CoOp.coop_panel.callback(cog, found, True, title="Co-op")
-    assert answer(found) == (
+async def design(pool, sticky=False, guild=None):
+    """Runs /co-op panel; gives the designer's first screen and the interaction."""
+    await store.create(pool)
+    it = admin(pool, guild)
+    await coOpSystem.CoOp.coop_panel.callback(MagicMock(), it, sticky)
+    return it.response.send_message.await_args.kwargs["view"], it
+
+
+async def save(screen, it):
+    """Presses Save in the designer; gives the press."""
+    pressed = admin(it.client.pool, it.guild)
+    await use(screen, control(screen, "Save"), pressed)
+    return pressed
+
+
+async def test_panel_opens_the_designer_on_an_empty_panel(pool):
+    screen, it = await design(pool)
+    shown = it.response.send_message.await_args.kwargs
+    assert shown["ephemeral"] is True and shown["content"] is None
+    (note,) = shown["embeds"]
+    assert note.title == "Co-op Panel"
+    assert note.description == (
+        "Nothing is written yet. Use the buttons below, then press **Save**."
+    )
+    labels = [getattr(item, "label", "menu") for item in screen.children]
+    assert labels == ["Edit Text", "Edit Images", "Show Time", "menu", "Save", "Cancel"]
+    draft = screen.editor
+    assert draft.parts == designer.COOP_PANEL.parts
+    assert draft.embed_data["color"] is None
+    assert draft.embed_data["footer"]["icon_url"] == "https://cdn/icon.png"
+    it.channel.send.assert_not_awaited()
+
+    guild = server()
+    guild.icon = None
+    screen, it = await design(pool, guild=guild)
+    assert screen.editor.embed_data["footer"]["icon_url"] == ""
+
+
+async def test_a_panel_with_only_its_buttons_can_still_be_sent(pool):
+    screen, it = await design(pool)
+    pressed = await save(screen, it)
+    sent = it.channel.send.await_args.kwargs
+    assert (sent["content"], sent["embed"]) == ("", None)
+    assert isinstance(sent["view"], coOpSystem.CoOpButtonViewSystem)
+    pressed.delete_original_response.assert_awaited_once()
+    assert told(pressed) == [
+        f"{YES} Co-op panel sent. Wrong channel? Delete the panel and run "
+        "`/co-op panel` in the right one. Co-op is off, so turn it on with "
+        "`/co-op settings` first."
+    ]
+    assert await pool.fetchval("SELECT count(*) FROM coop_panels") == 0
+
+
+async def test_a_designed_panel_is_sent_as_previewed_and_reads_back_the_same(pool):
+    await store.create(pool)
+    await enable(pool)
+    screen, it = await design(pool, sticky=True)
+    it.channel.send.return_value.id = 100
+    draft = screen.editor
+    draft.message_content = "Ask here"
+    draft.embed_data.update(
+        title="Co-op",
+        description="Press your region",
+        color=0x1ABC9C,
+        thumbnail="https://t/a.png",
+        image="https://i/b.png",
+        timestamp=True,
+    )
+    draft.embed_data["footer"]["text"] = "Have fun"
+    message = designer.message_of(draft)
+    pressed = await save(screen, it)
+    assert told(pressed) == [
         f"{YES} Co-op panel sent. It will stay the last message in this channel. "
-        "Wrong channel? Delete the panel and run `/co-op panel` in the right one.",
-        True,
+        "Wrong channel? Delete the panel and run `/co-op panel` in the right one."
+    ]
+    sent = it.channel.send.await_args.kwargs
+    embed = sent["embed"]
+    assert sent["content"] == "Ask here"
+    assert (embed.title, embed.description) == ("Co-op", "Press your region")
+    assert (embed.color.value, embed.footer.text) == (0x1ABC9C, "Have fun")
+    assert embed.footer.icon_url == "https://cdn/icon.png"
+    assert (embed.thumbnail.url, embed.image.url) == (
+        "https://t/a.png",
+        "https://i/b.png",
     )
-    assert found.channel.send.await_args.kwargs["embed"].timestamp is None
-    found = interaction(pool)
-    await coOpSystem.CoOp.coop_panel.callback(
-        cog, found, False, description="x", footer_time=False
+    assert embed.timestamp is not None
+    assert [
+        tuple(found) for found in await pool.fetch("SELECT * FROM coop_panels")
+    ] == [(CHANNEL, 100)]
+    posted = SimpleNamespace(
+        content=sent["content"], embeds=[discord.Embed.from_dict(embed.to_dict())]
     )
-    assert answer(found)[0].startswith(f"{YES} Co-op panel sent. Wrong channel?")
-    assert found.channel.send.await_args.kwargs["embed"].timestamp is None
-    found = interaction(pool)
-    await coOpSystem.CoOp.coop_panel.callback(cog, found, False, footer="x")
-    assert answer(found) == (
-        f"{NO} Give the panel a `title` or a `description` to use the other embed "
-        "options.",
-        True,
-    )
-    found.channel.send.assert_not_awaited()
+    assert designer.COOP_PANEL.load(posted) == message
+    again = designer.COOP_PANEL.dump(designer.COOP_PANEL.load(posted), posted)
+    assert again["embed"].to_dict() == embed.to_dict()
 
 
-async def test_sticky_panel_replaces_the_old_one(cog, pool):
-    found = interaction(pool)
-    found.channel.send.return_value.id = 100
-    await coOpSystem.CoOp.coop_panel.callback(cog, found, True, message="hi")
-    found.channel.fetch_message.assert_not_awaited()
+async def test_a_panel_without_a_color_is_sent_without_one(pool):
+    screen, it = await design(pool)
+    screen.editor.embed_data["title"] = "Co-op"
+    await save(screen, it)
+    embed = it.channel.send.await_args.kwargs["embed"]
+    assert (embed.title, embed.color, embed.footer.text) == ("Co-op", None, None)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"thumbnail": "https://t/a.png"},
+        {"image": "https://i/b.png"},
+        {"timestamp": True},
+        {"footer": {"text": "Have fun", "icon_url": ""}},
+    ],
+)
+async def test_images_footer_and_time_need_a_title_or_a_description(pool, extra):
+    screen, it = await design(pool)
+    screen.editor.embed_data.update(extra)
+    pressed = await save(screen, it)
+    assert told(pressed) == [
+        f"{NO} Give the panel a title or a description to use the images, the "
+        "footer and the time."
+    ]
+    it.channel.send.assert_not_awaited()
+    pressed.delete_original_response.assert_not_awaited()
+    screen.editor.embed_data["description"] = "Press your region"
+    pressed = await save(screen, it)
+    it.channel.send.assert_awaited_once()
+    assert told(pressed)[0].startswith(f"{YES} Co-op panel sent.")
+
+
+async def test_cancel_sends_nothing(pool):
+    screen, it = await design(pool, sticky=True)
+    screen.editor.embed_data["title"] = "Co-op"
+    pressed = admin(pool, it.guild)
+    await use(screen, control(screen, "Cancel"), pressed)
+    it.channel.send.assert_not_awaited()
+    assert told(pressed) == [CANCELLED]
+    assert await pool.fetchval("SELECT count(*) FROM coop_panels") == 0
+
+
+async def test_a_channel_i_cannot_post_in_keeps_the_designer_open(pool):
+    screen, it = await design(pool, sticky=True)
+    it.channel.send.side_effect = discord.Forbidden(MagicMock(status=403), "no")
+    pressed = await save(screen, it)
+    assert told(pressed) == [
+        f"{NO} I don't have permission to send messages in this channel."
+    ]
+    pressed.delete_original_response.assert_not_awaited()
+    assert await pool.fetchval("SELECT count(*) FROM coop_panels") == 0
+    assert screen.editor.screen is not None
+
+
+async def test_another_member_cannot_use_the_designer(pool):
+    screen, it = await design(pool)
+    other = admin(pool, it.guild, BEN)
+    await use(screen, control(screen, "Save"), other)
+    other.response.send_message.assert_awaited_once_with(NOT_YOURS, ephemeral=True)
+    it.channel.send.assert_not_awaited()
+
+
+async def test_sticky_panel_replaces_the_old_one(pool):
+    screen, it = await design(pool, sticky=True)
+    it.channel.send.return_value.id = 100
+    await save(screen, it)
+    it.channel.fetch_message.assert_not_awaited()
     assert await pool.fetchval("SELECT message_id FROM coop_panels") == 100
 
-    found = interaction(pool)
-    found.channel.send.return_value.id = 101
-    found.channel.fetch_message.side_effect = discord.NotFound(
+    screen, it = await design(pool, sticky=True)
+    it.channel.send.return_value.id = 101
+    it.channel.fetch_message.side_effect = discord.NotFound(
         MagicMock(status=404), "gone"
     )
-    await coOpSystem.CoOp.coop_panel.callback(cog, found, True)
-    found.channel.fetch_message.assert_awaited_once_with(100)
-    assert [tuple(row) for row in await pool.fetch("SELECT * FROM coop_panels")] == [
-        (CHANNEL, 101)
-    ]
+    await save(screen, it)
+    it.channel.fetch_message.assert_awaited_once_with(100)
+    assert [
+        tuple(found) for found in await pool.fetch("SELECT * FROM coop_panels")
+    ] == [(CHANNEL, 101)]
 
-    found = interaction(pool)
-    found.channel.send.return_value.id = 102
-    await coOpSystem.CoOp.coop_panel.callback(cog, found, False)
-    assert await pool.fetchval("SELECT message_id FROM coop_panels") == 101
+    screen, it = await design(pool, sticky=True)
+    it.channel.send.return_value.id = 102
+    old = it.channel.fetch_message.return_value
+    old.delete = AsyncMock()
+    await save(screen, it)
+    old.delete.assert_awaited_once()
+    assert await pool.fetchval("SELECT message_id FROM coop_panels") == 102
+
+    screen, it = await design(pool)
+    it.channel.send.return_value.id = 103
+    await save(screen, it)
+    assert await pool.fetchval("SELECT message_id FROM coop_panels") == 102
+
+
+async def test_the_store_changes_one_column_of_a_server_that_is_on(pool):
+    await store.create(pool)
+    assert not await store.change(pool, GUILD, "channel_id", 5)
+    await enable(pool)
+    await enable(pool, GUILD + 1)
+    assert await store.change(pool, GUILD, "eu_role_id", 9)
+    assert await row(pool) == (GUILD, CHANNEL, NA, 9, ASIA, SAR)
+    assert await row(pool, GUILD + 1) == (GUILD + 1, CHANNEL, NA, EU, ASIA, SAR)
+    with pytest.raises(ValueError):
+        await store.change(pool, GUILD, "server_id", 9)
+    await store.stick_panel(pool, 30, 1)
+    await store.stick_panel(pool, 31, 2)
+    assert await store.sticky_in(pool, [31, 32]) == {31}
+    assert await store.sticky_in(pool, []) == set()
 
 
 @pytest.mark.parametrize(
@@ -386,8 +919,8 @@ async def test_request_without_a_channel_says_so(cog, pool):
     modal.uid._value = ""
     await modal.on_submit(found)
     assert answer(found) == (
-        f"{NO} The co-op channel no longer exists. An admin can pick a new one by "
-        "running `/co-op disable` and then `/co-op setup`.",
+        f"{NO} The co-op channel no longer exists. An admin can select a new one "
+        "with `/co-op settings`.",
         True,
     )
 
@@ -398,7 +931,7 @@ async def test_region_button_opens_the_form_with_the_saved_uid(cog, pool, monkey
     await view.eu.callback(found)
     assert answer(found) == (
         f"{NO} Co-op isn't set up in this server yet. An admin can turn it on with "
-        "`/co-op setup`.",
+        "`/co-op settings`.",
         True,
     )
     found.response.send_modal.assert_not_awaited()

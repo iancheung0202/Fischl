@@ -2,6 +2,16 @@
 
 A UID is kept as the member typed it, so it may not be a number."""
 
+# Each region's name, the column holding its helper role, and its embed colour.
+REGIONS = (
+    ("NA", "na_role_id", 0x6161F9),
+    ("EU", "eu_role_id", 0x50C450),
+    ("Asia", "asia_role_id", 0xF96262),
+    ("SAR", "sar_role_id", 0xF7D31A),
+)
+# The columns of a server that the settings panel changes one at a time.
+COLUMNS = ("channel_id", *(column for _, column, _ in REGIONS))
+
 TABLES = (
     """CREATE TABLE IF NOT EXISTS coop_servers (
         id BIGSERIAL PRIMARY KEY,
@@ -59,6 +69,24 @@ async def disable(pool, server_id):
     return await pool.execute(
         "DELETE FROM coop_servers WHERE server_id = $1", server_id
     ) != ("DELETE 0")
+
+
+async def change(pool, server_id, column, value):
+    """Changes a server's co-op channel or one helper role; False if co-op is off."""
+    if column not in COLUMNS:
+        raise ValueError(column)
+    return await pool.execute(
+        f"UPDATE coop_servers SET {column} = $2 WHERE server_id = $1", server_id, value
+    ) != ("UPDATE 0")
+
+
+async def sticky_in(pool, channel_ids):
+    """Gives the channels among these that hold a sticky panel."""
+    rows = await pool.fetch(
+        "SELECT channel_id FROM coop_panels WHERE channel_id = ANY($1::bigint[])",
+        list(channel_ids),
+    )
+    return {row["channel_id"] for row in rows}
 
 
 async def take_panel(pool, channel_id):

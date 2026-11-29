@@ -10,7 +10,6 @@ import discord
 import pytest
 from discord.ui import Button, Select
 
-from commands.CoOp import coOpSystem
 from commands.Partnership import partnershipSystem
 from commands.Tag import tagEvent
 from commands.Tag import tagStore as tag_store
@@ -30,6 +29,7 @@ from shared.Utility.designer import (
 )
 from shared.Utility.replies import CANCELLED, EXPIRED, NO, NOT_YOURS, YES
 from tests.pressing import AMY, BEN, GUILD, control, lost, press, typed, use
+from tests.test_coop import legacy_panel
 
 BLURPLE = discord.Color.blurple().value
 PINK = discord.Color.pink().value
@@ -436,12 +436,10 @@ PANEL_OPTIONS = [
 
 
 async def posted_panel(options):
-    """Sends a co-op panel with the real command and gives the message Discord would hand back."""
-    it = press()
-    it.channel.send = AsyncMock()
-    it.guild.icon.url = "https://cdn/icon.png"
-    await coOpSystem.CoOp.coop_panel.callback(MagicMock(), it, False, **options)
-    sent = it.channel.send.await_args.kwargs
+    """Builds a co-op panel as the command posted it while it took the design as arguments, and gives the message Discord would hand back."""
+    guild = MagicMock()
+    guild.icon.url = "https://cdn/icon.png"
+    sent = await legacy_panel(guild, **options)
     shown = sent["embed"] and discord.Embed.from_dict(sent["embed"].to_dict())
     return SimpleNamespace(content=sent["content"], embeds=[shown] if shown else [])
 
