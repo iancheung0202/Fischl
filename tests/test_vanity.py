@@ -1495,3 +1495,19 @@ def test_a_saved_link_counts_whenever_the_listener_can_read_it():
     assert vanityCommands.slug_of("discord.gg/traveler") == "gg/traveler"
     assert vanityCommands.slug_of("traveler") is None
     assert vanityCommands.slug_of(None) is None
+
+
+async def test_delete_settings_leaves_a_server_turned_on_meanwhile(server, asked):
+    await server.pool.execute("DELETE FROM vanity_enabled")
+    panel, _ = await open_panel(server)
+    await store.enable(server.pool, GUILD)
+    before = await rows(server)
+    await push(server, panel, "Delete Settings")
+    asked.press.edit_original_response.assert_awaited_once_with(
+        content=vanityCommands.TURNED_ON_MEANWHILE, view=None
+    )
+    assert await rows(server) == before
+
+
+def test_a_link_with_nothing_for_the_listener_to_look_for_has_no_slug():
+    assert vanityCommands.slug_of("a..gg/x") is None

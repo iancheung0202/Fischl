@@ -1112,3 +1112,17 @@ async def test_a_role_not_below_the_members_own_is_refused_unless_they_own_the_s
         " role."
     )
     assert await roles_row(env) == before
+
+
+async def test_delete_settings_leaves_a_server_turned_on_meanwhile(env, monkeypatch):
+    await env.pool.execute("DELETE FROM tag_enabled")
+    panel = await panel_of(env)
+    await store.enable(env.pool, GUILD)
+    before = await roles_row(env)
+    reply = click(env)
+    monkeypatch.setattr(panels, "confirm", AsyncMock(return_value=reply))
+    await push(env, panel, "Delete Settings")
+    reply.edit_original_response.assert_awaited_once_with(
+        content=tagCommands.TURNED_ON_MEANWHILE, view=None
+    )
+    assert await store.enabled(env.pool, GUILD) and await roles_row(env) == before

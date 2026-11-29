@@ -57,6 +57,11 @@ NOT_READY = f"{NO} Before I can turn vanity roles on, set {{}}."
 # The background rounds that give the role, kept so they are not dropped while they run.
 ROUNDS = set()
 
+TURNED_ON_MEANWHILE = (
+    f"{NO} Vanity roles were turned on in the meantime, so nothing was deleted. Open"
+    " the settings again to turn them off."
+)
+
 
 async def reload(bot):
     """Has the listener read the settings again; a failure is only printed."""
@@ -69,7 +74,7 @@ async def reload(bot):
 def slug_of(link):
     """Gives the part of a link the listener looks for in a status, or None when it has none."""
     parts = (link or "").split(".")
-    return parts[1] if len(parts) > 1 else None
+    return (parts[1] if len(parts) > 1 else None) or None
 
 
 def listed(names):
@@ -295,8 +300,11 @@ class VanityPanel(panels.Panel):
             return
         await press.response.defer()
         try:
-            await store.disable(self.bot.pool, self.guild.id)
-            done = f"{YES} The saved vanity role settings were deleted."
+            if await store.is_enabled(self.bot.pool, self.guild.id):
+                done = TURNED_ON_MEANWHILE
+            else:
+                await store.disable(self.bot.pool, self.guild.id)
+                done = f"{YES} The saved vanity role settings were deleted."
         except Exception:
             log.exception("Vanity settings could not be deleted")
             done = WENT_WRONG
@@ -339,7 +347,7 @@ class VanityPanel(panels.Panel):
     async def set_link(self, interaction, typed):
         """Saves the invite link, or says why what was typed cannot be used."""
         link = re.sub(r"^https?://", "", typed.strip(), flags=re.IGNORECASE)
-        if not LINK_PATTERN.match(link):
+        if not (LINK_PATTERN.match(link) and slug_of(link)):
             return await say(interaction, BAD_LINK)
         await self.save(link=link)
 

@@ -46,6 +46,10 @@ NO_PLACE = f"{NO} Choose where the thank-you goes first, then write its message.
 NEEDS_A_PLACE = (
     f"{NO} The thank-you needs somewhere to go. Pick a channel or send it by DM."
 )
+TURNED_ON_MEANWHILE = (
+    f"{NO} Tag roles were turned on in the meantime, so nothing was deleted. Open the"
+    " settings again to turn them off."
+)
 WRITTEN = ("content", "title", "description", "image")
 
 
@@ -222,8 +226,11 @@ class TagPanel(panels.Panel):
             return
         await press.response.defer()
         try:
-            await store.disable(self.pool, self.guild.id)
-            done = f"{YES} The saved tag role settings were deleted."
+            if await store.enabled(self.pool, self.guild.id):
+                done = TURNED_ON_MEANWHILE
+            else:
+                await store.disable(self.pool, self.guild.id)
+                done = f"{YES} The saved tag role settings were deleted."
         except Exception:
             logger.exception("Tag settings could not be deleted")
             done = WENT_WRONG
