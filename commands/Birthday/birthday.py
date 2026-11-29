@@ -7,6 +7,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from commands.Birthday import birthdayStore as store
+from commands.Birthday.birthdaySettings import BirthdayPanel
 from commands.Birthday.birthdayTexts import (
     characters,
     characters_dict,
@@ -16,8 +17,9 @@ from commands.Birthday.birthdayTexts import (
     months_short,
     timezones,
 )
+from shared.Utility import times
 from utils.commands import SlashCommand
-from utils.replies import NO, YES, confirm, failed, log, say
+from utils.replies import NO, YES, confirm, failed, say
 
 
 def utc_start(month, day, timezone):
@@ -34,6 +36,18 @@ def menu(options):
         return [app_commands.Choice(name=x, value=x) for x in found[:25]]
 
     return autocomplete
+
+
+def zone_name(typed):
+    """Gives the timezone name for what was typed, in whatever case; None when there is no such timezone."""
+    if typed in timezones:
+        return typed
+    try:
+        zone = times.zone_of(typed.strip().replace(" ", "_"))
+    except times.Unreadable:
+        return None
+    name = getattr(zone, "key", None)
+    return name if name in pytz.all_timezones_set else None
 
 
 def wishes_at(timezone, whose="your"):
@@ -137,7 +151,8 @@ class Birthday(commands.GroupCog, name="birthday"):
         monthName = month.name
         month = int(month.value)
 
-        if timezone not in timezones:
+        timezone = zone_name(timezone)
+        if timezone is None:
             return await say(
                 interaction,
                 f"{NO} That timezone isn't on the list. Pick one from the menu, or find yours at https://arilyn.cc.",
@@ -276,96 +291,19 @@ class Birthday(commands.GroupCog, name="birthday"):
         await interaction.followup.send(file=file)
 
     @app_commands.command(
-        name="enable", description="Enable birthday wishes in a channel"
-    )
-    @app_commands.describe(
-        channel="The channel to send birthday wishes in",
-        role="The role to give members on their birthday",
-        create_birthday_thread="Whether to create a thread under each birthday wish",
-    )
-    @app_commands.checks.bot_has_permissions(
-        manage_roles=True, create_public_threads=True, manage_webhooks=True
-    )
-    @app_commands.checks.has_permissions(
-        manage_guild=True, manage_channels=True, manage_webhooks=True
-    )
-    async def birthday_enable(
-        self,
-        interaction: discord.Interaction,
-        channel: discord.TextChannel,
-        role: discord.Role,
-        create_birthday_thread: bool = False,
-    ) -> None:
-        """Turns wishes on for the server, with a new webhook in the channel."""
-        if role == interaction.guild.default_role:
-            return await say(
-                interaction,
-                f"{NO} The everyone role can't be the birthday role. Pick a different role.",
-            )
-
-        try:
-            webhook = await channel.create_webhook(
-                name="Birthday Wishes",
-                reason=f"Created by user ID: {interaction.user.id}",
-            )
-        except discord.HTTPException as error:
-            log.warning("/birthday enable could not create a webhook: %s", error)
-            return await say(
-                interaction,
-                f"{NO} I couldn't create a webhook in {channel.mention}. Check that I have the **Manage Webhooks** permission there and that the channel has room for one more webhook.",
-            )
-        await store.enable(
-            self.bot.pool,
-            interaction.guild.id,
-            channel.id,
-            webhook.id,
-            role.id,
-            create_birthday_thread,
-        )
-
-        thread = ", with a thread under each wish" if create_birthday_thread else ""
-        embed = discord.Embed(
-            title="Birthday Wishes Enabled",
-            description=f"{YES} Members who set their birthday with {SlashCommand('birthday set')} get a wish in {channel.mention} and {role.mention} for the day{thread}.\n\n-# Next, make sure {role.mention} is below my highest role, or I can't give it.",
-            colour=0x00FF00,
-        )
-        embed.timestamp = datetime.datetime.now(datetime.timezone.utc)
-        await interaction.response.send_message(embed=embed)
-
-    @app_commands.command(
-        name="disable", description="Disable birthday wishes in the server"
+        name="settings", description="Set up and manage birthday wishes in this server"
     )
     @app_commands.checks.has_permissions(manage_guild=True, manage_channels=True)
-    async def birthday_disable(
-        self,
-        interaction: discord.Interaction,
-    ) -> None:
-        """Turns wishes off for the server once an admin confirms."""
-        none = f"{NO} Birthday wishes aren't set up in this server yet. An admin can turn them on with {SlashCommand('birthday enable')}."
-        place = await store.server(self.bot.pool, interaction.guild.id)
-        if place is None:
-            return await say(interaction, none)
-        pressed = await confirm(
-            interaction,
-            f"Turn off birthday wishes in this server? This deletes the saved wish channel (<#{place['channel_id']}>), birthday role (<@&{place['role_id']}>) and thread choice. Members' birthdays are kept.",
-            "Turn Off",
-        )
-        if pressed is None:
-            return
-        if not await store.disable(self.bot.pool, interaction.guild.id):
-            return await pressed.response.edit_message(content=none, view=None)
-        await pressed.response.edit_message(
-            content=f"{YES} Birthday wishes are turned off. You can turn them on again with {SlashCommand('birthday enable')}.",
-            view=None,
-        )
+    async def birthday_settings(self, interaction: discord.Interaction) -> None:
+        """Opens the settings panel."""
+        await BirthdayPanel.open(interaction)
 
     @birthday_sync.error
     @birthday_set.error
     @birthday_get.error
     @birthday_remove.error
     @birthday_export.error
-    @birthday_enable.error
-    @birthday_disable.error
+    @birthday_settings.error
     async def birthday_error(self, interaction: discord.Interaction, error: Exception):
         """Tells the member why the command failed, without the error text."""
         await failed(interaction, error)

@@ -1,17 +1,22 @@
 import asyncio
 import datetime
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
+from discord.ui import TextDisplay
 
 from commands.Birthday import birthday, birthdayEvent
 from commands.Birthday import birthdayStore as store
 from commands.Birthday.birthdayTexts import characters, characters_dict
+from shared.Utility import panels
+from tests.pressing import control, press, use
 from utils import replies
 from utils.replies import NO, YES
 
 GUILD, CHANNEL, WEBHOOK, ROLE, MEMBER = 10, 20, 30, 40, 50
+OTHER, BOT = 21, 60
 UTC = datetime.timezone.utc
 
 
@@ -104,8 +109,6 @@ def test_commands_look_the_same():
         "get": "Get the birthday of a member",
         "remove": "Remove your saved birthday",
         "export": "Export the birthdays of this server's members (Admin only)",
-        "enable": "Enable birthday wishes in a channel",
-        "disable": "Disable birthday wishes in the server",
     }
     for name, description in commands.items():
         command = getattr(birthday.Birthday, f"birthday_{name}")
@@ -121,7 +124,7 @@ def test_commands_look_the_same():
     assert [choice.name for choice in options[0].choices] == birthday.months
     described = {
         option.name: option.description
-        for name in ("set", "get", "enable")
+        for name in ("set", "get")
         for option in getattr(birthday.Birthday, f"birthday_{name}").parameters
     }
     assert described == {
@@ -130,9 +133,6 @@ def test_commands_look_the_same():
         "timezone": "The timezone you live in (find yours at https://arilyn.cc)",
         "character": "Your favorite Genshin character, who will wish you a happy birthday",
         "user": "The member whose birthday to show (yourself if not provided)",
-        "channel": "The channel to send birthday wishes in",
-        "role": "The role to give members on their birthday",
-        "create_birthday_thread": "Whether to create a thread under each birthday wish",
     }
 
 
@@ -242,6 +242,38 @@ async def test_set_refuses_what_is_not_on_the_menus(
     await set_birthday(cog, found, month, day, **changes)
     assert refused(found) == f"{NO} {problem}"
     assert await saved(pool) == []
+
+
+@pytest.mark.parametrize(
+    "typed, name",
+    [
+        ("Asia/Tokyo", "Asia/Tokyo"),
+        ("asia/tokyo", "Asia/Tokyo"),
+        (" ASIA/TOKYO ", "Asia/Tokyo"),
+        ("america/los angeles", "America/Los_Angeles"),
+        ("europe/berlin", "Europe/Berlin"),
+        ("Mars", None),
+        ("UTC+8", None),
+        ("8", None),
+        ("utc", None),
+        ("", None),
+    ],
+)
+def test_a_timezone_is_read_in_any_case_and_saved_by_its_name(typed, name):
+    assert birthday.zone_name(typed) == name
+
+
+def test_every_timezone_on_the_menu_is_still_taken_as_it_is():
+    assert [birthday.zone_name(name) for name in birthday.timezones] == (
+        birthday.timezones
+    )
+
+
+async def test_set_saves_a_typed_timezone_by_its_name(cog, pool):
+    found = interaction()
+    await set_birthday(cog, found, timezone="asia/tokyo")
+    assert await saved(pool) == [(MEMBER, 3, 5, "Asia/Tokyo", "03-04 15:00", "Fischl")]
+    assert "**Asia/Tokyo**" in answer(found)[0].description
 
 
 async def test_set_takes_feb_29_and_the_last_days(cog, pool):
@@ -368,143 +400,745 @@ def member(names, user_id):
     return found
 
 
-async def enable(cog, found, thread=False):
-    channel = MagicMock(id=CHANNEL, mention="<#20>")
-    channel.create_webhook = AsyncMock(return_value=MagicMock(id=WEBHOOK))
-    role = MagicMock(id=ROLE, mention="<@&40>")
-    await birthday.Birthday.birthday_enable.callback(cog, found, channel, role, thread)
-    return channel
+# The settings panel
+
+
+class Role:
+    """A role of the server, placed below the bot's highest role unless told otherwise."""
+
+    def __init__(self, role_id, guild, position=1, managed=False, default=False):
+        self.id, self.guild, self.position = role_id, guild, position
+        self.managed, self.default = managed, default
+        self.mention = f"<@&{role_id}>"
+
+    def is_default(self):
+        return self.default
+
+    def __ge__(self, other):
+        return self.position >= other.position
+
+
+class Hall:
+    """A server with two channels and a few roles, in which the bot may do anything, and the webhooks in it."""
+
+    def __init__(self, pool):
+        self.guild = MagicMock(id=GUILD)
+        self.guild.name = "Teyvat"
+        me = self.guild.me
+        me.guild = self.guild
+        me.guild_permissions = discord.Permissions.all()
+        me.top_role = Role(1, self.guild, position=10)
+        self.channels = {one: self.channel(one) for one in (CHANNEL, OTHER)}
+        self.roles = {
+            ROLE: Role(ROLE, self.guild),
+            41: Role(41, self.guild),
+            42: Role(42, self.guild, position=10),
+            43: Role(43, self.guild, managed=True),
+            GUILD: Role(GUILD, self.guild, position=0, default=True),
+        }
+        self.guild.get_channel = self.guild.get_channel_or_thread = self.channels.get
+        self.guild.get_role = self.roles.get
+        self.webhooks, self.next_id = {}, WEBHOOK
+        self.bot = MagicMock(pool=pool)
+        self.bot.user.id = BOT
+        self.bot.fetch_webhook = AsyncMock(side_effect=self.fetch_webhook)
+
+    def channel(self, channel_id):
+        made = MagicMock(
+            spec=discord.TextChannel, id=channel_id, mention=f"<#{channel_id}>"
+        )
+        made.permissions_for.return_value = discord.Permissions.all()
+        made.create_webhook = AsyncMock(
+            side_effect=lambda **_: self.webhook(channel_id)
+        )
+        return made
+
+    def webhook(self, channel_id, user=BOT):
+        """Puts a webhook in a channel, as the bot's own unless told otherwise."""
+        made = MagicMock(id=self.next_id, channel_id=channel_id, guild_id=GUILD)
+        made.user = SimpleNamespace(id=user)
+        made.delete = AsyncMock(side_effect=lambda **_: self.webhooks.pop(made.id))
+        self.webhooks[made.id] = made
+        self.next_id += 1
+        return made
+
+    async def fetch_webhook(self, webhook_id):
+        if webhook_id not in self.webhooks:
+            raise missing()
+        return self.webhooks[webhook_id]
+
+    def press(self, user=MEMBER, webhooks=True):
+        """A press by a member of the server, who has Manage Webhooks unless told otherwise."""
+        it = press(user, guild=self.guild, client=self.bot)
+        it.permissions = discord.Permissions(manage_webhooks=webhooks)
+        return it
+
+    async def open(self, cog, user=MEMBER):
+        """Runs /birthday settings; gives the panel."""
+        it = self.press(user)
+        await birthday.Birthday.birthday_settings.callback(cog, it)
+        sent = it.followup.send.await_args.kwargs
+        assert sent["ephemeral"] is True
+        return sent["view"]
+
+    async def on(self, pool, thread=False):
+        """Turns wishes on as a server set up before the panel has them: a row and its webhook."""
+        webhook = self.webhook(CHANNEL)
+        await store.enable(pool, GUILD, CHANNEL, webhook.id, ROLE, thread)
+
+    async def pick(self, panel, placeholder, picked_id, **who):
+        """Picks a role or channel in one of the panel's selects; gives the press."""
+        it, select = self.press(**who), control(panel, placeholder)
+        select._values = [SimpleNamespace(id=picked_id)]
+        await use(panel, select, it)
+        return it
+
+    async def push(self, panel, label, **who):
+        """Presses one of the panel's buttons; gives the press."""
+        it = self.press(**who)
+        await use(panel, control(panel, label), it)
+        return it
+
+    async def turn_off(self, panel, answer="yes"):
+        """Presses Turn Off and answers its question; gives the question and the answering press."""
+        it = self.press()
+        task = asyncio.create_task(use(panel, control(panel, "Turn Off"), it))
+        while not it.followup.send.await_count:
+            await asyncio.sleep(0.01)
+        call = it.followup.send.await_args
+        assert call.kwargs["ephemeral"] is True
+        pressed = self.press()
+        await getattr(call.kwargs["view"], answer).callback(pressed)
+        await task
+        return call.args[0], pressed
+
+
+@pytest.fixture
+async def hall(pool):
+    """A server for the panel tests; the panels opened in it are ended afterwards."""
+    opened = []
+    original = panels.Panel.__init__
+
+    def remember(self, interaction):
+        original(self, interaction)
+        opened.append(self)
+
+    panels.Panel.__init__ = remember
+    yield Hall(pool)
+    panels.Panel.__init__ = original
+    for panel in opened:
+        panel.retire()
+
+
+def texts(panel):
+    """Gives the panel's texts from top to bottom."""
+    return [i.content for i in panel.walk_children() if isinstance(i, TextDisplay)]
+
+
+def labels(panel):
+    """Gives the labels of the panel's buttons and the placeholders of its selects, from top to bottom."""
+    return [
+        getattr(i, "label", None) or i.placeholder
+        for i in panel.walk_children()
+        if hasattr(i, "disabled")
+    ]
+
+
+def said(it):
+    """Gives the one refusal a press was answered with, which only the member may see."""
+    it.followup.send.assert_awaited_once()
+    call = it.followup.send.await_args
+    assert call.kwargs == {"ephemeral": True}
+    return call.args[0]
 
 
 async def places(pool):
     return [tuple(row)[1:] for row in await store.servers(pool)]
 
 
-async def test_enable_makes_a_webhook_and_replaces_the_old_settings(cog, pool):
-    found = interaction()
-    channel = await enable(cog, found)
-    channel.create_webhook.assert_awaited_once_with(
+HEAD = (
+    "## Birthday Wishes\nOn their birthday, members who used `/birthday set` get a "
+    "wish from a Genshin character in the wish channel, a DM and the birthday role "
+    "for the day."
+)
+NOT_SET = "Not set, pick one before turning wishes on."
+OFF = [
+    HEAD,
+    "**Status**\nTurned off",
+    f"**Wish Channel**\n{NOT_SET}",
+    f"**Birthday Role**\n{NOT_SET}",
+    "**Thread Under Each Wish**\nOff",
+]
+ON = [
+    HEAD,
+    "**Status**\nTurned on",
+    "**Wish Channel**\n<#20>",
+    "**Birthday Role**\n<@&40>",
+    "**Thread Under Each Wish**\nOff",
+]
+
+
+def test_the_settings_command_replaces_enable_and_disable():
+    command = birthday.Birthday.birthday_settings
+    assert (command.name, command.description) == (
+        "settings",
+        "Set up and manage birthday wishes in this server",
+    )
+    assert command.parameters == [] and command.on_error is not None
+    names = {one.name for one in birthday.Birthday.__cog_app_commands__}
+    assert names == {"sync", "set", "get", "remove", "export", "settings"}
+
+
+@pytest.mark.parametrize("lacking", ["manage_guild", "manage_channels"])
+async def test_settings_needs_manage_server_and_manage_channels(lacking):
+    allowed = {"manage_guild": True, "manage_channels": True, lacking: False}
+    found = MagicMock(permissions=discord.Permissions(**allowed))
+    (check,) = birthday.Birthday.birthday_settings.checks
+    with pytest.raises(discord.app_commands.MissingPermissions) as refusal:
+        check(found)
+    assert refusal.value.missing_permissions == [lacking]
+    found.permissions = discord.Permissions(manage_guild=True, manage_channels=True)
+    assert check(found)
+
+
+async def test_a_server_without_wishes_opens_turned_off_with_nothing_picked(cog, hall):
+    panel = await hall.open(cog)
+    assert texts(panel) == OFF
+    assert labels(panel) == [
+        "Turn On",
+        "Select a channel",
+        "Select a role",
+        "Open Threads",
+    ]
+    channel, role = control(panel, "Select a channel"), control(panel, "Select a role")
+    assert (channel.min_values, channel.max_values, channel.default_values) == (
+        1,
+        1,
+        [],
+    )
+    assert (role.min_values, role.max_values, role.default_values) == (1, 1, [])
+    assert channel.channel_types == [discord.ChannelType.text]
+
+
+async def test_turn_on_asks_for_a_channel_and_a_role_first(cog, hall, pool):
+    panel = await hall.open(cog)
+    refusal = (
+        f"{NO} Pick a wish channel and a birthday role first, then press **Turn On**."
+    )
+    assert said(await hall.push(panel, "Turn On")) == refusal
+    await hall.pick(panel, "Select a channel", CHANNEL)
+    assert said(await hall.push(panel, "Turn On")) == refusal
+    assert await places(pool) == [] and hall.webhooks == {}
+    assert texts(panel)[2:4] == [
+        "**Wish Channel**\n<#20>",
+        f"**Birthday Role**\n{NOT_SET}",
+    ]
+
+
+async def test_picking_a_channel_and_a_role_then_turn_on_saves_them(cog, hall, pool):
+    panel = await hall.open(cog)
+    it = await hall.pick(panel, "Select a channel", CHANNEL)
+    it.followup.send.assert_not_awaited()
+    await hall.pick(panel, "Select a role", ROLE)
+    assert await places(pool) == []
+    assert texts(panel) == OFF[:2] + ON[2:]
+    assert [one.id for one in control(panel, "Select a channel").default_values] == [
+        CHANNEL
+    ]
+    assert [one.id for one in control(panel, "Select a role").default_values] == [ROLE]
+
+    it = await hall.push(panel, "Turn On")
+    it.followup.send.assert_not_awaited()
+    hall.channels[CHANNEL].create_webhook.assert_awaited_once_with(
         name="Birthday Wishes", reason=f"Created by user ID: {MEMBER}"
     )
     assert await places(pool) == [(GUILD, CHANNEL, WEBHOOK, ROLE, False)]
-    embed, private = answer(found)
-    assert (embed.title, embed.colour.value, private) == (
-        "Birthday Wishes Enabled",
-        0x00FF00,
-        False,
-    )
-    assert embed.description == (
-        f"{YES} Members who set their birthday with `/birthday set` get a wish in "
-        "<#20> and <@&40> for the day.\n\n-# Next, make sure <@&40> is below my "
-        "highest role, or I can't give it."
-    )
-    assert embed.timestamp is not None
+    assert texts(panel) == ON
+    assert labels(panel) == [
+        "Turn Off",
+        "Select a channel",
+        "Select a role",
+        "Open Threads",
+    ]
 
-    found = interaction()
-    await enable(cog, found, thread=True)
+
+async def test_a_thread_choice_made_while_off_is_saved_by_turn_on(cog, hall, pool):
+    panel = await hall.open(cog)
+    await hall.push(panel, "Open Threads")
+    assert texts(panel)[4] == "**Thread Under Each Wish**\nOn"
+    await hall.push(panel, "Stop Threads")
+    await hall.push(panel, "Open Threads")
+    await hall.pick(panel, "Select a channel", CHANNEL)
+    await hall.pick(panel, "Select a role", ROLE)
+    await hall.push(panel, "Turn On")
     assert await places(pool) == [(GUILD, CHANNEL, WEBHOOK, ROLE, True)]
-    assert (
-        "for the day, with a thread under each wish.\n" in answer(found)[0].description
-    )
 
 
-async def test_enable_refuses_the_everyone_role(cog, pool):
-    found = interaction()
-    await birthday.Birthday.birthday_enable.callback(
-        cog, found, MagicMock(), found.guild.default_role
-    )
-    assert refused(found) == (
-        f"{NO} The everyone role can't be the birthday role. Pick a different role."
-    )
+async def test_what_was_picked_before_is_not_kept_for_the_next_turn_on(cog, hall, pool):
+    panel = await hall.open(cog)
+    await hall.pick(panel, "Select a channel", CHANNEL)
+    await hall.pick(panel, "Select a role", ROLE)
+    await hall.push(panel, "Turn On")
+    await hall.turn_off(panel)
+    assert texts(panel) == OFF
+    assert said(await hall.push(panel, "Turn On")).startswith(f"{NO} Pick a wish")
     assert await places(pool) == []
 
 
-async def test_a_failed_webhook_is_explained_and_keeps_the_old_settings(cog, pool):
-    await enable(cog, interaction())
-    channel = MagicMock(mention="<#21>")
-    error = discord.Forbidden(MagicMock(status=403), "Missing Permissions")
-    channel.create_webhook = AsyncMock(side_effect=error)
-    found = interaction()
-    await birthday.Birthday.birthday_enable.callback(
-        cog, found, channel, MagicMock(id=ROLE)
+async def test_turn_on_refuses_a_member_without_manage_webhooks(cog, hall, pool):
+    panel = await hall.open(cog)
+    await hall.pick(panel, "Select a channel", CHANNEL)
+    await hall.pick(panel, "Select a role", ROLE)
+    it = await hall.push(panel, "Turn On", webhooks=False)
+    assert said(it) == (
+        f"{NO} You need the **Manage Webhooks** permission to change these settings."
     )
-    assert refused(found) == (
+    assert await places(pool) == [] and hall.webhooks == {}
+    assert texts(panel) == OFF[:2] + ON[2:]
+
+
+async def test_turn_on_checks_again_what_was_picked_a_while_ago(cog, hall, pool):
+    panel = await hall.open(cog)
+    await hall.pick(panel, "Select a channel", CHANNEL)
+    await hall.pick(panel, "Select a role", ROLE)
+    hall.roles[ROLE].position = 10
+    assert said(await hall.push(panel, "Turn On")) == (
+        f"{NO} I can't give or remove <@&40> because it is not below my highest role."
+        " Move my role above it in the server's role list."
+    )
+    hall.roles[ROLE].position = 1
+    hall.channels[CHANNEL].permissions_for.return_value = discord.Permissions(
+        view_channel=True
+    )
+    assert said(await hall.push(panel, "Turn On")) == (
+        f"{NO} I can't use <#20>. I need the **Manage Webhooks** permission there."
+    )
+    del hall.channels[CHANNEL]
+    assert said(await hall.push(panel, "Turn On")).startswith(f"{NO} Pick a wish")
+    assert await places(pool) == [] and hall.webhooks == {}
+
+
+@pytest.mark.parametrize("thread", [False, True])
+async def test_a_server_set_up_before_the_panel_opens_with_its_values(
+    cog, hall, pool, thread
+):
+    await hall.on(pool, thread)
+    panel = await hall.open(cog)
+    assert texts(panel) == ON[:4] + [
+        f"**Thread Under Each Wish**\n{'On' if thread else 'Off'}"
+    ]
+    assert labels(panel) == [
+        "Turn Off",
+        "Select a channel",
+        "Select a role",
+        "Stop Threads" if thread else "Open Threads",
+    ]
+    assert [one.id for one in control(panel, "Select a channel").default_values] == [
+        CHANNEL
+    ]
+    assert [one.id for one in control(panel, "Select a role").default_values] == [ROLE]
+    assert await places(pool) == [(GUILD, CHANNEL, WEBHOOK, ROLE, thread)]
+    assert list(hall.webhooks) == [WEBHOOK]
+
+
+async def test_a_deleted_channel_or_role_and_a_role_too_high_are_pointed_out(
+    cog, hall, pool
+):
+    await hall.on(pool)
+    hall.roles[ROLE].position = 10
+    panel = await hall.open(cog)
+    assert texts(panel)[3] == (
+        f"**Birthday Role**\n<@&40>\n{NO} I can't give or remove <@&40> because it "
+        "is not below my highest role. Move my role above it in the server's role "
+        "list."
+    )
+    del hall.roles[ROLE], hall.channels[CHANNEL], hall.webhooks[WEBHOOK]
+    await panel.refresh()
+    assert texts(panel)[2:4] == [
+        f"**Wish Channel**\n{NO} I couldn't find that channel. Pick another one.",
+        f"**Birthday Role**\n{NO} I couldn't find that role. Pick another one.",
+    ]
+    assert control(panel, "Select a channel").default_values == []
+    assert control(panel, "Select a role").default_values == []
+    assert "Repair Webhook" not in labels(panel)
+
+    await hall.pick(panel, "Select a channel", OTHER)
+    await hall.pick(panel, "Select a role", 41)
+    assert await places(pool) == [(GUILD, OTHER, WEBHOOK + 1, 41, False)]
+    assert texts(panel)[2:4] == ["**Wish Channel**\n<#21>", "**Birthday Role**\n<@&41>"]
+
+
+async def test_a_channel_i_lost_my_permissions_in_is_pointed_out(cog, hall, pool):
+    await hall.on(pool, thread=True)
+    hall.channels[CHANNEL].permissions_for.return_value = discord.Permissions(
+        view_channel=True, manage_webhooks=True
+    )
+    panel = await hall.open(cog)
+    assert texts(panel)[2] == (
+        f"**Wish Channel**\n<#20>\n{NO} I can't use <#20>. I need the **Create "
+        "Public Threads** permission there."
+    )
+
+
+async def test_picking_another_channel_moves_the_webhook(cog, hall, pool):
+    await hall.on(pool, thread=True)
+    before = await store.server(pool, GUILD)
+    panel = await hall.open(cog)
+    it = await hall.pick(panel, "Select a channel", OTHER)
+    it.followup.send.assert_not_awaited()
+    hall.channels[OTHER].create_webhook.assert_awaited_once_with(
+        name="Birthday Wishes", reason=f"Created by user ID: {MEMBER}"
+    )
+    assert await places(pool) == [(GUILD, OTHER, WEBHOOK + 1, ROLE, True)]
+    assert (await store.server(pool, GUILD))["id"] == before["id"]
+    assert list(hall.webhooks) == [WEBHOOK + 1]
+    assert texts(panel)[2] == "**Wish Channel**\n<#21>"
+
+
+async def test_picking_the_same_channel_makes_no_second_webhook(cog, hall, pool):
+    await hall.on(pool)
+    panel = await hall.open(cog)
+    await hall.pick(panel, "Select a channel", CHANNEL)
+    hall.channels[CHANNEL].create_webhook.assert_not_awaited()
+    assert await places(pool) == [(GUILD, CHANNEL, WEBHOOK, ROLE, False)]
+    assert list(hall.webhooks) == [WEBHOOK]
+
+
+async def test_a_webhook_someone_else_made_is_not_deleted(cog, hall, pool):
+    theirs = hall.webhook(CHANNEL, user=999)
+    await store.enable(pool, GUILD, CHANNEL, theirs.id, ROLE, False)
+    panel = await hall.open(cog)
+    await hall.pick(panel, "Select a channel", OTHER)
+    await hall.turn_off(panel)
+    theirs.delete.assert_not_awaited()
+    assert list(hall.webhooks) == [WEBHOOK]
+
+
+@pytest.mark.parametrize(
+    "allowed, thread, needed",
+    [
+        ({"manage_webhooks": True}, False, "View Channel"),
+        ({"view_channel": True, "send_messages": True}, False, "Manage Webhooks"),
+        (
+            {"view_channel": True, "manage_webhooks": True},
+            True,
+            "Create Public Threads",
+        ),
+        ({}, True, "View Channel, Manage Webhooks, Create Public Threads"),
+    ],
+)
+async def test_a_channel_i_cannot_post_wishes_in_is_refused(
+    cog, hall, pool, allowed, thread, needed
+):
+    await hall.on(pool, thread)
+    hall.channels[OTHER].permissions_for.return_value = discord.Permissions(**allowed)
+    panel = await hall.open(cog)
+    it = await hall.pick(panel, "Select a channel", OTHER)
+    assert (
+        said(it) == f"{NO} I can't use <#21>. I need the **{needed}** permission there."
+    )
+    hall.channels[OTHER].create_webhook.assert_not_awaited()
+    assert await places(pool) == [(GUILD, CHANNEL, WEBHOOK, ROLE, thread)]
+    assert texts(panel)[2] == "**Wish Channel**\n<#20>"
+
+
+async def test_a_channel_needs_no_thread_permission_while_threads_are_off(
+    cog, hall, pool
+):
+    await hall.on(pool)
+    hall.channels[OTHER].permissions_for.return_value = discord.Permissions(
+        view_channel=True, manage_webhooks=True
+    )
+    panel = await hall.open(cog)
+    await hall.pick(panel, "Select a channel", OTHER)
+    assert await places(pool) == [(GUILD, OTHER, WEBHOOK + 1, ROLE, False)]
+    assert said(await hall.push(panel, "Open Threads")) == (
+        f"{NO} I can't use <#21>. I need the **Create Public Threads** permission "
+        "there."
+    )
+    assert await places(pool) == [(GUILD, OTHER, WEBHOOK + 1, ROLE, False)]
+
+
+async def test_a_member_without_manage_webhooks_can_only_turn_wishes_off(
+    cog, hall, pool
+):
+    await hall.on(pool)
+    panel = await hall.open(cog)
+    it = await hall.pick(panel, "Select a channel", OTHER, webhooks=False)
+    assert said(it) == (
+        f"{NO} You need the **Manage Webhooks** permission to change these settings."
+    )
+    hall.channels[OTHER].create_webhook.assert_not_awaited()
+    assert await places(pool) == [(GUILD, CHANNEL, WEBHOOK, ROLE, False)]
+    for it in (
+        await hall.pick(panel, "Select a role", 41, webhooks=False),
+        await hall.push(panel, "Open Threads", webhooks=False),
+    ):
+        assert said(it).startswith(f"{NO} You need the **Manage Webhooks**")
+    assert await places(pool) == [(GUILD, CHANNEL, WEBHOOK, ROLE, False)]
+    await hall.turn_off(panel)
+    assert await places(pool) == []
+
+
+async def test_a_webhook_that_cannot_be_made_is_explained_and_keeps_the_settings(
+    cog, hall, pool, caplog
+):
+    await hall.on(pool)
+    error = discord.Forbidden(MagicMock(status=403), "Missing Permissions")
+    hall.channels[OTHER].create_webhook.side_effect = error
+    panel = await hall.open(cog)
+    it = await hall.pick(panel, "Select a channel", OTHER)
+    assert said(it) == (
         f"{NO} I couldn't create a webhook in <#21>. Check that I have the **Manage "
         "Webhooks** permission there and that the channel has room for one more "
         "webhook."
     )
+    assert "could not create a webhook" in caplog.text
+    assert await places(pool) == [(GUILD, CHANNEL, WEBHOOK, ROLE, False)]
+    assert list(hall.webhooks) == [WEBHOOK]
+    assert texts(panel) == ON
+
+
+async def test_any_other_failure_gets_the_apology_and_keeps_the_settings(
+    cog, hall, pool
+):
+    await hall.on(pool)
+    hall.channels[OTHER].create_webhook.side_effect = RuntimeError("no")
+    panel = await hall.open(cog)
+    it = await hall.pick(panel, "Select a channel", OTHER)
+    assert said(it) == replies.WENT_WRONG
     assert await places(pool) == [(GUILD, CHANNEL, WEBHOOK, ROLE, False)]
 
 
-async def test_any_other_enable_failure_keeps_the_old_settings(cog, pool):
-    await enable(cog, interaction())
-    channel = MagicMock()
-    channel.create_webhook = AsyncMock(side_effect=RuntimeError("no"))
-    with pytest.raises(RuntimeError):
-        await birthday.Birthday.birthday_enable.callback(
-            cog, interaction(), channel, MagicMock(id=ROLE)
-        )
-    assert await places(pool) == [(GUILD, CHANNEL, WEBHOOK, ROLE, False)]
+async def test_picking_another_role_saves_it(cog, hall, pool):
+    await hall.on(pool, thread=True)
+    panel = await hall.open(cog)
+    it = await hall.pick(panel, "Select a role", 41)
+    it.followup.send.assert_not_awaited()
+    assert await places(pool) == [(GUILD, CHANNEL, WEBHOOK, 41, True)]
+    assert texts(panel)[3] == "**Birthday Role**\n<@&41>"
+    assert list(hall.webhooks) == [WEBHOOK]
 
 
-DISABLE = birthday.Birthday.birthday_disable
-NOT_SET_UP = (
-    f"{NO} Birthday wishes aren't set up in this server yet. An admin can turn them "
-    "on with `/birthday enable`."
+@pytest.mark.parametrize(
+    "role, refusal",
+    [
+        (GUILD, "@everyone can't be given as a role. Pick another role."),
+        (
+            42,
+            "I can't give or remove <@&42> because it is not below my highest role. "
+            "Move my role above it in the server's role list.",
+        ),
+        (
+            43,
+            "<@&43> is managed by Discord or by another app, so I can't give it to "
+            "members. Pick another role.",
+        ),
+        (44, "I couldn't find that role. Pick another one."),
+    ],
 )
+@pytest.mark.parametrize("on", [True, False])
+async def test_a_role_i_cannot_give_is_refused(cog, hall, pool, role, refusal, on):
+    if on:
+        await hall.on(pool)
+    panel = await hall.open(cog)
+    assert said(await hall.pick(panel, "Select a role", role)) == f"{NO} {refusal}"
+    assert await places(pool) == (
+        [(GUILD, CHANNEL, WEBHOOK, ROLE, False)] if on else []
+    )
+    assert texts(panel)[3] == (ON if on else OFF)[3]
 
 
-async def test_disable_asks_first_and_turns_off_on_confirm(cog, pool):
-    await enable(cog, interaction())
+async def test_a_role_is_refused_without_manage_roles(cog, hall, pool):
+    await hall.on(pool)
+    hall.guild.me.guild_permissions = discord.Permissions(manage_webhooks=True)
+    panel = await hall.open(cog)
+    assert said(await hall.pick(panel, "Select a role", 41)) == (
+        f"{NO} I need the **Manage Roles** permission to give <@&41>."
+    )
+    assert await places(pool) == [(GUILD, CHANNEL, WEBHOOK, ROLE, False)]
+
+
+async def test_threads_switch_on_and_off(cog, hall, pool):
+    await hall.on(pool)
+    panel = await hall.open(cog)
+    it = await hall.push(panel, "Open Threads")
+    it.followup.send.assert_not_awaited()
+    assert await places(pool) == [(GUILD, CHANNEL, WEBHOOK, ROLE, True)]
+    assert texts(panel)[4] == "**Thread Under Each Wish**\nOn"
+    await hall.push(panel, "Stop Threads")
+    assert await places(pool) == [(GUILD, CHANNEL, WEBHOOK, ROLE, False)]
+    assert texts(panel) == ON
+
+
+async def test_threads_can_be_stopped_where_i_cannot_open_them(cog, hall, pool):
+    await hall.on(pool, thread=True)
+    hall.channels[CHANNEL].permissions_for.return_value = discord.Permissions.none()
+    panel = await hall.open(cog)
+    await hall.push(panel, "Stop Threads")
+    assert await places(pool) == [(GUILD, CHANNEL, WEBHOOK, ROLE, False)]
+
+
+async def test_a_deleted_webhook_is_pointed_out_and_repaired(cog, hall, pool):
+    await hall.on(pool)
+    del hall.webhooks[WEBHOOK]
+    panel = await hall.open(cog)
+    assert texts(panel) == ON[:3] + [
+        f"**Webhook**\n{NO} The webhook I post the wishes with was deleted, so no "
+        "wishes are sent. Press **Repair Webhook** and I'll make a new one.",
+        *ON[3:],
+    ]
+    it = await hall.push(panel, "Repair Webhook", webhooks=False)
+    assert said(it).startswith(f"{NO} You need the **Manage Webhooks** permission")
+    assert await places(pool) == [(GUILD, CHANNEL, WEBHOOK, ROLE, False)]
+
+    it = await hall.push(panel, "Repair Webhook")
+    it.followup.send.assert_not_awaited()
+    assert await places(pool) == [(GUILD, CHANNEL, WEBHOOK + 1, ROLE, False)]
+    assert list(hall.webhooks) == [WEBHOOK + 1]
+    assert texts(panel) == ON
+
+
+async def test_a_webhook_i_cannot_look_up_is_not_called_deleted(cog, hall, pool):
+    await hall.on(pool)
+    error = discord.Forbidden(MagicMock(status=403), "Missing Permissions")
+    hall.bot.fetch_webhook.side_effect = error
+    panel = await hall.open(cog)
+    assert texts(panel) == ON
+
+
+async def test_turn_off_asks_first_and_deletes_the_settings_and_the_webhook(
+    cog, hall, pool
+):
+    await hall.on(pool)
     await set_birthday(cog, interaction())
-    question, view, pressed = await asked(DISABLE, cog, interaction())
+    panel = await hall.open(cog)
+    question, pressed = await hall.turn_off(panel)
     assert question == (
         "⚠️ Turn off birthday wishes in this server? This deletes the saved wish "
-        "channel (<#20>), birthday role (<@&40>) and thread choice. Members' "
-        "birthdays are kept."
+        "channel (<#20>), birthday role (<@&40>) and thread choice, and the webhook "
+        "I post the wishes with. Members' birthdays are kept, and a member who has "
+        "the role today keeps it."
     )
-    assert (view.yes.label, view.yes.style) == ("Turn Off", discord.ButtonStyle.danger)
-    assert edited(pressed) == (
-        f"{YES} Birthday wishes are turned off. You can turn them on again with "
-        "`/birthday enable`."
+    pressed.edit_original_response.assert_awaited_once_with(
+        content=f"{YES} Birthday Wishes turned off.", view=None
     )
-    assert await places(pool) == []
+    assert await places(pool) == [] and hall.webhooks == {}
     assert len(await saved(pool)) == 1
+    assert texts(panel) == OFF
 
 
-@pytest.mark.parametrize("press", ["no", None])
-async def test_disable_keeps_the_settings_when_cancelled_or_left(cog, pool, press):
-    await enable(cog, interaction())
-    found = interaction()
-    _, _, pressed = await asked(DISABLE, cog, found, press)
-    said = edited(pressed) if press else found.edit_original_response.await_args
-    assert "nothing was changed" in str(said)
+async def test_turn_off_keeps_everything_when_cancelled(cog, hall, pool):
+    await hall.on(pool)
+    panel = await hall.open(cog)
+    _, pressed = await hall.turn_off(panel, "no")
+    pressed.response.edit_message.assert_awaited_once_with(
+        content=replies.CANCELLED, view=None
+    )
     assert await places(pool) == [(GUILD, CHANNEL, WEBHOOK, ROLE, False)]
+    assert list(hall.webhooks) == [WEBHOOK]
+    assert texts(panel) == ON
 
 
-async def test_disable_when_wishes_are_off_says_so_and_asks_nothing(cog):
-    found = interaction()
-    await DISABLE.callback(cog, found)
-    assert refused(found) == NOT_SET_UP
+async def test_another_members_press_changes_nothing(cog, hall, pool):
+    await hall.on(pool)
+    panel = await hall.open(cog)
+    for it in (
+        await hall.pick(panel, "Select a role", 41, user=7),
+        await hall.pick(panel, "Select a channel", OTHER, user=7),
+        await hall.push(panel, "Open Threads", user=7),
+        await hall.push(panel, "Turn Off", user=7),
+    ):
+        it.response.send_message.assert_awaited_once_with(
+            replies.NOT_YOURS, ephemeral=True
+        )
+    assert await places(pool) == [(GUILD, CHANNEL, WEBHOOK, ROLE, False)]
+    assert list(hall.webhooks) == [WEBHOOK]
 
 
-async def test_disable_says_so_when_it_was_turned_off_while_asking(cog, pool):
-    await enable(cog, interaction())
-    found = interaction()
-    task = asyncio.create_task(DISABLE.callback(cog, found))
-    while not found.response.send_message.await_count:
-        await asyncio.sleep(0.01)
+async def test_changes_after_wishes_were_turned_off_elsewhere_save_nothing(
+    cog, hall, pool
+):
+    await hall.on(pool)
+    panel = await hall.open(cog)
     await store.disable(pool, GUILD)
-    pressed = interaction()
-    await found.response.send_message.await_args.kwargs["view"].yes.callback(pressed)
-    await task
-    assert edited(pressed) == NOT_SET_UP
+    await hall.pick(panel, "Select a role", 41)
+    assert await places(pool) == []
+    assert texts(panel) == OFF[:3] + ["**Birthday Role**\n<@&41>", OFF[4]]
+    await hall.push(panel, "Open Threads")
+    await hall.pick(panel, "Select a channel", OTHER)
+    assert await places(pool) == [] and list(hall.webhooks) == [WEBHOOK]
+
+
+async def test_turn_on_does_nothing_when_wishes_were_turned_on_elsewhere(
+    cog, hall, pool
+):
+    panel = await hall.open(cog)
+    await hall.on(pool)
+    it = await hall.push(panel, "Turn On")
+    it.followup.send.assert_not_awaited()
+    assert await places(pool) == [(GUILD, CHANNEL, WEBHOOK, ROLE, False)]
+    assert texts(panel) == ON
+
+
+async def test_the_panel_fits_with_every_note_at_once(cog, hall, pool):
+    await hall.on(pool, thread=True)
+    del hall.webhooks[WEBHOOK]
+    hall.roles[ROLE].position = 10
+    hall.channels[CHANNEL].permissions_for.return_value = discord.Permissions.none()
+    panel = await hall.open(cog)
+    assert len(texts(panel)) == 6
+    assert len(list(panel.walk_children())) == 18
+
+
+async def test_change_saves_only_the_named_columns_of_a_server_with_wishes_on(pool):
+    await store.create(pool)
+    assert not await store.change(pool, GUILD, role_id=41)
+    await store.enable(pool, GUILD, CHANNEL, WEBHOOK, ROLE, False)
+    await store.enable(pool, 11, CHANNEL, WEBHOOK, ROLE, False)
+    assert await store.change(pool, GUILD, webhook_id=31, channel_id=21)
+    assert await store.change(pool, GUILD, create_thread=True)
+    assert await places(pool) == [
+        (GUILD, 21, 31, ROLE, True),
+        (11, CHANNEL, WEBHOOK, ROLE, False),
+    ]
+    with pytest.raises(AssertionError):
+        await store.change(pool, GUILD, id=5)
+    with pytest.raises(AssertionError):
+        await store.change(pool, GUILD)
+
+
+async def test_the_wishes_follow_what_the_panel_saved(cog, hall, pool, no_loops):
+    panel = await hall.open(cog)
+    await hall.pick(panel, "Select a channel", CHANNEL)
+    await hall.pick(panel, "Select a role", ROLE)
+    await hall.push(panel, "Open Threads")
+    await hall.push(panel, "Turn On")
+    await born(pool)
+    wishes = birthdayEvent.BirthdayCog(MagicMock(pool=pool))
+    server = Server(wishes.bot)
+    await wishes.check(at(3, 4))
+    server.webhook.send.assert_awaited_once()
+    server.message.create_thread.assert_awaited_once()
+    server.member.add_roles.assert_awaited_once_with(server.role)
+
+    await hall.pick(panel, "Select a role", 41)
+    await hall.push(panel, "Stop Threads")
+    server = Server(wishes.bot)
+    await wishes.check(at(3, 4))
+    server.message.create_thread.assert_not_awaited()
+    server.member.add_roles.assert_not_awaited()
+
+    await hall.turn_off(panel)
+    server = Server(wishes.bot)
+    await wishes.check(at(3, 4))
+    server.guild.fetch_member.assert_not_awaited()
 
 
 async def test_confirm_buttons_turn_other_members_away(cog, pool):
-    await enable(cog, interaction())
+    await set_birthday(cog, interaction())
     found, other = interaction(), interaction(7)
-    task = asyncio.create_task(DISABLE.callback(cog, found))
+    task = asyncio.create_task(REMOVE.callback(cog, found))
     while not found.response.send_message.await_count:
         await asyncio.sleep(0.01)
     view = found.response.send_message.await_args.kwargs["view"]
@@ -512,7 +1146,7 @@ async def test_confirm_buttons_turn_other_members_away(cog, pool):
     assert refused(other) == replies.NOT_YOURS
     view.stop()
     await task
-    assert await places(pool) == [(GUILD, CHANNEL, WEBHOOK, ROLE, False)]
+    assert len(await saved(pool)) == 1
 
 
 async def test_errors_never_show_the_error_text(cog, caplog):

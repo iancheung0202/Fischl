@@ -28,6 +28,8 @@ TABLES = (
         create_thread BOOLEAN NOT NULL
     )""",
 )
+# The columns of birthday_servers that the settings panel changes.
+SETTINGS = ("channel_id", "webhook_id", "role_id", "create_thread")
 
 
 async def create(pool):
@@ -105,6 +107,18 @@ async def enable(pool, server_id, channel_id, webhook_id, role_id, create_thread
             role_id,
             create_thread,
         )
+
+
+async def change(pool, server_id, **columns):
+    """Changes the channel, webhook, role or thread choice of a server that has wishes on; False if they are off."""
+    names = [name for name in SETTINGS if name in columns]
+    assert names and len(names) == len(columns), columns
+    places = ", ".join(f"{name} = ${at}" for at, name in enumerate(names, 2))
+    return await pool.execute(
+        f"UPDATE birthday_servers SET {places} WHERE server_id = $1",
+        server_id,
+        *(columns[name] for name in names),
+    ) != ("UPDATE 0")
 
 
 async def disable(pool, server_id):

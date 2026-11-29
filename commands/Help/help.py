@@ -168,7 +168,7 @@ def categories():
         (
             "Birthday Wishes",
             "🎂",
-            f"Wishes members a happy birthday with a message from a character. Start with {SlashCommand('birthday enable')}.",
+            f"Wishes members a happy birthday with a message from a character. Start with {SlashCommand('birthday settings')}.",
             named("birthday"),
             full,
         ),
