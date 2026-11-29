@@ -560,9 +560,9 @@ def test_the_only_command_is_settings_for_managers():
     assert command.description == "Set up and manage vanity roles in this server"
     assert cog.__cog_app_commands_group__.guild_only
     allowed = MagicMock()
-    allowed.permissions = discord.Permissions(manage_guild=True, manage_roles=True)
+    allowed.permissions = discord.Permissions(manage_roles=True)
     assert all(check(allowed) for check in command.checks)
-    for one in ("manage_guild", "manage_roles"):
+    for one in ("manage_guild", "manage_messages"):
         denied = MagicMock()
         denied.permissions = discord.Permissions(**{one: True})
         with pytest.raises(discord.app_commands.MissingPermissions):

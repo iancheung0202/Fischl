@@ -896,7 +896,7 @@ async def test_permission_errors_name_the_permission(env):
     assert said(found) == f"{NO} I need the **Manage Messages** permission to do this."
 
 
-def test_settings_is_the_only_command_and_needs_manage_server():
+def test_settings_is_the_only_command_and_needs_manage_messages():
     group = stickyCommand.Sticky(MagicMock()).__cog_app_commands_group__
     assert group.name == "sticky" and group.guild_only
     shown = {
@@ -907,7 +907,7 @@ def test_settings_is_the_only_command_and_needs_manage_server():
     }
     settings = group.commands[0]
     member, bot = MagicMock(), MagicMock()
-    member.permissions = discord.Permissions(manage_messages=True)
+    member.permissions = discord.Permissions(manage_guild=True)
     bot.app_permissions = discord.Permissions(manage_messages=True)
     needed = []
     for check in settings.checks:
@@ -919,7 +919,7 @@ def test_settings_is_the_only_command_and_needs_manage_server():
             )
         except discord.app_commands.CheckFailure as error:
             needed.append((type(error).__name__, error.missing_permissions))
-    assert needed == [("MissingPermissions", ["manage_guild"])]
+    assert needed == [("MissingPermissions", ["manage_messages"])]
 
 
 @pytest.mark.parametrize("order", [("Command", "Event"), ("Event", "Command")])

@@ -410,7 +410,7 @@ class VanityCommands(commands.GroupCog, name="vanity"):
     @app_commands.command(
         name="settings", description="Set up and manage vanity roles in this server"
     )
-    @app_commands.checks.has_permissions(manage_guild=True, manage_roles=True)
+    @app_commands.checks.has_permissions(manage_roles=True)
     async def settings(self, interaction: discord.Interaction) -> None:
         """Opens the settings panel."""
         await VanityPanel.open(interaction)

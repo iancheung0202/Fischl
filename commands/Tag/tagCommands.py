@@ -290,7 +290,7 @@ class TagCommands(commands.GroupCog, name="tag"):
         name="settings",
         description="Set up and manage roles for members who wear your server tag",
     )
-    @app_commands.checks.has_permissions(manage_guild=True, manage_roles=True)
+    @app_commands.checks.has_permissions(manage_roles=True)
     async def settings(self, interaction: discord.Interaction) -> None:
         """Opens the settings panel."""
         await TagPanel.open(interaction)

@@ -502,18 +502,18 @@ async def turn_off(env, panel, monkeypatch, answer=True):
     return reply, panels.confirm.await_args.args[1:]
 
 
-def test_the_only_command_is_settings_for_manage_server_and_manage_roles():
+def test_the_only_command_is_settings_for_manage_roles():
     group = tagCommands.TagCommands(MagicMock()).app_command
     assert [command.name for command in group.commands] == ["settings"]
     assert group.name == "tag" and group.guild_only
     (check,) = tagCommands.TagCommands.settings.checks
     allowed = MagicMock()
-    allowed.permissions = discord.Permissions(manage_guild=True, manage_roles=True)
+    allowed.permissions = discord.Permissions(manage_roles=True)
     assert check(allowed) is True
-    for lacking in ("manage_guild", "manage_roles"):
+    for lacking in ("manage_roles",):
         refused = MagicMock()
         refused.permissions = discord.Permissions(
-            **{"manage_guild": True, "manage_roles": True, lacking: False}
+            **{"manage_guild": True, lacking: False}
         )
         with pytest.raises(discord.app_commands.MissingPermissions) as error:
             check(refused)

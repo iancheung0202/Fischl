@@ -246,7 +246,7 @@ class Sticky(commands.GroupCog, name="sticky"):
         name="settings", description="Set up and manage sticky messages in this server"
     )
     @app_commands.checks.bot_has_permissions(manage_messages=True)
-    @app_commands.checks.has_permissions(manage_guild=True)
+    @app_commands.checks.has_permissions(manage_messages=True)
     async def settings(self, interaction: discord.Interaction) -> None:
         """Opens the settings panel."""
         await StickyPanel.open(interaction)
