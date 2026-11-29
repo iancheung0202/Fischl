@@ -16,6 +16,7 @@ BLURPLE = "#5865F2"
 NO_ICON = "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcTEkPA5_-j6SudIbSZh-ExIs1eSeuCYIIRthjHfg0P2dbwUH2E&s"
 # The most embeds Discord takes in one message.
 EMBEDS_PER_MESSAGE, FIELDS_PER_EMBED, FIELD_LIMIT, EMBED_LIMIT = 10, 25, 1024, 6000
+TITLE_LIMIT = 256
 BAD_INVITE = f"{NO} That invite link isn't valid. Check it and try again."
 INVITE_UNCHECKED = (
     f"{NO} I couldn't check that invite link. Please try again in a moment."
@@ -111,13 +112,17 @@ def link(partner, group):
 
 
 def letter(partner):
-    """Gives the capital first character a partner is filed under."""
-    return partner["name"][0].upper()[:1]
+    """Gives the first character a partner is sorted by."""
+    return partner["name"].lower()[:1]
 
 
 def shelf(first):
-    """Gives the field label for a first character: itself from A to Z, # before and Z after."""
-    return "#" if first < "A" else min(first, "Z")
+    """Gives the field label for a first character, in the order partners are sorted: # for digits and signs, A for the signs just before a, the letter from a to z, Z after."""
+    if first < "[":
+        return "#"
+    if first < "a":
+        return "A"
+    return first.upper() if first <= "z" else "Z"
 
 
 def letter_fields(partners, group):
@@ -135,26 +140,21 @@ def letter_fields(partners, group):
 
     named, before = [], None
     for field in fields:
-        named.append(
-            [
-                starts(before, field[0][0]),
-                shelf(field[-1][0]),
-                "\n".join(line for _, line in field),
-            ]
-        )
-        before = field[-1][0]
+        first, last = shelf(field[0][0]), shelf(field[-1][0])
+        named.append([starts(before, first), last, "\n".join(v for _, v in field)])
+        before = last
     if named:
         named[-1][1] = "Z"
     return [(f"{first} - {last}", value) for first, last, value in named]
 
 
 def starts(before, first):
-    """Gives a field's opening label from the character the field before ended on."""
+    """Gives a field's opening label from the label the field before ended on, never one after its own partners."""
     if before is None:
-        return "#" if first < "A" else "A"
-    if "A" <= before < "Z" and first > before:
+        return min(first, "A")
+    if "A" <= before < first:
         return chr(ord(before) + 1)
-    return shelf(first)
+    return first
 
 
 def group_embeds(name, group, fields):
@@ -164,7 +164,7 @@ def group_embeds(name, group, fields):
         full = embeds and len(embeds[-1].fields) == FIELDS_PER_EMBED
         if not embeds or full or size + len(field) + len(value) > EMBED_LIMIT:
             embed = discord.Embed(
-                title=group.get("title", name),
+                title=f"{group.get('title', name)}"[:TITLE_LIMIT],
                 color=color(group.get("color", BLURPLE)),
             )
             if group.get("thumbnail"):
@@ -274,7 +274,7 @@ async def _update_panel(guild_id: int, bot):
 
         groups = _group_embeds_by_message_limit(await _build_panel_embeds(guild_id))
         old = panel_messages(panel)
-        new = []
+        new, sent = [], []
         for index, embeds in enumerate(groups):
             view = request_view(index == len(groups) - 1)
             message = None
@@ -286,6 +286,7 @@ async def _update_panel(guild_id: int, bot):
                     message = None
             if message is None:
                 message = await channel.send(embeds=embeds, view=view)
+                sent.append(message.id)
             new.append(message.id)
 
         for message_id in old[len(groups) :]:
@@ -294,14 +295,27 @@ async def _update_panel(guild_id: int, bot):
             except (discord.NotFound, discord.Forbidden):
                 pass
 
-        # A panel sent while this one was being updated is the one to keep.
-        if await read("panels", guild_id) == panel:
+        # A panel sent or updated meanwhile is the one to keep; what this run sent beside it goes.
+        now = await read("panels", guild_id)
+        if now == panel:
             saved = {"message_ids": new, "channel_id": panel["channel_id"]}
             await asyncio.to_thread(ref("panels", guild_id).set, saved)
+        else:
+            kept = panel_messages(now) if now else []
+            await clear(channel, [one for one in sent if one not in kept])
         return f"{YES} Panel updated ({plural(len(groups), 'message')})."
     except Exception:
         log.exception("Partnership panel update failed in server %s", guild_id)
         return f"{NO} I couldn't update the panel. Check that I can send messages and embed links in {channel.mention if channel else 'the panel channel'}, and that every color and image link in your groups is valid. Then open {SlashCommand('partner settings')}, press **Manage Panel** and **Update Now**."
+
+
+async def clear(channel, message_ids):
+    """Deletes these messages of a channel where it still can."""
+    for message_id in message_ids:
+        try:
+            await (await channel.fetch_message(message_id)).delete()
+        except (discord.NotFound, discord.Forbidden):
+            pass
 
 
 async def delete_panel(guild_id: int, bot):

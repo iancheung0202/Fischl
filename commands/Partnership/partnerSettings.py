@@ -12,6 +12,7 @@ from commands.Partnership.partnerPanel import (
     BLURPLE,
     _log_action,
     _update_panel,
+    clear,
     delete_panel,
     groups_of,
     invite_code,
@@ -76,6 +77,7 @@ PANEL_LOST = (
     f"{NO} The panel's channel no longer exists. Send a new panel with **Send Panel**."
 )
 TURNED_OFF = f"{NO} Partnerships are turned off in this server. Turn them on first."
+ALREADY_OFF = f"{NO} Partnerships are already turned off in this server."
 NOT_IN_SERVER = f"{NO} That member isn't in this server."
 
 
@@ -86,7 +88,8 @@ def select_again(what):
 
 def cut(text, limit=SHOWN):
     """Gives a stored name on one line, short enough to show."""
-    return panels.cut(" ".join(f"{text}".split()), limit)
+    text = " ".join(f"{text}".split())
+    return text if len(text) <= limit else f"{text[: limit - 1].rstrip()}…"
 
 
 def plain(text, limit=SHOWN):
@@ -1179,7 +1182,7 @@ class PartnerPanel(panels.Panel):
         """Asks before turning off with what is stored now, then says how it went on the question's message."""
         await self.load()
         if not self.on:
-            return await say(interaction, TURNED_OFF)
+            return await say(interaction, ALREADY_OFF)
         press = await self.ask(interaction, self.off_warning(), "Turn Off")
         if press is None:
             return
@@ -1196,7 +1199,7 @@ class PartnerPanel(panels.Panel):
         """Deletes the posted panel, the settings, the groups and the partners, and gives what to say; nothing is deleted when partnerships are off by now."""
         guild_id = self.guild.id
         if not await read("config", guild_id):
-            return TURNED_OFF
+            return ALREADY_OFF
         groups = len(await groups_of(guild_id))
         partners = len(await read("partners", guild_id) or {})
         deleted = f"The panel, the settings, {plural(groups, 'group')} and {plural(partners, 'partner')}"
@@ -1234,15 +1237,26 @@ class PartnerPanel(panels.Panel):
         config = await read("config", self.guild.id)
         if not config or config.get("panel_channel") == channel.id:
             return await self.put(interaction, "panel_channel", channel.id)
+        sent = []
         try:
-            await send_panel(self.guild.id, channel)
+            sent, _ = await send_panel(self.guild.id, channel)
         except Exception:
             log.exception(
                 "Partnership settings could not post in server %s", self.guild.id
             )
             await say(interaction, COULD_NOT_POST.format(channel.mention))
+        if not await read("config", self.guild.id):
+            return await self.unsend(interaction, channel, sent)
         changed = {"panel_channel": channel.id}
         await asyncio.to_thread(ref("config", self.guild.id).update, changed)
+
+    async def unsend(self, interaction, channel, sent):
+        """Takes back a panel posted while partnerships were being turned off, and says they are off."""
+        await clear(channel, sent)
+        posted = ref("panels", self.guild.id)
+        if sent and panel_messages(await read("panels", self.guild.id) or {}) == sent:
+            await asyncio.to_thread(posted.delete)
+        await say(interaction, TURNED_OFF)
 
     async def set_cooldown(self, interaction, typed):
         """Saves the wait between requests, or says why what was typed cannot be used; nothing typed is no wait."""

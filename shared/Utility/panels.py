@@ -53,11 +53,11 @@ def box(label: str, default: str = "", long: bool = False, **options) -> TextInp
     return TextInput(label=label, default=default or None, style=style, **options)
 
 
-def cut(value: str, limit: int = VALUE_LIMIT) -> str:
+def cut(value: str) -> str:
     """Gives a value short enough to show, ending before a mention, emoji or timestamp it would break."""
-    if len(value) <= limit:
+    if len(value) <= VALUE_LIMIT:
         return value
-    kept = value[: limit - 1]
+    kept = value[: VALUE_LIMIT - 1]
     if kept.rfind("<") > kept.rfind(">"):
         kept = kept[: kept.rfind("<")]
     return f"{kept.rstrip()}…"

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import random
 import re
 import threading
 from types import SimpleNamespace
@@ -2374,7 +2375,7 @@ async def test_turn_off_deletes_nothing_once_partnerships_are_off(server):
     group(server)
     add(server, "Alpha", "aaa")
     kept = server.firebase("Partner").get()
-    off = f"{NO} Partnerships are turned off in this server. Turn them on first."
+    off = f"{NO} Partnerships are already turned off in this server."
     await use(panel, control(panel, "Turn Off"), it := answering(staff(server)))
     assert told(it) == [off] and it.followup.send.await_count == 1
     assert server.firebase("Partner").get() == kept
@@ -2806,3 +2807,131 @@ async def test_find_partner_shows_the_partners_with_a_name_or_an_invite(server):
     await typed(form, "").on_submit(staff(server))
     assert len(buttons(panel, "Remove Partner")) > 2
     assert FIND[0] in look(panel)
+
+
+async def test_an_update_that_lost_to_a_newer_one_deletes_what_it_sent(server):
+    await turned_on(server)
+    old = server.channels[PANEL]
+    server.firebase(f"Partner/panels/{GUILD}").set(
+        {"message_ids": [1000, 2000, 2001], "channel_id": PANEL}
+    )
+    built = await posted._build_panel_embeds(GUILD)
+    three = [[built[0]], [built[0]], [built[1]]]
+    send = old.send
+
+    async def send_after_a_newer_update(*args, **options):
+        message = await send(*args, **options)
+        if len(old.sent) == 3:
+            server.firebase(f"Partner/panels/{GUILD}").set(
+                {"message_ids": [1000, message.id], "channel_id": PANEL}
+            )
+        return message
+
+    old.send = send_after_a_newer_update
+    with patch.object(posted, "_group_embeds_by_message_limit", return_value=three):
+        assert await posted._update_panel(GUILD, server.bot) == (
+            f"{YES} Panel updated (3 messages)."
+        )
+    assert stored(server, "panels") == {"message_ids": [1000, 1002], "channel_id": 2}
+    old.messages[1001].delete.assert_awaited_once()
+    old.messages[1002].delete.assert_not_awaited()
+    old.messages[1000].delete.assert_not_awaited()
+
+    server.firebase(f"Partner/panels/{GUILD}").set(
+        {"message_ids": [3000], "channel_id": PANEL}
+    )
+
+    async def send_after_turn_off(*args, **options):
+        server.firebase(f"Partner/panels/{GUILD}").delete()
+        return await send(*args, **options)
+
+    old.send = send_after_turn_off
+    await posted._update_panel(GUILD, server.bot)
+    assert stored(server, "panels") is None
+    old.messages[1003].delete.assert_awaited_once()
+
+
+async def test_turn_off_during_a_panel_move_stays_off_and_leaves_no_panel(server):
+    await turned_on(server)
+    panel = await opened(server)
+    spare = server.channels[SPARE]
+    send = spare.send
+
+    async def send_while_turned_off(*args, **options):
+        for name in ("config", "panels"):
+            server.firebase(f"Partner/{name}/{GUILD}").delete()
+        return await send(*args, **options)
+
+    spare.send = send_while_turned_off
+    it = await pick(server, panel, 1, SPARE)
+    assert told(it) == [
+        f"{NO} Partnerships are turned off in this server. Turn them on first."
+    ]
+    assert server.firebase("Partner").get() is None
+    spare.messages[1000].delete.assert_awaited_once()
+    assert look(panel)[:15] == lines("off", *NOT_SET)
+
+
+def test_field_names_never_run_backwards_whatever_names_start_with():
+    firsts = "0 9 ! @ [ \\ ] ^ _ ` a A m Z z { ~ ß é É İ 原 🌸".split(" ")
+    order = "#ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    for seed in range(300):
+        dice = random.Random(seed)
+        names = [
+            f"{dice.choice(firsts)}{'x' * dice.randint(0, 120)}{number}"
+            for number in range(dice.randint(1, 80))
+        ]
+        found = posted.letter_fields(members(*names), DASH)
+        labels = [name.split(" - ") for name, _ in found]
+        flat = [order.index(label) for pair in labels for label in pair]
+        assert flat == sorted(flat), (seed, labels)
+        assert labels[-1][1] == "Z" and labels[0][0] in "#A"
+        shown = "\n".join(value for _, value in found)
+        assert shown == field_of(*sorted(names, key=str.lower))
+        for (start, end), (_, value) in zip(labels[:-1], found):
+            keys = [line[3:].lower()[:1] for line in value.split("\n")]
+            assert start <= posted.shelf(keys[0]) and posted.shelf(keys[-1]) == end
+    under = [f"_under {number:02}" for number in range(25)]
+    apple = [f"Apple {number:02}" for number in range(25)]
+    found = posted.letter_fields(members(*under, *apple), DASH)
+    assert [name for name, _ in found] == ["A - A", "A - A", "A - Z"]
+    eszett = posted.letter_fields(
+        members(*apple, *(f"ßeta {n:02}" for n in range(25)), "Zed"), DASH
+    )
+    assert [name for name, _ in eszett] == ["A - A", "A - Z", "Z - Z"]
+    assert posted.letter_fields(members("[EN] Alpha", "7 Seas"), DASH)[0][0] == "# - Z"
+    assert posted.letter_fields(members("[EN] Alpha", "Beta"), DASH)[0][0] == "A - Z"
+
+
+async def test_a_long_name_that_starts_with_a_sign_is_still_named_in_the_hub(server):
+    group(server)
+    long = "<3 Lovely Community of Genshin Impact Players"
+    key = add(server, long, "aaa").key
+    panel = await opened(server, settings.PartnersPanel)
+    assert settings.cut(long) == "<3 Lovely Community of Genshin Impact P…"
+    assert settings.cut("x" * 38 + "  yy") == "x" * 38 + "…"
+    assert f"**{settings.plain(long)}**\n<https://discord.gg/aaa>\n-# In Genshin" in (
+        look(panel)
+    )
+    it = answering(staff(server), False)
+    await use(panel, buttons(panel, "Remove Partner")[0], it)
+    assert it.question == (
+        "⚠️ Remove **<3 Lovely Community of Genshin Impact P…** from your partners?"
+    )
+    assert key in stored(server, "partners")
+
+
+async def test_a_stored_group_title_longer_than_discord_takes_is_cut(server):
+    await turned_on(server)
+    group(server, title="T" * 300)
+    group(server, "Short", title="Short")
+    server.firebase(f"Partner/categories/{GUILD}/Bare").set({"color": "#5865F2"})
+    for name in ("Genshin", "Short", "Bare"):
+        add(server, "Alpha", "aaa", name)
+    embeds = await posted._build_panel_embeds(GUILD)
+    assert sorted(embed.title for embed in embeds[1:-1]) == [
+        "Bare",
+        "Short",
+        "T" * 256,
+    ]
+    assert stored(server, "categories")["Genshin"]["title"] == "T" * 300
