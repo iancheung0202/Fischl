@@ -76,7 +76,11 @@ class BirthdayPanel(panels.Panel):
                 "Wish Channel",
                 self.channel_words(channel, needs),
                 self.channel_select(
-                    self.set_channel, channel, needs=needs, clearable=False
+                    self.set_channel,
+                    channel,
+                    needs=needs,
+                    clearable=False,
+                    types=pickers.POSTABLE,
                 ),
             ),
             panels.Setting(

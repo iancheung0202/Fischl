@@ -68,9 +68,8 @@ async def reload(bot):
 
 def slug_of(link):
     """Gives the part of a link the listener looks for in a status, or None when it has none."""
-    if not link or not LINK_PATTERN.match(link):
-        return None
-    return link.split(".")[1]
+    parts = (link or "").split(".")
+    return parts[1] if len(parts) > 1 else None
 
 
 def listed(names):

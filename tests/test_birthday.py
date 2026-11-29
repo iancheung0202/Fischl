@@ -617,7 +617,10 @@ async def test_a_server_without_wishes_opens_turned_off_with_nothing_picked(cog,
         [],
     )
     assert (role.min_values, role.max_values, role.default_values) == (1, 1, [])
-    assert channel.channel_types == [discord.ChannelType.text]
+    assert channel.channel_types == [
+        discord.ChannelType.text,
+        discord.ChannelType.news,
+    ]
 
 
 async def test_turn_on_asks_for_a_channel_and_a_role_first(cog, hall, pool):

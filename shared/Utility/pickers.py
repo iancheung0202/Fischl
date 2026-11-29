@@ -11,6 +11,7 @@ from .times import Unreadable, quoted
 # What the bot needs in a channel to post there.
 SEND = ("view_channel", "send_messages")
 TEXT = (discord.ChannelType.text,)
+POSTABLE = (discord.ChannelType.text, discord.ChannelType.news)
 # The colors offered by name, in the order a menu shows them.
 COLORS = {
     "red": 0xED4245,

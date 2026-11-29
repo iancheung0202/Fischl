@@ -1488,3 +1488,10 @@ async def test_settings_without_a_log_channel_log_to_the_master_only(env):
     after.add_roles.assert_awaited_once()
     env.guild.log.send.assert_not_awaited()
     assert env.bot.master.send.await_count == 1
+
+
+def test_a_saved_link_counts_whenever_the_listener_can_read_it():
+    assert vanityCommands.slug_of("https://discord.gg/traveler") == "gg/traveler"
+    assert vanityCommands.slug_of("discord.gg/traveler") == "gg/traveler"
+    assert vanityCommands.slug_of("traveler") is None
+    assert vanityCommands.slug_of(None) is None

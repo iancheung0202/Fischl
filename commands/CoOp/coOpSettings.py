@@ -247,6 +247,7 @@ class CoOpPanel(panels.Panel):
                     channel,
                     needs=POSTING,
                     clearable=not self.on,
+                    types=pickers.POSTABLE,
                 ),
             )
         ]

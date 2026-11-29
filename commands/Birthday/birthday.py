@@ -17,7 +17,6 @@ from commands.Birthday.birthdayTexts import (
     months_short,
     timezones,
 )
-from shared.Utility import times
 from utils.commands import SlashCommand
 from utils.replies import NO, YES, confirm, failed, say
 
@@ -38,16 +37,14 @@ def menu(options):
     return autocomplete
 
 
+ON_THE_MENU = {name.lower(): name for name in timezones}
+
+
 def zone_name(typed):
-    """Gives the timezone name for what was typed, in whatever case; None when there is no such timezone."""
+    """Gives the timezone on the menu for what was typed, in whatever case; None when it is not on it."""
     if typed in timezones:
         return typed
-    try:
-        zone = times.zone_of(typed.strip().replace(" ", "_"))
-    except times.Unreadable:
-        return None
-    name = getattr(zone, "key", None)
-    return name if name in pytz.all_timezones_set else None
+    return ON_THE_MENU.get(typed.strip().replace(" ", "_").lower())
 
 
 def wishes_at(timezone, whose="your"):

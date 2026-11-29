@@ -43,6 +43,9 @@ ROLE_ABOVE_YOU = (
     " role."
 )
 NO_PLACE = f"{NO} Choose where the thank-you goes first, then write its message."
+NEEDS_A_PLACE = (
+    f"{NO} The thank-you needs somewhere to go. Pick a channel or send it by DM."
+)
 WRITTEN = ("content", "title", "description", "image")
 
 
@@ -278,6 +281,8 @@ class TagPanel(panels.Panel):
         """Sends the thank-you by DM or in the channel, keeping the channel and the message."""
         row = await store.thanks(self.pool, self.guild.id)
         channel = row["channel_id"] if row else None
+        if not (by_dm or channel):
+            return await say(interaction, NEEDS_A_PLACE)
         await store.set_thanks(self.pool, self.guild.id, channel, by_dm)
 
     async def set_thanks_channel(self, interaction, channel):
@@ -285,6 +290,8 @@ class TagPanel(panels.Panel):
         row = await store.thanks(self.pool, self.guild.id)
         if channel:
             await store.set_thanks(self.pool, self.guild.id, channel.id, False)
+        elif row and not row["dm"]:
+            await say(interaction, NEEDS_A_PLACE)
         elif row:
             await store.set_thanks(self.pool, self.guild.id, None, row["dm"])
 

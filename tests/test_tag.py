@@ -788,13 +788,17 @@ async def test_the_thank_you_goes_by_dm_or_in_a_channel_and_keeps_its_message(en
     await push(env, panel, "Send in Channel")
     assert await thanks_row(env) == (THANKS_CHANNEL, False, *message)
 
+    needs = (
+        f"{NO} The thank-you needs somewhere to go. Pick a channel or send it by DM."
+    )
+    assert said(await pick(env, panel, THANKS)) == needs
+    assert await thanks_row(env) == (THANKS_CHANNEL, False, *message)
+
+    await push(env, panel, "Send by DM")
     await pick(env, panel, THANKS)
-    assert await thanks_row(env) == (None, False, *message)
-    assert texts(panel)[5:] == [
-        NOT_SENT,
-        "**Thank-You Channel**\nNot set",
-        "**Thank-You Message**\nOpens with a preview.",
-    ]
+    assert await thanks_row(env) == (None, True, *message)
+    assert said(await push(env, panel, "Send in Channel")) == needs
+    assert await thanks_row(env) == (None, True, *message)
 
 
 async def test_a_thank_you_set_in_the_panel_is_sent_by_the_listener(env):
