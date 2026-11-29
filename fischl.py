@@ -23,6 +23,7 @@ from utils.activity import app as activity
 from utils.commands import sync
 from utils.controls import BotControlServer
 from utils.persistent import views
+from utils.replies import WENT_WRONG
 from utils.uptime import app
 
 cred = credentials.Certificate(DATABASE_PATH)
@@ -30,6 +31,8 @@ default_app = firebase_admin.initialize_app(cred, {"databaseURL": DATABASE_URL})
 
 
 class Fischl(commands.AutoShardedBot):
+    apology = WENT_WRONG
+
     def __init__(self):
         intents = discord.Intents.all()
         super().__init__(

@@ -181,7 +181,7 @@ def join_question(guild, members: list) -> tuple:
             max(members, key=lambda member: member.joined_at),
         )
     right = random.choice(members)
-    return (f"Which user joined on <t:{int(right.joined_at.timestamp())}:D>?", right)
+    return (f"Which member joined on <t:{int(right.joined_at.timestamp())}:D>?", right)
 
 
 async def knowYourMembers(channel, client):

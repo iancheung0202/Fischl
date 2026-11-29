@@ -70,6 +70,15 @@ async def has_roles(pool, guild_id):
     )
 
 
+async def has_settings(pool, guild_id):
+    """Says whether a server has role or thank-you settings to forget."""
+    return await pool.fetchval(
+        """SELECT EXISTS (SELECT 1 FROM vanity_roles WHERE guild_id = $1)
+            OR EXISTS (SELECT 1 FROM vanity_thanks WHERE guild_id = $1)""",
+        guild_id,
+    )
+
+
 async def watched(pool):
     """Gives the role settings of every enabled server that has them."""
     return await pool.fetch(

@@ -218,7 +218,7 @@ class VanityCommands(commands.GroupCog, name="vanity"):
         pool, guild_id = self.bot.pool, interaction.guild.id
         not_set_up = NOT_SET_UP.format(NO, SlashCommand("vanity enable"))
         try:
-            found = await store.has_roles(pool, guild_id)
+            found = await store.has_settings(pool, guild_id)
         except Exception as e:
             await failed(interaction, e)
             return

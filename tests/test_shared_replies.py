@@ -163,3 +163,54 @@ def test_shared_code_reaches_the_rest_of_shared_only_by_relative_import():
                 f"{path}: {name}" for name in names if name.split(".")[0] in fischl_only
             ]
     assert wrong == []
+
+
+def test_the_website_can_load_the_event_settings_by_path():
+    """The website runs from `web/`, where `utils` is its own package and `shared` cannot be imported."""
+    import subprocess
+    import sys
+
+    code = (
+        "import importlib.util as u, sys, types;"
+        "sys.modules['utils'] = types.ModuleType('utils');"
+        "s = u.spec_from_file_location('c', '../commands/Events/config.py');"
+        "m = u.module_from_spec(s); s.loader.exec_module(m);"
+        "assert 'shared' not in sys.modules; print(len(m.SEASONS))"
+    )
+    ran = subprocess.run(
+        [sys.executable, "-c", code], cwd="web", capture_output=True, text=True
+    )
+    assert ran.returncode == 0, ran.stderr
+    assert int(ran.stdout) > 0
+
+
+def test_tickets_load_without_fischls_folders_under_another_package_name():
+    """The other bots load `shared/` as `Fischl.shared`, from a folder that has nothing else of Fischl."""
+    import os
+    import subprocess
+    import sys
+
+    code = (
+        "import sys, types, importlib;"
+        "secret = types.ModuleType('assets.secret');"
+        "secret.__getattr__ = lambda name: 'test';"
+        "sys.modules['assets'] = types.ModuleType('assets');"
+        "sys.modules['assets.secret'] = secret;"
+        "pkg = types.ModuleType('Fischl'); pkg.__path__ = [sys.argv[1]];"
+        "sys.modules['Fischl'] = pkg;"
+        "[importlib.import_module('Fischl.shared.' + n) for n in sys.argv[2:]];"
+        "assert 'shared' not in sys.modules and 'utils' not in sys.modules"
+    )
+    names = [
+        os.path.join(folder, name)[len("shared/") : -3].replace(os.sep, ".")
+        for folder, _, files in os.walk("shared")
+        for name in files
+        if name.endswith(".py")
+    ]
+    ran = subprocess.run(
+        [sys.executable, "-c", code, os.getcwd(), *names],
+        cwd="/",
+        capture_output=True,
+        text=True,
+    )
+    assert ran.returncode == 0, ran.stderr

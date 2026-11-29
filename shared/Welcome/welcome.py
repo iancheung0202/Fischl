@@ -989,7 +989,7 @@ class ConfirmDisableView(View):
     """Turns welcomes off for the server, or goes back to the editor."""
 
     def __init__(self, settings: WelcomeSettingsView):
-        super().__init__(timeout=60)
+        super().__init__(timeout=settings.timeout)
         self.settings = settings
 
     @discord.ui.button(label="Turn Off Welcome", style=discord.ButtonStyle.danger)

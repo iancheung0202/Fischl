@@ -27,7 +27,7 @@ async def eggWalk(channel, client):
     message = await channel.send(
         embed=notice(
             "Eggwalk",
-            f"**Users must alternate!** Start at 1 and count to 10. \nEach number you type will earn you {MORA_EMOTE} `{reward}` if successful.",
+            f"**Members must alternate!** Start at 1 and count to 10. \nEach number you type will earn you {MORA_EMOTE} `{reward}` if successful.",
             discord.Color.dark_purple(),
         )
     )

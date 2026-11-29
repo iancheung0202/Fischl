@@ -74,13 +74,15 @@ class OnCommand(commands.Cog):
         """Answers a failed command that has no handler of its own, and sends unexpected errors to the owner's phone."""
         command = interaction.command
         name = command.qualified_name if command else "Unknown"
-        text = replies.refusal(error)
-        if not (command and command._has_any_error_handlers()):
+        apology = getattr(self.client, "apology", replies.WENT_WRONG)
+        text = replies.refusal(error, apology)
+        handled = getattr(command, "_has_any_error_handlers", lambda: False)()
+        if not handled:
             try:
                 await replies.say(interaction, text)
             except discord.HTTPException:
                 pass
-        if text != replies.WENT_WRONG:
+        if text != apology:
             return
         print(f"Error in app command: {error}")
         try:

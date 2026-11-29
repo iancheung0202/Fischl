@@ -48,7 +48,7 @@ def color(text):
 
 def is_color(text):
     """Says whether the text is a hex code the panel can use as a color."""
-    return bool(re.fullmatch(r"#*[0-9a-fA-F]{1,6}", text))
+    return bool(re.fullmatch(r"(#*|0[xX])[0-9a-fA-F]{1,6}", text))
 
 
 def not_set_up():

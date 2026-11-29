@@ -471,7 +471,7 @@ async def test_server_configuration_with_everything_off(pool, firebase):
     firebase("/Welcome").set({"a": {"Server ID": 99}})
     firebase("Booster Role/10").set({"channel": 5})
     assert await config(found) == [
-        (name, f"{NO} Disabled")
+        (name, f"{NO} Turned off")
         for name in (
             "Ticket System",
             "Co-op System",

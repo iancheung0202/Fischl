@@ -129,10 +129,13 @@ async def confirm(
     await view.wait()
     if view.confirmed:
         return view.interaction
-    if view.interaction:
-        await view.interaction.response.edit_message(content=CANCELLED, view=None)
-    else:
-        await edit(content=CANCELLED, view=None)
+    try:
+        if view.interaction:
+            await view.interaction.response.edit_message(content=CANCELLED, view=None)
+        else:
+            await edit(content=CANCELLED, view=None)
+    except discord.HTTPException:
+        pass
     return None
 
 

@@ -1,6 +1,3 @@
-import importlib.util
-import os
-
 import discord
 
 try:
@@ -8,13 +5,7 @@ try:
     from utils.replies import NO, YES
 except ImportError:
     # The website loads this file by path and has its own `utils` package.
-    _path = os.path.join(
-        os.path.dirname(__file__), os.pardir, os.pardir, "utils", "replies.py"
-    )
-    _spec = importlib.util.spec_from_file_location("fischl_replies", _path)
-    _replies = importlib.util.module_from_spec(_spec)
-    _spec.loader.exec_module(_replies)
-    NO, YES = _replies.NO, _replies.YES
+    NO, YES = "<:no:1036810470860013639>", "<:yes:1036811164891480194>"
 
     class SlashCommand:
         def __init__(self, name):

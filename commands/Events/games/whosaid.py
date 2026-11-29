@@ -90,12 +90,12 @@ class WhoSaidItView(discord.ui.View):
         await interaction.response.send_modal(WhoSaidThatModal(self))
 
     async def name(self, uid: int) -> str:
-        """Gives a member's display name, or "Unknown User" for one who has left."""
+        """Gives a member's display name, or "Unknown Member" for one who has left."""
         guild = self.channel.guild
         try:
             member = guild.get_member(uid) or await guild.fetch_member(uid)
         except discord.NotFound:
-            return "Unknown User"
+            return "Unknown Member"
         return member.display_name
 
     async def reveal(self) -> None:

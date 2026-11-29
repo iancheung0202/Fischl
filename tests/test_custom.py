@@ -144,7 +144,7 @@ async def test_send_leaderboard_posts_crowns_and_pays(board):
         "color": 0x00FFAF,
         "fields": [
             {
-                "name": "🏆 Top Message User",
+                "name": "🏆 Top Message Member",
                 "value": "<:reply:1036792837821435976> <@42>",
                 "inline": True,
             }

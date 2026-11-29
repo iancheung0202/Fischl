@@ -97,10 +97,8 @@ class Color(commands.Cog):
     async def color_error(
         self, interaction: discord.Interaction, error: app_commands.AppCommandError
     ):
-        """Tells a member who is on cooldown how long to wait."""
-        if isinstance(error, app_commands.CommandOnCooldown):
-            return await failed(interaction, error)
-        raise error
+        """Tells a member who is on cooldown how long to wait, or that the command failed."""
+        await failed(interaction, error)
 
 
 async def setup(bot):

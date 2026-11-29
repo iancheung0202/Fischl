@@ -326,7 +326,9 @@ async def test_logs_are_skipped_in_a_bot_that_cannot_see_the_log_channels():
 async def test_a_failed_command_without_its_own_handler_is_answered(monkeypatch):
     web = Web()
     monkeypatch.setattr(onCommand.aiohttp, "ClientSession", web)
-    cog = onCommand.OnCommand(bot())
+    client = bot()
+    client.apology = "Sorry, with this bot's own support link."
+    cog = onCommand.OnCommand(client)
     it = press()
     it.command._has_any_error_handlers = lambda: False
     it.response.is_done = lambda: False
@@ -339,7 +341,7 @@ async def test_a_failed_command_without_its_own_handler_is_answered(monkeypatch)
     assert "Manage Messages" in onCommand.replies.refusal(missing)
     assert web.posts == []
     await cog.on_app_command_error(it, RuntimeError("secret detail"))
-    assert it.response.send_message.await_args.args == (onCommand.replies.WENT_WRONG,)
+    assert it.response.send_message.await_args.args == (client.apology,)
     assert len(web.posts) == 1
 
 

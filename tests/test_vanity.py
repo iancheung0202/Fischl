@@ -529,13 +529,11 @@ async def test_disable_command_deletes_nothing_when_cancelled(env, interaction):
     assert await store.thanks(env.pool, GUILD) is not None
 
 
-async def test_disable_command_keeps_a_thank_you_left_without_roles(env, interaction):
+async def test_disable_command_clears_a_thank_you_left_without_roles(env, interaction):
     await store.set_thanks(env.pool, GUILD, THANKS_CHANNEL, False)
     await store.drop_roles(env.pool, GUILD)
-    await commands(env).disable(interaction)
-    answer = interaction.response.send_message.call_args
-    assert sent(answer) == (NOT_SET_UP, None, None, True)
-    assert await store.thanks(env.pool, GUILD) is not None
+    await press(interaction, commands(env).disable(interaction), "yes")
+    assert await store.thanks(env.pool, GUILD) is None
 
 
 async def test_disable_command_answers_when_the_database_fails(
@@ -550,7 +548,7 @@ async def test_disable_command_answers_when_the_database_fails(
 async def test_disable_command_answers_when_the_first_look_fails(
     env, interaction, monkeypatch
 ):
-    monkeypatch.setattr(store, "has_roles", AsyncMock(side_effect=OSError("secret")))
+    monkeypatch.setattr(store, "has_settings", AsyncMock(side_effect=OSError("secret")))
     await commands(env).disable(interaction)
     assert sent(interaction.response.send_message.call_args) == (
         WENT_WRONG,

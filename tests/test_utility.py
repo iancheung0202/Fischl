@@ -832,8 +832,9 @@ async def test_color_cooldown_and_other_errors(monkeypatch):
     found.response.send_message.assert_awaited_once_with(
         f"{NO} You can use this again <t:1013:R>.", ephemeral=True
     )
-    with pytest.raises(app_commands.AppCommandError):
-        await handler(cog, found, app_commands.AppCommandError("other"))
+    found.response.send_message.reset_mock()
+    await handler(cog, found, app_commands.AppCommandError("other"))
+    found.response.send_message.assert_awaited_once_with(WENT_WRONG, ephemeral=True)
 
 
 async def test_color_closes_its_session(monkeypatch):

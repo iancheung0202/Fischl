@@ -305,7 +305,7 @@ async def test_no_ticket_without_settings(firebase):
     await create_ticket(it, topic="Help")
     assert followed(it) == (
         f"{module.NO} Tickets aren't set up in this server yet. An admin can turn"
-        " them on with </ticket settings:1254927191129456641>."
+        " them on with `/ticket settings`."
     )
 
 

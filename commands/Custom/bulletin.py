@@ -54,7 +54,7 @@ def leaderboard(winner, link):
         description="***Presenting this week's leaderboard...***", color=0x00FFAF
     )
     week.add_field(
-        name="🏆 Top Message User",
+        name="🏆 Top Message Member",
         value=f"<:reply:1036792837821435976> {winner.mention}",
         inline=True,
     )

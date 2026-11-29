@@ -34,7 +34,6 @@ NO = "<:no:1036810470860013639>"
 REPLY = "<:reply:1036792837821435976>"
 COMMAND_ID = 1254927191129456641
 CLOSE_COMMAND = f"</ticket close:{COMMAND_ID}>"
-SETTINGS_COMMAND = f"</ticket settings:{COMMAND_ID}>"
 CLOSE_HINT = (
     f"You can use {CLOSE_COMMAND} or click the red button below to close this ticket."
 )
@@ -47,7 +46,7 @@ MISSING_PERMISSIONS = (
 )
 NOT_SET_UP = (
     f"{NO} Tickets aren't set up in this server yet. An admin can turn them on with"
-    f" {SETTINGS_COMMAND}."
+    " `/ticket settings`."
 )
 NOT_A_TICKET = f"{NO} This only works in a ticket channel."
 PANEL_LIMIT = 25
@@ -2910,7 +2909,7 @@ class ConfirmRemoveSnippetView(View):
     """Removes one snippet, or goes back to the list."""
 
     def __init__(self, snippets, alias: str):
-        super().__init__(timeout=60)
+        super().__init__(timeout=snippets.timeout)
         self.snippets = snippets
         self.alias = alias
 
