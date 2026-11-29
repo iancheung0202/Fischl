@@ -1,6 +1,7 @@
 """The /tag settings panel: which tag earns which role, where it is logged and how members are thanked."""
 
 import functools
+import logging
 from types import SimpleNamespace
 
 import discord
@@ -11,8 +12,9 @@ from discord.ui import UserSelect
 from commands.Tag import tagStore as store
 from commands.Tag.tagEvent import HELD, log_embed, script
 from shared.Utility import designer, panels
-from utils.replies import NO, WENT_WRONG, failed, say
+from utils.replies import NO, WENT_WRONG, YES, failed, say
 
+logger = logging.getLogger(__name__)
 # What I need in a channel to post a log line or a thank-you, which may be an embed.
 POSTS = ("view_channel", "send_messages", "embed_links")
 # The channels the old commands took: text and announcement channels.
@@ -32,6 +34,14 @@ NO_TAG = (
 )
 NOT_SENT = "Not sent. Pick a thank-you channel or send it by DM."
 SENT = "Sent {} when a member starts wearing the tag, at most once a day per member."
+DELETES = (
+    "This deletes the tag, role and log channel settings and the thank-you "
+    "message. Members keep the roles they already have."
+)
+ROLE_ABOVE_YOU = (
+    f"{NO} You can only choose a role below your own highest role. Pick another"
+    " role."
+)
 NO_PLACE = f"{NO} Choose where the thank-you goes first, then write its message."
 WRITTEN = ("content", "title", "description", "image")
 
@@ -76,6 +86,24 @@ class TagPanel(panels.Panel):
             "Send in Channel" if by_dm else "Send by DM",
             functools.partial(self.set_dm, not by_dm),
         )
+        return self.rows(tag, role, log, by_dm, channel, place) + self.kept()
+
+    def kept(self) -> list:
+        """Gives the line that deletes what is saved while turned off, as /tag disable did."""
+        if self.on or not (any(self.roles.values()) or self.thanks):
+            return []
+        delete = self.button(
+            "Delete Settings", self.delete_saved, discord.ButtonStyle.danger
+        )
+        return [
+            panels.Setting(
+                "Saved Settings", "Kept while tag roles are turned off.", delete
+            )
+        ]
+
+    def rows(self, tag, role, log, by_dm, channel, place) -> list:
+        """Gives the lines of the tag, the role, the log channel and the thank-you."""
+        thanks = self.thanks
         return [
             panels.Setting("Tag", self.tag_words(tag), self.member_select()),
             panels.Setting(
@@ -172,11 +200,7 @@ class TagPanel(panels.Panel):
 
     def off_warning(self):
         """Names what turning off deletes."""
-        return (
-            "Turn off tag roles in this server? This deletes the tag, role and log "
-            "channel settings and the thank-you message. Members keep the roles "
-            "they already have."
-        )
+        return f"Turn off tag roles in this server? {DELETES}"
 
     async def turn_on(self, interaction):
         """Has the minute check start watching the server, with the settings it has."""
@@ -187,6 +211,24 @@ class TagPanel(panels.Panel):
         """Stops watching the server and deletes its role and thank-you settings."""
         await store.disable(self.pool, self.guild.id)
 
+    async def delete_saved(self, interaction):
+        """Asks first, then forgets the settings of a server that is turned off."""
+        question = f"Delete the saved tag role settings? {DELETES}"
+        press = await self.ask(interaction, question, "Delete")
+        if press is None:
+            return
+        await press.response.defer()
+        try:
+            await store.disable(self.pool, self.guild.id)
+            done = f"{YES} The saved tag role settings were deleted."
+        except Exception:
+            logger.exception("Tag settings could not be deleted")
+            done = WENT_WRONG
+        try:
+            await press.edit_original_response(content=done, view=None)
+        except discord.HTTPException:
+            pass
+
     async def set_tag(self, interaction, member):
         """Saves the tag the picked member wears, or says they wear none."""
         tag = member.primary_guild
@@ -196,7 +238,10 @@ class TagPanel(panels.Panel):
         await self.save_roles(tag_guild_id=tag.id)
 
     async def set_role(self, interaction, role):
-        """Saves the picked role, or none when the select was cleared."""
+        """Saves the picked role, or none when cleared; not one at or above the member's own highest."""
+        member = interaction.user
+        if role and member.id != self.guild.owner_id and role >= member.top_role:
+            return await say(interaction, ROLE_ABOVE_YOU)
         await self.save_roles(role_id=role and role.id)
 
     async def set_log(self, interaction, channel):

@@ -26,6 +26,9 @@ KEEP_ONE = f"{NO} Co-op needs this while it is on. Select another one instead."
 NO_MANAGE_CHANNELS = f"{NO} I need the **Manage Channels** permission to do this."
 REPUTATION_OFF = f"{NO} Reputation is off in this server. Turn it on first."
 BOTH_ON = f"{NO} Turn on both co-op and reputation before you {{}} a reward."
+MEMBER_NEEDS = (
+    f"{NO} You need the **Manage Messages** permission to set up co-op requests."
+)
 NOT_WHOLE = f"{NO} {{}} must be a whole number from 1 up."
 
 
@@ -299,6 +302,8 @@ class CoOpPanel(panels.Panel):
 
     async def turn_on(self, interaction):
         """Saves the channel and roles selected so far, once all five are there."""
+        if not await self.may(interaction):
+            return
         chosen = [self.draft.get(column) for column in store.COLUMNS]
         if not all(chosen):
             return await say(interaction, NOT_COMPLETE)
@@ -307,12 +312,21 @@ class CoOpPanel(panels.Panel):
         await store.enable(self.pool, self.guild.id, *chosen)
         self.draft = {}
 
+    async def may(self, interaction) -> bool:
+        """Tells whether the member may set co-op up, as /co-op setup asked; says so when not."""
+        if interaction.permissions.manage_messages:
+            return True
+        await say(interaction, MEMBER_NEEDS)
+        return False
+
     async def turn_off(self, interaction):
         """Deletes the server's channel and helper roles."""
         await store.disable(self.pool, self.guild.id)
 
     async def choose(self, column, interaction, picked):
         """Keeps a selected channel or role: saved at once with co-op on, else held for Turn On."""
+        if not await self.may(interaction):
+            return
         if await store.server(self.pool, self.guild.id) is None:
             self.draft[column] = picked and picked.id
         elif picked is None:

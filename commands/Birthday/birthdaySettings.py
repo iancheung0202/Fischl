@@ -222,7 +222,7 @@ class BirthdayPanel(panels.Panel):
             self.picked["create_thread"] = thread
 
     async def may(self, interaction) -> bool:
-        """Tells whether the member may change the settings, as /birthday enable asked; says so when not."""
+        """Tells whether the member may change the settings, as the old enable command asked; says so when not."""
         if interaction.permissions.manage_webhooks:
             return True
         await say(interaction, MEMBER_NEEDS)

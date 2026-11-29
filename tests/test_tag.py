@@ -42,6 +42,7 @@ def payload(user_id, tag_guild, roles, guild_id=GUILD):
 class Guild:
     id = GUILD
     name = "Guild"
+    owner_id = 0
 
     def __init__(self, state):
         self._state = state
@@ -409,7 +410,12 @@ def wearer(tag_server=TAG_SERVER, letters="TAG", user=AMY):
     """A member as a select or a command hands it over, wearing a tag or none."""
     tag = SimpleNamespace(id=tag_server, tag=letters)
     return SimpleNamespace(
-        id=user, mention=f"<@{user}>", name="amy", primary_guild=tag, roles=[]
+        id=user,
+        mention=f"<@{user}>",
+        name="amy",
+        primary_guild=tag,
+        roles=[],
+        top_role=MagicMock(),
     )
 
 
@@ -593,6 +599,7 @@ async def test_a_server_saved_by_fischl_vanity_opens_turned_off_with_its_values(
         SENT.format("in <#444>"),
         "**Thank-You Channel**\n<#444>",
         "**Thank-You Message**\nOpens with a preview.",
+        "**Saved Settings**\nKept while tag roles are turned off.",
     ]
     assert await store.watched(env.pool) == []
 
@@ -1058,3 +1065,46 @@ async def test_role_above_the_bot_is_reported_in_the_log(env):
         "Move my role above it in the server's role list."
     )
     assert cog._active == {}
+
+
+async def test_a_saved_but_off_server_can_delete_its_settings_as_disable_did(
+    env, monkeypatch
+):
+    await env.pool.execute("DELETE FROM tag_enabled")
+    panel = await panel_of(env)
+    assert not panel.on
+    reply = click(env)
+    monkeypatch.setattr(panels, "confirm", AsyncMock(return_value=reply))
+    await push(env, panel, "Delete Settings")
+    assert panels.confirm.await_args.args[1:] == (
+        f"Delete the saved tag role settings? {tagCommands.DELETES}",
+        "Delete",
+    )
+    reply.edit_original_response.assert_awaited_once_with(
+        content=f"{YES} The saved tag role settings were deleted.", view=None
+    )
+    assert await roles_row(env) is None and await thanks_row(env) is None
+    assert "Delete Settings" not in [
+        getattr(item, "label", None) for item in panel.walk_children()
+    ]
+
+
+async def test_delete_settings_is_not_shown_while_on_or_with_nothing_saved(env):
+    labels = lambda panel: [getattr(i, "label", None) for i in panel.walk_children()]
+    assert "Delete Settings" not in labels(await panel_of(env))
+    await bare(env)
+    assert "Delete Settings" not in labels(await panel_of(env))
+
+
+async def test_a_role_not_below_the_members_own_is_refused_unless_they_own_the_server(
+    env,
+):
+    role = givable(env)
+    role.__ge__ = lambda a, b: b is not env.guild.me.top_role
+    before = await roles_row(env)
+    panel = await panel_of(env)
+    assert said(await pick(env, panel, "Select a role", ROLE)) == (
+        f"{NO} You can only choose a role below your own highest role. Pick another"
+        " role."
+    )
+    assert await roles_row(env) == before

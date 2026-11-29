@@ -437,7 +437,7 @@ class CoOp(commands.GroupCog, name="co-op"):
         name="settings",
         description="Set up and manage co-op requests and reputation in this server",
     )
-    @app_commands.checks.has_permissions(manage_messages=True, manage_guild=True)
+    @app_commands.checks.has_permissions(manage_guild=True)
     async def coop_settings(self, interaction: discord.Interaction) -> None:
         """Opens the settings panel."""
         await coOpSettings.CoOpPanel.open(interaction)

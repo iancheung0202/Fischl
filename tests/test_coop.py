@@ -356,15 +356,15 @@ def defaults(panel):
     return [[one.id for one in select.default_values] for select in selects(panel)]
 
 
-async def test_settings_needs_manage_server_and_manage_messages():
+async def test_settings_needs_only_manage_server_as_disable_and_reputation_did():
     checks = coOpSystem.CoOp.coop_settings.checks
     assert len(checks) == 1
     it = MagicMock()
-    it.permissions = discord.Permissions(manage_guild=True)
+    it.permissions = discord.Permissions(manage_messages=True)
     with pytest.raises(discord.app_commands.MissingPermissions) as error:
         checks[0](it)
-    assert error.value.missing_permissions == ["manage_messages"]
-    it.permissions = discord.Permissions(manage_guild=True, manage_messages=True)
+    assert error.value.missing_permissions == ["manage_guild"]
+    it.permissions = discord.Permissions(manage_guild=True)
     assert checks[0](it)
 
 
@@ -1215,3 +1215,30 @@ def test_help_reads_the_store():
     source = inspect.getsource(help_page)
     assert "coOpStore.server(pool" in source
     assert '"/Co-Op"' not in source
+
+
+async def test_setting_co_op_up_needs_manage_messages_as_setup_did(pool):
+    panel, it = await settings(pool)
+    without = admin(pool, it.guild)
+    without.permissions = discord.Permissions(manage_guild=True)
+    needs = (
+        f"{NO} You need the **Manage Messages** permission to set up co-op requests."
+    )
+    assert told(await pick(panel, 0, CHANNEL, without)) == [needs]
+    assert panel.draft == {}
+    for number, chosen in enumerate((CHANNEL, NA, EU, ASIA, SAR), 0):
+        await pick(panel, number, chosen, admin(pool, it.guild))
+    without = admin(pool, it.guild)
+    without.permissions = discord.Permissions(manage_guild=True)
+    await use(panel, control(panel, "Turn On"), without)
+    assert told(without) == [needs] and await row(pool) is None
+
+
+async def test_turning_off_needs_no_manage_messages_as_disable_did(pool):
+    await store.create(pool)
+    await enable(pool)
+    panel, _ = await settings(pool)
+    without = answering(admin(pool, panel.guild))
+    without.permissions = discord.Permissions(manage_guild=True)
+    await use(panel, control(panel, "Turn Off"), without)
+    assert await row(pool) is None
