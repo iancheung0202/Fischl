@@ -147,7 +147,7 @@ def categories():
         (
             "Partnership Panels",
             "🤝",
-            f"Handles partnership requests in private threads and keeps your partner panels up to date. Start with {SlashCommand('partner setup')}.",
+            f"Handles partnership requests in private threads and keeps your partner panels up to date. Start with {SlashCommand('partner settings')}.",
             named("partner"),
             brief,
         ),

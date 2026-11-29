@@ -1,15 +1,24 @@
 import asyncio
+import json
 import re
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 import pytest
+from discord.ui import Button, TextDisplay
 
+from commands.Partnership import partnerPanel as posted
+from commands.Partnership import partnerSettings as settings
 from commands.Partnership import partnershipSystem as partner
+from shared.Utility import designer, panels, pickers
+from tests.pressing import control, press, typed, use
 from utils import replies
+from utils.replies import NO, YES
 
 GUILD, MEMBER, BOT = 77, 42, 999
-LOG, PANEL, REQUESTS = 1, 2, 3
+LOG, PANEL, REQUESTS, SPARE = 1, 2, 3, 4
+PARTNER_ROLE, MANAGER_ROLE, SPARE_ROLE = 71, 72, 73
 INVITES = {
     "good": (
         200,
@@ -23,14 +32,37 @@ INVITES = {
     "known": (200, {"guild": {"id": "111", "name": "Known"}, "expires_at": None}),
     "gone": (404, {"message": "Unknown Invite"}),
 }
+# What `/partner setup` wrote for a server with no manager role and no cooldown.
+SET_UP = {
+    "log_channel": LOG,
+    "partner_role": PARTNER_ROLE,
+    "request_channel": REQUESTS,
+    "panel_channel": PANEL,
+    "user_cooldown": 0,
+    "partner_manager_role_id": "",
+    "enabled": True,
+}
+INTRO = (
+    "## Partnerships\nOther servers ask to partner with the button on your partner "
+    "panel. Each request opens a private thread, and the panel lists your partners."
+)
+HINTS = {
+    "Request Channel": "Each request opens a private thread here.",
+    "Panel Channel": "The partner panel is posted here.",
+    "Log Channel": "Partnership actions are logged here.",
+    "Partner Role": "Given to a partner's representative.",
+    "Manager Role": "Pinged in every new request.",
+}
+COOLDOWN_HINT = "-# How long a member waits before they can send another request."
 
 
 def channel(channel_id):
-    found = MagicMock()
+    found = MagicMock(spec=discord.TextChannel)
     found.id = channel_id
     found.mention = f"<#{channel_id}>"
     found.sent = []
     found.messages = {}
+    found.permissions_for.return_value = discord.Permissions.all()
 
     async def send(content=None, **options):
         message = MagicMock()
@@ -73,10 +105,28 @@ def thread(thread_id, server_id):
     return found
 
 
+def tavern(channels):
+    """A server called Tavern with these channels and three roles, in which the bot may do anything."""
+    guild = MagicMock(id=GUILD, threads=[])
+    guild.name = "Tavern"
+    guild.me.guild = guild
+    guild.me.guild_permissions = discord.Permissions.all()
+    roles = {}
+    for role_id in (PARTNER_ROLE, MANAGER_ROLE, SPARE_ROLE):
+        role = MagicMock(id=role_id, managed=False, guild=guild)
+        role.mention = f"<@&{role_id}>"
+        role.is_default.return_value = False
+        role.__ge__ = lambda self, other: False
+        roles[role_id] = role
+    guild.get_channel = guild.get_channel_or_thread = channels.get
+    guild.get_role = roles.get
+    return guild
+
+
 @pytest.fixture
 def server(firebase):
-    """A server with its three channels, one open thread and a fake Discord invite API."""
-    channels = {number: channel(number) for number in (LOG, PANEL, REQUESTS)}
+    """A server with its channels, one open thread and a fake Discord invite API."""
+    channels = {number: channel(number) for number in (LOG, PANEL, REQUESTS, SPARE)}
     requests = channels[REQUESTS]
     requests.threads = [thread(500, "111")]
 
@@ -88,34 +138,62 @@ def server(firebase):
     bot = MagicMock()
     bot.user.id = BOT
     bot.get_channel = channels.get
+    bot.get_guild = {900: SimpleNamespace(name="Good *Server*")}.get
 
     async def fetch_invite(code, **params):
         fetch_invite.asked.append((code, params))
         return INVITES.get(code, INVITES["gone"])
 
-    async def confirm(asker, question, label="Confirm"):
-        found.asked.append((question, label))
-        return found.press if found.agree else None
+    def command(name):
+        return f"/{name}"
 
     fetch_invite.asked = []
-    with patch.object(partner, "fetch_invite", fetch_invite), patch.object(
-        partner, "SlashCommand", lambda name: f"/{name}"
-    ), patch.object(partner, "confirm", confirm):
+    with patch.object(posted, "fetch_invite", fetch_invite), patch.object(
+        posted, "SlashCommand", command
+    ), patch.object(partner, "SlashCommand", command), patch.object(
+        settings, "SlashCommand", command
+    ):
         found = MagicMock()
         found.bot, found.channels, found.firebase = bot, channels, firebase
-        found.asked, found.agree, found.press = [], True, MagicMock()
-        found.press.response.defer = AsyncMock()
-        found.press.edit_original_response = AsyncMock()
+        found.guild = tavern(channels)
         found.cog = partner.Partner(bot)
         found.invites = fetch_invite.asked
         yield found
 
 
+@pytest.fixture(autouse=True)
+async def no_timers_left(monkeypatch):
+    """Ends the panels and the designers a test opened, so no expiry timer outlives it."""
+    opened, drafts = [], []
+    panel_init, draft_init = panels.Panel.__init__, designer.Draft.__init__
+
+    def remember_panel(self, interaction):
+        panel_init(self, interaction)
+        opened.append(self)
+
+    def remember_draft(self, *args):
+        draft_init(self, *args)
+        drafts.append(self)
+
+    monkeypatch.setattr(panels.Panel, "__init__", remember_panel)
+    monkeypatch.setattr(designer.Draft, "__init__", remember_draft)
+    yield
+    for panel in opened:
+        panel.retire()
+    for draft in drafts:
+        draft.rest()
+
+
+def stored(server, name, guild=GUILD):
+    """Gives one part of a server's partnership data as it is in Firebase."""
+    return server.firebase(f"Partner/{name}/{guild}").get()
+
+
 def interaction(server, member=MEMBER):
+    """A slash command or a sent request form in the server."""
     found = MagicMock()
     found.client = server.bot
-    found.guild.id = GUILD
-    found.guild.get_channel = server.channels.get
+    found.guild = server.guild
     found.user.id = member
     found.user.mention = f"<@{member}>"
     found.user.display_avatar.url = "https://cdn/avatar.png"
@@ -133,12 +211,6 @@ def interaction(server, member=MEMBER):
     return found
 
 
-def pressed(server):
-    """Gives what the bot wrote over its confirm question after the button press."""
-    server.press.response.defer.assert_awaited()
-    return server.press.edit_original_response.await_args.kwargs
-
-
 def said(found):
     """Gives what the bot answered, and whether only the member saw it."""
     call = found.response.send_message.await_args or found.followup.send.await_args
@@ -153,66 +225,174 @@ def run(server, name, *args, member=MEMBER):
     return found, command(server.cog, found, *args)
 
 
-async def setup(server, cooldown="0m", manager=None):
-    def mentionable(found_id):
-        found = MagicMock()
-        found.id = found_id
-        found.mention = f"<@&{found_id}>"
-        return found
+def staff(server, member=MEMBER, **permissions):
+    """A press in the server by a member who may do everything, or everything but what is switched off."""
+    it = press(member, guild=server.guild, client=server.bot)
+    it.user = MagicMock(id=member, mention=f"<@{member}>")
+    it.user.display_avatar.url = "https://cdn/avatar.png"
+    it.user.__str__ = lambda self: "amy"
+    allowed = discord.Permissions.all()
+    allowed.update(**permissions)
+    it.permissions = allowed
+    return it
 
-    found, call = run(
-        server,
-        "partner_setup",
-        server.channels[LOG],
-        mentionable(71),
-        server.channels[REQUESTS],
-        server.channels[PANEL],
-        manager and mentionable(manager),
-        cooldown,
+
+def answering(it, yes=True):
+    """Makes the member press the confirming button or Cancel as soon as they are asked."""
+    it.pressed = staff(SimpleNamespace(guild=it.guild, bot=it.client))
+
+    async def asked(text=None, **more):
+        if isinstance(more.get("view"), replies.Confirm):
+            it.question, it.button = text, more["view"].yes.label
+            await more["view"].settle(it.pressed, yes)
+        return MagicMock(edit=AsyncMock())
+
+    it.followup.send = AsyncMock(side_effect=asked)
+    return it
+
+
+def outcome(it):
+    """Gives what was written over a confirm question."""
+    it.pressed.response.defer.assert_awaited()
+    return it.pressed.edit_original_response.await_args.kwargs
+
+
+def told(it):
+    """Gives what a press was told privately after it was acknowledged."""
+    return [call.args[0] for call in it.followup.send.await_args_list if call.args]
+
+
+def look(panel) -> list:
+    """Gives a panel as it reads from top to bottom: its texts, [buttons] and <selects>."""
+    lines = []
+    for item in panel.walk_children():
+        if isinstance(item, TextDisplay):
+            lines.append(item.content)
+        elif isinstance(item, Button):
+            lines.append(f"[{item.label}]")
+        elif hasattr(item, "placeholder"):
+            lines.append(f"<{item.placeholder}>")
+    return lines
+
+
+def selects(panel) -> list:
+    """Gives a panel's selects from top to bottom."""
+    return [item for item in panel.walk_children() if hasattr(item, "placeholder")]
+
+
+def defaults(panel):
+    """Gives what each role and channel select of a panel shows as picked."""
+    return [[one.id for one in select.default_values] for select in selects(panel)]
+
+
+def buttons(panel, label):
+    """Gives every button with this label, from top to bottom."""
+    return [
+        item
+        for item in panel.walk_children()
+        if isinstance(item, Button) and item.label == label
+    ]
+
+
+async def pick(server, panel, number, chosen, **permissions):
+    """Picks a role, channel or member by its ID in the panel's select with this number; None clears it."""
+    select = selects(panel)[number]
+    select._values = [] if chosen is None else [SimpleNamespace(id=chosen)]
+    await use(panel, select, it := staff(server, **permissions))
+    return it
+
+
+async def choose(server, panel, value):
+    """Chooses a value in the panel's first menu."""
+    menu = selects(panel)[0]
+    menu._values = [value]
+    await use(panel, menu, it := staff(server))
+    return it
+
+
+async def push(server, panel, label, number=0, **permissions):
+    """Presses the button with this label, the first one unless a number is given."""
+    await use(panel, buttons(panel, label)[number], it := staff(server, **permissions))
+    return it
+
+
+async def fill(server, panel, label, *values, **permissions):
+    """Presses a button that opens a form, types the values and sends it."""
+    it = await push(server, panel, label)
+    modal = typed(it.response.send_modal.await_args.args[0], *values)
+    await modal.on_submit(sent := staff(server, **permissions))
+    return sent
+
+
+async def opened(server, kind=None, member=MEMBER):
+    """Runs /partner settings, or opens one of the panels under it; gives the panel."""
+    it = staff(server, member)
+    if kind is None:
+        await partner.Partner.partner_settings.callback(server.cog, it)
+        return it.followup.send.await_args.kwargs["view"]
+    return await kind.open(it)
+
+
+async def turned_on(server, cooldown=0, manager=""):
+    """Saves what `/partner setup` saved and posted, as a server set up before the panel has it."""
+    config = {**SET_UP, "user_cooldown": cooldown, "partner_manager_role_id": manager}
+    server.firebase(f"Partner/config/{GUILD}").set(config)
+    sent = await server.channels[PANEL].send()
+    server.firebase(f"Partner/panels/{GUILD}").set(
+        {"message_id": sent.id, "channel_id": PANEL}
     )
-    await call
-    return found
 
 
-async def group(server, name="Genshin", **options):
-    found = interaction(server)
-    await partner.Partner.partner_add_group.callback(server.cog, found, name, **options)
-    return found
+def group(server, name="Genshin", **record):
+    """Saves a group as `/partner add-group` saved it."""
+    record = {"title": name, "color": "#5865F2", "prefix": "-", "suffix": "", **record}
+    server.firebase(f"Partner/categories/{GUILD}/{name}").set(record)
 
 
 def add(server, name, invite, category="Genshin"):
-    server.firebase(f"Partner/partners/{GUILD}").push(
+    return server.firebase(f"Partner/partners/{GUILD}").push(
         {"name": name, "invite": invite, "category": category}
     )
+
+
+def lines(status, *values, cooldown="No wait"):
+    """Gives the partnership panel's lines down to the cooldown."""
+    found = [INTRO, f"**Status**\nTurned {status}"]
+    found += ["[Turn Off]" if status == "on" else "[Turn On]"]
+    for (name, hint), value in zip(HINTS.items(), values):
+        kind = "channel" if "Channel" in name else "role"
+        found += [f"**{name}**\n{value}\n-# {hint}", f"<Select a {kind}>"]
+    found += [f"**Request Cooldown**\n{cooldown}\n{COOLDOWN_HINT}", "[Change Cooldown]"]
+    return found
+
+
+def opens(groups, partners, panel, blacklist):
+    """Gives the partnership panel's lines that open the other panels."""
+    found = [f"**Groups**\n{groups}", "[Manage Groups]"]
+    found += [f"**Partners**\n{partners}", "[Manage Partners]"]
+    found += [f"**Partner Panel**\n{panel}"]
+    found += ["[Manage Panel]"] if "Turn partnerships on" not in panel else []
+    return found + [f"**Blacklist**\n{blacklist}", "[Manage Blacklist]"]
+
+
+NOT_SET = ["Not set"] * 5
+SAVED = ["<#3>", "<#2>", "<#1>", "<@&71>", "Not set"]
+NO_PANEL = "Turn partnerships on to send it and write its header and footer."
 
 
 async def test_commands_and_button_keep_their_names():
     commands = {command.name for command in partner.Partner.__cog_app_commands__}
     assert partner.Partner.__cog_group_name__ == "partner"
-    assert commands == {
-        "status",
-        "invite",
-        "create",
-        "blacklist",
-        "unblacklist",
-        "edit-panel",
-        "disable",
-        "send-panel",
-        "update-panel",
-        "add-group",
-        "edit-group",
-        "remove-group",
-        "setup",
-        "mass-add-partner",
-        "add-partner",
-        "remove-partner",
-    }
+    assert commands == {"status", "invite", "create", "settings"}
     button = partner.PartnerRequestButton()
     assert (button.label, button.custom_id) == (
         "Request Partnership",
         "partner_request",
     )
     assert partner.PartnerRequestButtonView().timeout is None
+    from utils import persistent
+
+    assert partner.PartnerRequestButtonView in persistent.views
 
 
 @pytest.mark.parametrize(
@@ -220,7 +400,8 @@ async def test_commands_and_button_keep_their_names():
     [
         ("partner_invite", set()),
         ("partner_status", {"manage_webhooks", "manage_channels"}),
-        ("add_partner", {"manage_webhooks", "manage_channels", "manage_messages"}),
+        ("partner_create", {"manage_webhooks", "manage_channels"}),
+        ("partner_settings", {"manage_webhooks", "manage_channels"}),
     ],
 )
 def test_who_may_use_a_command(name, permissions):
@@ -244,7 +425,7 @@ async def test_a_missing_permission_or_cooldown_is_named(server):
     missing = discord.app_commands.MissingPermissions(["manage_webhooks"])
     await server.cog.cog_app_command_error(found, missing)
     assert said(found) == (
-        f"{partner.NO} You need the **Manage Webhooks** permission to use this.",
+        f"{NO} You need the **Manage Webhooks** permission to use this.",
         True,
     )
     found = interaction(server)
@@ -253,145 +434,387 @@ async def test_a_missing_permission_or_cooldown_is_named(server):
     found.followup.send.assert_awaited_once_with(replies.WENT_WRONG, ephemeral=True)
 
 
-async def test_setup_saves_settings_and_posts_three_messages(server):
-    found = await setup(server, "3d12h45m", manager=72)
-    assert server.firebase(f"Partner/config/{GUILD}").get() == {
-        "log_channel": LOG,
-        "partner_role": 71,
+# The partnership panel
+
+
+async def test_a_new_server_selects_everything_and_turns_on(server):
+    panel = await opened(server)
+    assert isinstance(panel, settings.PartnerPanel)
+    assert look(panel) == lines("off", *NOT_SET) + opens(
+        "0 groups", "0 partners", NO_PANEL, "0 servers"
+    )
+    assert defaults(panel) == [[]] * 5
+
+    it = await push(server, panel, "Turn On")
+    assert told(it) == [
+        f"{NO} Before I can turn partnerships on, select the panel channel, the log "
+        "channel, the request channel and the partner role."
+    ]
+    for number, chosen in enumerate((REQUESTS, PANEL, LOG)):
+        assert told(await pick(server, panel, number, chosen)) == []
+    assert told(await push(server, panel, "Turn On")) == [
+        f"{NO} Before I can turn partnerships on, select the partner role."
+    ]
+    assert stored(server, "config") is None
+    assert all(not place.sent for place in server.channels.values())
+    await pick(server, panel, 3, PARTNER_ROLE)
+    await pick(server, panel, 3, None)
+    assert defaults(panel) == [[REQUESTS], [PANEL], [LOG], [], []]
+    await pick(server, panel, 3, PARTNER_ROLE)
+    assert look(panel)[:15] == lines("off", *SAVED)
+    assert panel.draft == {
         "request_channel": REQUESTS,
         "panel_channel": PANEL,
-        "user_cooldown": 3 * 86400 + 12 * 3600 + 45 * 60,
-        "partner_manager_role_id": "72",
-        "enabled": True,
+        "log_channel": LOG,
+        "partner_role": PARTNER_ROLE,
     }
-    embed, ephemeral = said(found)
-    assert embed.title == "Partnership System Set Up"
-    assert embed.description == (
-        "The panel is in <#2> and requests open threads in <#3>.\n\n"
-        "**Next Steps**\n"
-        "1. Create a group with /partner add-group. Partners only show on the panel when they are in a group.\n"
-        "2. Add partners with /partner add-partner and remove them with /partner remove-partner.\n"
-        "3. Open a partnership thread yourself with /partner create."
+
+    assert told(await push(server, panel, "Turn On")) == []
+    assert stored(server, "config") == SET_UP
+    assert [type(value) for value in stored(server, "config").values()] == [
+        type(value) for value in SET_UP.values()
+    ]
+    assert stored(server, "panels") == {"message_ids": [1000], "channel_id": PANEL}
+    assert panel.draft == {}
+    assert look(panel) == lines("on", *SAVED) + opens(
+        "0 groups", "0 partners", "In <#2>, 1 message.", "0 servers"
     )
-    assert [field.name for field in embed.fields] == [
-        "Log Channel",
-        "Request Channel",
-        "Panel Channel",
-        "Partner Role",
-        "Partner Manager Role",
-        "Request Cooldown",
-    ]
-    assert not ephemeral
-    assert [field.value for field in embed.fields] == [
-        "<#1>",
-        "<#3>",
-        "<#2>",
-        "<@&71>",
-        "<@&72>",
-        "3 days, 12 hours, 45 minutes",
-    ]
-    assert server.firebase(f"Partner/panels/{GUILD}").get() == {
-        "message_id": 1000,
-        "channel_id": PANEL,
-    }
-    panel = server.channels[PANEL].sent[0][1]
-    assert [embed.title for embed in panel["embeds"]] == [
+    assert [select.min_values for select in selects(panel)] == [1, 1, 1, 1, 0]
+
+    (_, sent), *more = server.channels[PANEL].sent
+    assert not more
+    assert [embed.title for embed in sent["embeds"]] == [
         "Server Partner List",
         "Instructions",
     ]
-    assert panel["view"].children[0].custom_id == "partner_request"
-    guide = server.channels[REQUESTS].sent[0][1]["embed"]
-    assert guide.title == "How to Request a Partnership"
-    assert [field.name for field in guide.fields] == [
-        "For Server Representatives",
-        "For Staff",
-    ]
-    assert "on [the panel](jump/1000) in <#2>." in guide.fields[0].value
-    assert guide.footer.text == "You can delete or replace this message."
-    (note,) = server.channels[LOG].sent
-    assert note[1]["embed"].description == (
+    assert sent["view"].children[0].custom_id == "partner_request"
+    (_, noted), *more = server.channels[LOG].sent
+    assert not more
+    assert noted["embed"].description == (
         "📝 Partnership actions will be logged in this channel."
     )
-    found.followup.send.assert_not_awaited()
-
-
-async def test_setup_says_which_channels_to_check_when_it_cannot_post(server, caplog):
-    server.channels[PANEL].send = AsyncMock(side_effect=RuntimeError("secret detail"))
-    found = await setup(server)
-    assert server.firebase(f"Partner/config/{GUILD}/enabled").get() is True
-    found.followup.send.assert_awaited_once_with(
-        f"{partner.NO} Your settings were saved, but I couldn't post in every channel. "
-        "Check that I can send messages and embed links in <#2>, <#1> and <#3>, "
-        "then run /partner setup again.",
-        ephemeral=True,
-    )
-    assert "secret detail" in caplog.text
-
-
-@pytest.mark.parametrize(
-    "cooldown, pretty", [("0m", "None"), ("", "None"), ("1h", "1 hour")]
-)
-async def test_setup_cooldown_wording(server, cooldown, pretty):
-    found = await setup(server, cooldown)
-    assert said(found)[0].fields[-1].value == pretty
-    assert said(found)[0].fields[-2].value == "None"
+    (_, help), *more = server.channels[REQUESTS].sent
+    assert not more
+    assert help["embed"].title == "How to Request a Partnership"
     assert (
-        server.firebase(f"Partner/config/{GUILD}").get()["partner_manager_role_id"]
-        == ""
+        help["embed"]
+        .fields[0]
+        .value.startswith(
+            "1. Press **Request Partnership** on [the panel]"
+            f"(https://discord.com/channels/{GUILD}/{PANEL}/1000) in <#2>.\n2. Find "
+        )
     )
-
-
-async def test_setup_refuses_a_bad_cooldown(server):
-    found = await setup(server, "soon")
-    assert said(found) == (
-        f"{partner.NO} I can't read that cooldown. Write it like `3d12h45m`, `5h` or `30m`.",
-        True,
+    assert help["embed"].fields[1].value == (
+        "- Requests are handled in threads. Find them the same way.\n"
+        "- Use /partner create to open a partnership thread yourself."
     )
-    assert server.firebase(f"Partner/config/{GUILD}").get() is None
+    assert help["embed"].footer.text == "You can delete or replace this message."
 
 
-async def test_groups_need_a_plain_new_name(server):
-    await setup(server)
-    assert said(await group(server, "two words")) == (partner.BAD_NAME, True)
-    assert said(await group(server, "Red", color="red")) == (partner.BAD_COLOR, True)
-    assert server.firebase(f"Partner/categories/{GUILD}").get() is None
-    found = await group(server)
-    assert said(found) == (
-        f"{partner.YES} Group `Genshin` created. Add partners to it with /partner add-partner.",
-        True,
+async def test_the_manager_role_and_cooldown_chosen_while_off_are_saved_by_turn_on(
+    server,
+):
+    panel = await opened(server)
+    for number, chosen in enumerate((REQUESTS, PANEL, LOG, PARTNER_ROLE, MANAGER_ROLE)):
+        await pick(server, panel, number, chosen)
+    assert told(await fill(server, panel, "Change Cooldown", "3d12h45m")) == []
+    assert look(panel)[13] == (
+        f"**Request Cooldown**\n3 days, 12 hours and 45 minutes\n{COOLDOWN_HINT}"
     )
-    saved = server.firebase(f"Partner/categories/{GUILD}/Genshin").get()
-    assert {**saved, "created_at": 0} == {
-        "title": "Genshin",
-        "color": "#5865F2",
-        "prefix": "-",
-        "suffix": "",
-        "created_at": 0,
+    assert stored(server, "config") is None
+    await push(server, panel, "Turn On")
+    assert stored(server, "config") == {
+        **SET_UP,
+        "user_cooldown": 3 * 86400 + 12 * 3600 + 45 * 60,
+        "partner_manager_role_id": "72",
     }
-    assert said(await group(server, "genshin")) == (partner.NAME_TAKEN, True)
-    log = server.channels[LOG].sent[-1][1]["embed"]
-    assert log.title == "Group Created"
-    assert [field.value for field in log.fields] == [
-        "Genshin",
-        "Genshin",
-        "#5865F2",
-        "-",
-        "None",
-        "None",
+
+
+async def test_turn_on_says_which_channels_it_could_not_post_in(server, caplog):
+    panel = await opened(server)
+    for number, chosen in enumerate((REQUESTS, PANEL, LOG, PARTNER_ROLE)):
+        await pick(server, panel, number, chosen)
+    server.channels[PANEL].send = AsyncMock(side_effect=RuntimeError("secret detail"))
+    server.channels[REQUESTS].send = AsyncMock(side_effect=RuntimeError("secret"))
+    it = await push(server, panel, "Turn On")
+    assert told(it) == [
+        f"{NO} Your settings were saved, but I couldn't post in <#2> and <#3>. Check "
+        "that I can send messages and embed links there. You can send the panel "
+        "again under **Manage Panel**."
     ]
+    assert "secret detail" in caplog.text
+    assert stored(server, "config") == SET_UP and stored(server, "panels") is None
+    assert look(panel)[1] == "**Status**\nTurned on"
+    assert "**Partner Panel**\nNot sent yet." in look(panel)
+
+
+async def test_a_server_set_up_with_the_old_command_opens_as_it_is(server):
+    await turned_on(server, cooldown=5400, manager="72")
+    server.firebase(f"Partner/config/{GUILD}/embed/header").set({"title": "Partners"})
+    group(server)
+    group(server, "HSR")
+    add(server, "Alpha", "aaa")
+    server.firebase(f"Partner/Blacklist/{GUILD}/900").set(True)
+    before = server.firebase("Partner").get()
+    panel = await opened(server)
+    assert look(panel) == lines(
+        "on",
+        "<#3>",
+        "<#2>",
+        "<#1>",
+        "<@&71>",
+        "<@&72>",
+        cooldown="1 hour and 30 minutes",
+    ) + opens("2 groups", "1 partner", "In <#2>, 1 message.", "1 server")
+    assert defaults(panel) == [[REQUESTS], [PANEL], [LOG], [71], [72]]
+    for kind in (
+        settings.GroupsPanel,
+        settings.PartnersPanel,
+        settings.PostedPanel,
+        settings.BlacklistPanel,
+    ):
+        await opened(server, kind)
+    assert server.firebase("Partner").get() == before
+
+
+async def test_a_server_with_only_a_written_header_or_deleted_channels_can_be_repaired(
+    server,
+):
+    header = server.firebase(f"Partner/config/{GUILD}/embed/header")
+    header.set({"title": "Partners"})
+    panel = await opened(server)
+    assert look(panel)[:15] == lines("on", *NOT_SET)
+    assert "**Partner Panel**\nNot sent yet." in look(panel)
+    await pick(server, panel, 0, REQUESTS)
+    assert stored(server, "config") == {
+        "embed": {"header": {"title": "Partners"}},
+        "request_channel": REQUESTS,
+    }
+
+    await turned_on(server, manager="5")
+    header.set({"title": "Partners"})
+    server.firebase(f"Partner/config/{GUILD}").update(
+        {"log_channel": 8, "partner_role": 9}
+    )
+    await panel.refresh()
+    gone = "The saved channel no longer exists. Select a new one."
+    role_gone = "The saved role no longer exists. Select a new one."
+    assert look(panel)[:15] == lines("on", "<#3>", "<#2>", gone, role_gone, role_gone)
+    assert defaults(panel) == [[REQUESTS], [PANEL], [], [], []]
+    await pick(server, panel, 2, LOG)
+    await pick(server, panel, 3, PARTNER_ROLE)
+    await pick(server, panel, 4, None)
+    assert stored(server, "config") == {
+        **SET_UP,
+        "embed": {"header": {"title": "Partners"}},
+    }
+
+
+async def test_each_setting_is_changed_from_the_panel_and_read_by_a_request(server):
+    await turned_on(server)
+    panel = await opened(server)
+    assert told(await pick(server, panel, 4, MANAGER_ROLE)) == []
+    assert told(await fill(server, panel, "Change Cooldown", "1h")) == []
+    assert stored(server, "config") == {
+        **SET_UP,
+        "partner_manager_role_id": "72",
+        "user_cooldown": 3600,
+    }
+    assert look(panel)[11:15] == [
+        f"**Manager Role**\n<@&72>\n-# {HINTS['Manager Role']}",
+        "<Select a role>",
+        f"**Request Cooldown**\n1 hour\n{COOLDOWN_HINT}",
+        "[Change Cooldown]",
+    ]
+    box = (await push(server, panel, "Change Cooldown")).response.send_modal
+    assert box.await_args.args[0].children[0].default == "1h"
+
+    server.channels[SPARE].create_thread = AsyncMock(return_value=thread(601, "900"))
+    assert told(await pick(server, panel, 0, SPARE)) == []
+    assert stored(server, "config")["request_channel"] == SPARE
+    assert (
+        server.channels[SPARE]
+        .sent[0][1]["embed"]
+        .fields[0]
+        .value.startswith(
+            "1. Press **Request Partnership** on [the panel]"
+            f"(https://discord.com/channels/{GUILD}/{PANEL}/1000) in <#2>."
+        )
+    )
+    server.channels[SPARE].threads = []
+    server.channels[SPARE].archived_threads = server.channels[REQUESTS].archived_threads
+    found = await request(server, "https://discord.gg/good")
+    assert said(found) == (f"{YES} Your request is open in <#601>.", True)
+    first = server.channels[SPARE].create_thread.return_value.send.await_args.kwargs
+    assert first["content"] == "<@&72> https://discord.gg/good"
+    with patch.object(posted, "soon", lambda seconds: f"in {round(seconds)}s"):
+        again = await request(server, "https://discord.gg/good")
+    assert said(again) == (f"{NO} You can send another request in 3600s.", True)
+
+    assert told(await fill(server, panel, "Change Cooldown", "")) == []
+    assert told(await pick(server, panel, 4, None)) == []
+    assert stored(server, "config") == {**SET_UP, "request_channel": SPARE}
+
+
+async def test_a_new_log_channel_gets_the_note_and_the_log(server):
+    await turned_on(server)
+    panel = await opened(server)
+    await pick(server, panel, 2, SPARE)
+    assert stored(server, "config") == {**SET_UP, "log_channel": SPARE}
+    assert [
+        options["embed"].description for _, options in server.channels[SPARE].sent
+    ] == ["📝 Partnership actions will be logged in this channel."]
+    await pick(server, panel, 2, SPARE)
+    assert len(server.channels[SPARE].sent) == 1
+    found, call = run(server, "partner_create", "https://discord.gg/good")
+    await call
+    assert server.channels[SPARE].sent[-1][1]["embed"].title == (
+        "Partnership Thread Created by Staff (Good)"
+    )
+    assert not server.channels[LOG].sent
+
+
+async def test_a_new_panel_channel_gets_a_new_panel_that_is_kept_up_to_date(server):
+    await turned_on(server)
+    panel = await opened(server)
+    await pick(server, panel, 1, SPARE)
+    assert stored(server, "config") == {**SET_UP, "panel_channel": SPARE}
+    assert stored(server, "panels") == {"message_ids": [1000], "channel_id": SPARE}
+    assert "**Partner Panel**\nIn <#4>, 1 message." in look(panel)
+    assert await posted._update_panel(GUILD, server.bot) == (
+        f"{YES} Panel updated (1 message)."
+    )
+    server.channels[SPARE].messages[1000].edit.assert_awaited_once()
+    server.channels[PANEL].messages[1000].edit.assert_not_awaited()
+    server.channels[PANEL].messages[1000].delete.assert_not_awaited()
+
+
+async def test_a_bad_cooldown_is_refused(server):
+    await turned_on(server)
+    panel = await opened(server)
+    it = await fill(server, panel, "Change Cooldown", "soon")
+    assert len(told(it)) == 1 and told(it)[0].startswith(NO)
+    assert stored(server, "config") == SET_UP
+    assert told(await fill(server, panel, "Change Cooldown", "0m")) == []
+    assert stored(server, "config") == SET_UP
+
+
+async def test_a_role_i_cannot_give_and_a_channel_i_cannot_post_in_are_refused(server):
+    await turned_on(server)
+    panel = await opened(server)
+    server.guild.get_role(SPARE_ROLE).managed = True
+    assert told(await pick(server, panel, 3, SPARE_ROLE)) == [
+        pickers.ROLE_MANAGED.format("<@&73>")
+    ]
+    assert told(await pick(server, panel, 4, SPARE_ROLE)) == []
+    closed = discord.Permissions(view_channel=True, send_messages=True)
+    server.channels[SPARE].permissions_for.return_value = closed
+    assert told(await pick(server, panel, 0, SPARE)) == [
+        f"{NO} I can't use <#4>. I need the **Embed Links, Read Message History, "
+        "Create Private Threads, Send Messages In Threads** permission there."
+    ]
+    assert told(await pick(server, panel, 1, SPARE)) == [
+        f"{NO} I can't use <#4>. I need the **Embed Links, Read Message History** "
+        "permission there."
+    ]
+    assert told(await pick(server, panel, 2, SPARE)) == [
+        f"{NO} I can't use <#4>. I need the **Embed Links** permission there."
+    ]
+    assert stored(server, "config") == {**SET_UP, "partner_manager_role_id": "73"}
+    assert defaults(panel) == [[REQUESTS], [PANEL], [LOG], [71], [73]]
+    assert not server.channels[SPARE].sent
+
+
+async def test_a_needed_setting_cannot_be_emptied_while_partnerships_are_on(server):
+    await turned_on(server)
+    panel = await opened(server)
+    for number in range(4):
+        assert told(await pick(server, panel, number, None)) == [
+            f"{NO} Partnerships need this while they are on. Select another one instead."
+        ]
+    assert stored(server, "config") == SET_UP
+
+
+async def test_another_member_cannot_use_the_panel(server):
+    await turned_on(server)
+    group(server)
+    for kind in (
+        None,
+        settings.GroupsPanel,
+        settings.PartnersPanel,
+        settings.PostedPanel,
+        settings.BlacklistPanel,
+    ):
+        panel = await opened(server, kind)
+        item = next(item for item in panel.walk_children() if hasattr(item, "callback"))
+        await use(panel, item, it := staff(server, member=8))
+        it.response.send_message.assert_awaited_once_with(
+            replies.NOT_YOURS, ephemeral=True
+        )
+        it.response.defer.assert_not_awaited()
+
+
+async def test_turn_off_asks_first_and_deletes_what_disable_deleted(server):
+    await turned_on(server)
+    group(server)
+    add(server, "Alpha", "aaa")
+    server.firebase(f"Partner/Blacklist/{GUILD}/900").set(True)
+    server.firebase(f"Partner/Cooldown/{GUILD}/{MEMBER}").set(5.0)
+    panel = await opened(server)
+    kept = server.firebase("Partner").get()
+    await use(panel, control(panel, "Turn Off"), it := answering(staff(server), False))
+    assert (it.question, it.button) == (
+        "⚠️ Turn off the partnership system? This deletes the panel, the settings, "
+        "1 group and 1 partner. Partnership threads and the blacklist are kept.",
+        "Turn Off",
+    )
+    assert server.firebase("Partner").get() == kept
+    server.channels[PANEL].messages[1000].delete.assert_not_awaited()
+
+    await use(panel, control(panel, "Turn Off"), it := answering(staff(server)))
+    assert outcome(it) == {"content": f"{YES} Partnerships turned off.", "view": None}
+    server.channels[PANEL].messages[1000].delete.assert_awaited_once()
+    assert server.firebase("Partner").get() == {
+        "Blacklist": {str(GUILD): {"900": True}},
+        "Cooldown": {str(GUILD): {str(MEMBER): 5.0}},
+    }
+    turned_off = server.channels[LOG].sent[-1][1]["embed"]
+    assert turned_off.title == "Partnership System Turned Off"
+    assert turned_off.fields[0].value == (
+        "The panel, the settings, 1 group and 1 partner"
+    )
+    assert look(panel) == lines("off", *NOT_SET) + opens(
+        "0 groups", "0 partners", NO_PANEL, "1 server"
+    )
+
+
+async def test_groups_and_partners_saved_without_setup_show_and_turn_on_posts_them(
+    server,
+):
+    group(server)
+    add(server, "Alpha", "aaa")
+    panel = await opened(server)
+    assert look(panel)[1] == "**Status**\nTurned off"
+    assert look(panel)[15:] == opens("1 group", "1 partner", NO_PANEL, "0 servers")
+    for number, chosen in enumerate((REQUESTS, PANEL, LOG, PARTNER_ROLE)):
+        await pick(server, panel, number, chosen)
+    await push(server, panel, "Turn On")
+    embeds = server.channels[PANEL].sent[0][1]["embeds"]
+    assert embeds[1].fields[0].value == "- [Alpha](https://discord.gg/aaa) "
+
+
+# The posted panel
 
 
 async def test_panel_lists_partners_by_letter(server):
-    await setup(server)
-    server.firebase(f"Partner/categories/{GUILD}/Genshin").set(
-        {"title": "Genshin Servers", "color": "#ff0000", "prefix": ">", "suffix": "<"}
-    )
+    await turned_on(server)
+    group(server, title="Genshin Servers", color="#ff0000", prefix=">", suffix="<")
     server.firebase(f"Partner/categories/{GUILD}/Empty").set({"title": "Empty"})
     add(server, "beta", "bbb")
     add(server, "Alpha", "aaa")
     add(server, "Botty", "123456")
     add(server, "Elsewhere", "eee", "Other")
-    header, listed, footer = await partner._build_panel_embeds(GUILD)
+    header, listed, footer = await posted._build_panel_embeds(GUILD)
     assert (listed.title, listed.color.value) == ("Genshin Servers", 0xFF0000)
     assert [(field.name, field.value) for field in listed.fields] == [
         (
@@ -400,678 +823,1133 @@ async def test_panel_lists_partners_by_letter(server):
             "> [Botty](https://discord.com/oauth2/authorize?client_id=123456) <",
         )
     ]
-    assert (
-        header.description
-        == "Use /partner edit-panel and choose `Header` to edit this embed."
+    assert header.description == (
+        "Staff can write this embed in /partner settings. Press **Manage Panel**, "
+        "then **Edit Header**."
     )
-    assert (
-        footer.description
-        == "Use /partner edit-panel and choose `Footer` to edit this embed."
+    assert footer.description == (
+        "Staff can write this embed in /partner settings. Press **Manage Panel**, "
+        "then **Edit Footer**."
     )
     assert footer.footer.text == "⚡ Panel automatically updated • Powered by Fischl"
 
 
 async def test_long_groups_split_into_fields_embeds_and_messages(server):
-    await setup(server)
+    await turned_on(server)
     server.firebase(f"Partner/categories/{GUILD}/Genshin").set({"title": "G"})
     for number in range(260):
         add(
             server, f"{chr(65 + number % 26)}{'n' * 40}{number}", "c" * 30 + str(number)
         )
-    embeds = await partner._build_panel_embeds(GUILD)
+    embeds = await posted._build_panel_embeds(GUILD)
     fields = [field for embed in embeds[1:-1] for field in embed.fields]
     assert all(len(field.value) <= 1024 for field in fields)
     assert sum(field.value.count("\n") + 1 for field in fields) == 260
     assert fields[0].name.startswith("A - ") and fields[-1].name.endswith(" - Z")
     assert all(len(embed.fields) <= 25 for embed in embeds)
-    messages = partner._group_embeds_by_message_limit(embeds)
+    messages = posted._group_embeds_by_message_limit(embeds)
     assert len(messages) > 1
     assert [embed for message in messages for embed in message] == embeds
     assert all(
         len(message) == 1
-        or sum(partner._calculate_embed_size(embed) for embed in message) <= 6000
+        or sum(posted._calculate_embed_size(embed) for embed in message) <= 6000
         for message in messages
     )
 
-    found, call = run(server, "partner_send_panel")
-    await call
-    panel = server.firebase(f"Partner/panels/{GUILD}").get()
-    assert len(panel["message_ids"]) == len(messages)
+    panel = await opened(server, settings.PostedPanel)
+    assert told(await push(server, panel, "Send Panel")) == []
+    sent = stored(server, "panels")
+    assert len(sent["message_ids"]) == len(messages)
     views = [options["view"] for _, options in server.channels[PANEL].sent[1:]]
     assert [view is not None for view in views] == [False] * (len(messages) - 1) + [
         True
     ]
-    assert said(found) == (
-        f"{partner.YES} Panel sent to <#2> ({len(messages)} messages). "
-        "Panels sent before this one no longer update.",
-        True,
+    assert look(panel)[1].startswith(
+        f"**Posted Panel**\nIn <#2>, {len(messages)} messages.\n"
     )
 
 
-async def test_send_panel_needs_setup_a_channel_and_hides_errors(server, caplog):
-    found, call = run(server, "partner_send_panel")
-    await call
-    assert said(found) == (partner.not_set_up(), True)
-    await setup(server)
-    panel = server.channels[PANEL]
-    panel.send = AsyncMock(side_effect=RuntimeError("secret detail"))
-    found, call = run(server, "partner_send_panel")
-    await call
-    assert said(found) == (
-        f"{partner.NO} I couldn't send the panel. Check that I can send messages and "
-        "embed links in <#2>, and that every color and image link in your groups is valid.",
-        True,
+async def test_no_message_gets_more_than_ten_embeds(server):
+    await turned_on(server)
+    for number in range(14):
+        group(server, f"g{number:02}")
+        add(server, "Alpha", "aaa", f"g{number:02}")
+    messages = posted._group_embeds_by_message_limit(
+        await posted._build_panel_embeds(GUILD)
     )
-    assert "secret detail" in caplog.text
-    del server.channels[PANEL]
-    found, call = run(server, "partner_send_panel")
-    await call
-    assert said(found) == (
-        f"{partner.NO} The panel channel no longer exists. Pick a new one with /partner setup.",
-        True,
-    )
+    assert [len(message) for message in messages] == [10, 6]
+
+
+async def test_a_partner_too_long_for_a_field_is_left_out_and_never_hangs(server):
+    group(server, prefix="p" * 970)
+    members = [
+        {"name": name, "invite": "abcdefghijklmnop"}
+        for name in ("alpha", "zeta" * 5, "漢字" * 10)
+    ]
+    found = posted.letter_fields(members, stored(server, "categories")["Genshin"])
+    assert [name for name, _ in found] == ["A - Z"]
+    assert found[0][1].endswith("[alpha](https://discord.gg/abcdefghijklmnop) ")
 
 
 async def test_update_edits_in_place_sends_what_is_missing_and_deletes_extras(server):
-    await setup(server)
+    await turned_on(server)
     panel = server.channels[PANEL]
     extra = await panel.send()
     server.firebase(f"Partner/panels/{GUILD}").set(
         {"message_ids": [1000, extra.id, 5], "channel_id": PANEL}
     )
-    assert await partner._update_panel(GUILD, server.bot) == (
-        f"{partner.YES} Panel updated (1 message)."
+    assert await posted._update_panel(GUILD, server.bot) == (
+        f"{YES} Panel updated (1 message)."
     )
     panel.messages[1000].edit.assert_awaited_once()
     extra.delete.assert_awaited_once()
     assert server.firebase(f"Partner/panels/{GUILD}/message_ids").get() == [1000]
 
     del panel.messages[1000]
-    await partner._update_panel(GUILD, server.bot)
+    await posted._update_panel(GUILD, server.bot)
     assert server.firebase(f"Partner/panels/{GUILD}/message_ids").get() == [1002]
 
 
-async def test_update_needs_setup_and_a_panel(server):
-    found, call = run(server, "partner_update_panel")
-    await call
-    assert said(found) == (
-        f"{partner.NO} The partnership system isn't set up in this server yet. "
-        "An admin can turn it on with /partner setup.",
-        True,
-    )
-    assert await partner._update_panel(GUILD, server.bot) is None
-    await setup(server)
-    found, call = run(server, "partner_update_panel")
-    await call
-    assert said(found) == (f"{partner.YES} Panel updated (1 message).", True)
+async def test_the_panel_of_the_old_setup_is_updated_in_place(server):
+    assert await posted._update_panel(GUILD, server.bot) is None
+    await turned_on(server)
+    assert stored(server, "panels") == {"message_id": 1000, "channel_id": PANEL}
+    panel = await opened(server, settings.PostedPanel)
+    assert look(panel) == [
+        "## Partner Panel\nThe message in your panel channel that lists your "
+        "partners between a header and a footer, with the **Request Partnership** "
+        "button under it.",
+        "**Posted Panel**\nIn <#2>, 1 message.\n-# **Send Panel** posts a new one in "
+        "<#2>. A panel sent before it stays where it is and no longer updates.",
+        "[Send Panel]",
+        "**Update**\nThe panel updates by itself when partners, groups or these "
+        "settings change. You can also update it now.",
+        "[Update Now]",
+        "**Header**\nNot written yet. The panel shows a hint in its place.",
+        "[Edit Header]",
+        "**Footer**\nNot written yet. The panel shows a hint in its place.",
+        "[Edit Footer]",
+    ]
+    assert told(await push(server, panel, "Update Now")) == [
+        f"{YES} Panel updated (1 message)."
+    ]
+    server.channels[PANEL].messages[1000].edit.assert_awaited_once()
+    assert stored(server, "panels") == {"message_ids": [1000], "channel_id": PANEL}
+
+
+async def test_send_panel_hides_errors_and_needs_its_channel(server, caplog):
+    await turned_on(server)
     server.firebase(f"Partner/panels/{GUILD}").delete()
-    found, call = run(server, "partner_update_panel")
-    await call
-    assert said(found) == (
-        f"{partner.NO} There is no panel yet. Send one with /partner send-panel.",
-        True,
-    )
+    panel = await opened(server, settings.PostedPanel)
+    assert look(panel)[1].startswith("**Posted Panel**\nNot sent yet.\n")
+    assert "[Update Now]" not in look(panel)
+    place = server.channels[PANEL]
+    send = place.send
+    place.send = AsyncMock(side_effect=RuntimeError("secret detail"))
+    assert told(await push(server, panel, "Send Panel")) == [
+        f"{NO} I couldn't send the panel. Check that I can send messages and "
+        "embed links in <#2>, and that every color and image link in your groups "
+        "is valid."
+    ]
+    assert "secret detail" in caplog.text and stored(server, "panels") is None
+    place.send = send
+    assert told(await push(server, panel, "Send Panel")) == []
+    assert stored(server, "panels") == {"message_ids": [1001], "channel_id": PANEL}
+    sent = server.channels[LOG].sent[-1][1]["embed"]
+    assert sent.title == "Panel Sent"
+    assert [(field.name, field.value) for field in sent.fields] == [
+        ("Channel", "<#2>"),
+        ("Message Count", "1"),
+        ("Embed Count", "2"),
+    ]
+
+    del server.channels[PANEL]
+    await panel.refresh()
+    assert look(panel)[1].startswith("**Posted Panel**\nIts channel no longer exists.")
+    assert told(await push(server, panel, "Send Panel")) == [
+        f"{NO} The panel channel is not set or no longer exists. Select one in "
+        "/partner settings."
+    ]
+    assert told(await push(server, panel, "Update Now")) == [
+        f"{NO} The panel's channel no longer exists. Send a new panel with "
+        "**Send Panel**."
+    ]
 
 
 async def test_a_failed_panel_update_is_logged_and_never_shown(server, caplog):
-    await setup(server)
-    await group(server)
-    add(server, "Alpha", "aaa")
+    await turned_on(server)
+    group(server)
+    alpha = add(server, "Alpha", "aaa")
     add(server, "Beta", "bbb")
     server.firebase(f"Partner/categories/{GUILD}/Genshin/color").set("secret detail")
     failure = (
-        f"{partner.NO} I couldn't update the panel. Check that I can send messages and "
+        f"{NO} I couldn't update the panel. Check that I can send messages and "
         "embed links in <#2>, and that every color and image link in your groups is "
-        "valid, then use /partner update-panel."
+        "valid. Then open /partner settings, press **Manage Panel** and **Update Now**."
     )
-    assert await partner._update_panel(GUILD, server.bot) == failure
-    assert not partner.updated(failure) and partner.trouble(failure) == f"\n{failure}"
+    assert await posted._update_panel(GUILD, server.bot) == failure
+    assert not posted.updated(failure) and posted.trouble(failure) == failure
     assert "secret detail" in caplog.text
     assert "Partnership panel update failed in server 77" in caplog.text
-    found, call = run(server, "partner_update_panel")
-    await call
-    assert said(found) == (failure, True)
-    found, call = run(server, "remove_partner", "Alpha")
-    await call
-    assert said(found) == (
-        f"{partner.YES} **Alpha** was removed from the partners.\n{failure}",
-        True,
+    panel = await opened(server, settings.PostedPanel)
+    assert told(await push(server, panel, "Update Now")) == [failure]
+    panel = await opened(server, settings.PartnersPanel)
+    await use(panel, control(panel, "Remove Partner"), it := answering(staff(server)))
+    assert outcome(it)["content"] == (
+        f"{YES} **Alpha** was removed from the partners.\n{failure}"
     )
+    assert alpha.get() is None
 
 
-async def test_update_says_when_the_panel_channel_is_gone(server):
-    await setup(server)
-    del server.channels[PANEL]
-    found, call = run(server, "partner_update_panel")
-    await call
-    assert said(found) == (
-        f"{partner.NO} The panel's channel no longer exists. "
-        "Send a new panel with /partner send-panel.",
-        True,
-    )
+async def test_the_panel_under_settings_needs_partnerships_on(server):
+    panel = await opened(server, settings.PostedPanel)
+    assert look(panel)[1:] == ["**Panel**\nTurn partnerships on to send a panel."]
+    await turned_on(server)
+    off = f"{NO} Partnerships are turned off in this server. Turn them on first."
+    for label in ("Send Panel", "Update Now"):
+        await panel.refresh()
+        server.firebase(f"Partner/config/{GUILD}").delete()
+        assert told(await push(server, panel, label)) == [off]
+        await turned_on(server)
+    assert len(server.channels[PANEL].sent) == 3
 
 
-async def test_add_partner_checks_the_invite(server):
-    await setup(server)
-    await group(server)
-    found, call = run(
-        server, "add_partner", "Nope", "https://discord.gg/good", "Missing"
-    )
-    await call
-    assert said(found) == (
-        f"{partner.NO} That group doesn't exist. Pick one from the list, "
-        "or create it with /partner add-group.",
-        True,
-    )
-    found, call = run(
-        server, "add_partner", "Gone", "https://discord.gg/gone", "Genshin"
-    )
-    await call
-    assert said(found) == (partner.BAD_INVITE, True)
-    found, call = run(
-        server, "add_partner", "Short", "https://discord.gg/short", "Genshin"
-    )
-    await call
-    assert said(found) == (
-        f"{partner.NO} That invite link expires. Use one that never expires.",
-        True,
-    )
-    assert server.firebase(f"Partner/partners/{GUILD}").get() is None
+async def designed(server, panel, label):
+    """Opens the designer from a panel; gives its screen."""
+    it = await push(server, panel, label)
+    return it.followup.send.await_args.kwargs["view"]
 
-    rep = MagicMock()
-    rep.add_roles = AsyncMock()
-    found, call = run(
-        server, "add_partner", "Good", "https://discord.gg/good", "Genshin", rep
+
+async def write(server, screen, label, *values):
+    """Opens one of the designer's forms, types the values and sends it."""
+    await use(screen, control(screen, label), it := staff(server))
+    form = it.response.send_modal.await_args.args[0]
+    await typed(form, *values).on_submit(staff(server))
+    return form
+
+
+@pytest.mark.parametrize("name", ["header", "footer"])
+async def test_header_and_footer_are_designed_and_read_by_the_panel(server, name):
+    await turned_on(server)
+    legacy = {"title": "Old", "color": "ff0000", "image": "https://cdn/old.png"}
+    section = server.firebase(f"Partner/config/{GUILD}/embed/{name}")
+    section.set(legacy)
+    panel = await opened(server, settings.PostedPanel)
+    label = f"Edit {name.capitalize()}"
+    assert look(panel)[5 if name == "header" else 7] == (
+        f"**{name.capitalize()}**\nOpens with a preview."
     )
-    await call
-    assert said(found) == (
-        f"{partner.YES} Partner server added to the group `Genshin`.",
-        True,
+
+    screen = await designed(server, panel, label)
+    assert screen.editor.title == f"Panel {name.capitalize()}"
+    assert screen.editor.parts == (
+        "title",
+        "description",
+        "color",
+        "thumbnail",
+        "image",
     )
-    rep.add_roles.assert_awaited_once()
-    (saved,) = server.firebase(f"Partner/partners/{GUILD}").get().values()
-    assert {**saved, "created_at": 0} == {
-        "name": "Good",
-        "invite": "good",
-        "member_count": 55,
-        "staff_id": MEMBER,
-        "created_at": 0,
-        "category": "Genshin",
+    await use(screen, control(screen, "Save"), staff(server))
+    assert section.get() == legacy
+    assert not server.channels[LOG].sent
+    server.channels[PANEL].messages[1000].edit.assert_not_awaited()
+
+    screen = await designed(server, panel, label)
+    form = await write(server, screen, "Edit Text", "New", "Partner with us")
+    assert [box.default for box in form.children] == ["Old", None]
+    await use(screen, control(screen, "Save"), staff(server))
+    assert section.get() == {**legacy, "title": "New", "description": "Partner with us"}
+    embeds = server.channels[PANEL].messages[1000].edit.await_args.kwargs["embeds"]
+    shown = embeds[0 if name == "header" else -1]
+    assert (shown.title, shown.description, shown.color.value, shown.image.url) == (
+        "New",
+        "Partner with us",
+        0xFF0000,
+        "https://cdn/old.png",
+    )
+    logged = server.channels[LOG].sent[-1][1]["embed"]
+    assert logged.title == f"Panel Edited ({name.capitalize()})"
+    assert {field.name: field.value for field in logged.fields} == {
+        "title": "New",
+        "description": "Partner with us",
     }
+
+    screen = await designed(server, panel, label)
+    await write(server, screen, "Edit Text", "", "")
+    await write(server, screen, "Edit Images", "", "")
+    await use(screen, control(screen, "Save"), staff(server))
+    assert section.get() == {"color": "ff0000"}
+    embeds = server.channels[PANEL].messages[1000].edit.await_args.kwargs["embeds"]
+    assert embeds[0 if name == "header" else -1].description.startswith(
+        "Staff can write this embed in /partner settings."
+    )
+    assert look(panel)[5 if name == "header" else 7].endswith(
+        "Not written yet. The panel shows a hint in its place."
+    )
+
+
+async def test_editing_the_header_needs_manage_messages_as_edit_panel_did(server):
+    await turned_on(server)
+    panel = await opened(server, settings.PostedPanel)
+    for label in ("Edit Header", "Edit Footer"):
+        it = await push(server, panel, label, manage_messages=False)
+        assert told(it) == [
+            f"{NO} You need the **Manage Messages** permission to use this."
+        ]
+    assert told(await push(server, panel, "Update Now", manage_messages=False)) == [
+        f"{YES} Panel updated (1 message)."
+    ]
+    assert told(await push(server, panel, "Send Panel", manage_messages=False)) == []
+
+
+# Groups
+
+
+GROUPS_INTRO = (
+    "## Partner Groups\nEach group is one embed on the partner panel, with its own "
+    "title, color and partners."
+)
+ADD_GROUP = (
+    "**Add Group**\nA group has a short name for staff, made of letters, numbers, "
+    "underscores and hyphens, and a title that the panel shows."
+)
+
+
+def group_lines(name, title, shade, picture, before, after, count):
+    """Gives the lines of one opened group."""
+    return [
+        GROUPS_INTRO,
+        f"**Group Name**\n`{name}`\n-# Only staff see the name. The panel shows the title.",
+        "[Change Name]",
+        f"**Look**\nTitled **{title}**, {shade}, {picture}",
+        "[Edit Look]",
+        f"**Text Around Each Partner**\nBefore, {before}. After, {after}.",
+        "[Change Text]",
+        f"**Remove Group**\nDeletes this group and its {count}.",
+        "[Remove Group]",
+        "**All Groups**\nGo back to the list of groups.",
+        "[Show Groups]",
+    ]
+
+
+async def test_a_group_is_added_and_opens_with_the_usual_look(server):
+    await turned_on(server)
+    panel = await opened(server, settings.GroupsPanel)
+    assert look(panel) == [GROUPS_INTRO, ADD_GROUP, "[Add Group]"]
+    it = await fill(server, panel, "Add Group", " Genshin ", "")
+    assert told(it) == []
+    saved = stored(server, "categories")["Genshin"]
+    assert isinstance(saved.pop("created_at"), float)
+    assert saved == {
+        "title": "Genshin",
+        "color": "#5865F2",
+        "prefix": "-",
+        "suffix": "",
+    }
+    assert look(panel) == group_lines(
+        "Genshin", "Genshin", "Blurple", "no thumbnail", "`-`", "nothing", "0 partners"
+    )
+    created = server.channels[LOG].sent[-1][1]["embed"]
+    assert created.title == "Group Created"
+    assert [(field.name, field.value) for field in created.fields] == [
+        ("Group Name", "Genshin"),
+        ("Title", "Genshin"),
+        ("Color", "#5865F2"),
+        ("Prefix", "-"),
+        ("Suffix", "None"),
+        ("Thumbnail", "None"),
+    ]
+
+    await push(server, panel, "Show Groups")
+    await fill(server, panel, "Add Group", "HSR", "Star *Rail*")
+    assert stored(server, "categories")["HSR"]["title"] == "Star *Rail*"
+    await push(server, panel, "Show Groups")
+    add(server, "Alpha", "aaa", "HSR")
+    await panel.refresh()
+    assert look(panel) == [
+        GROUPS_INTRO,
+        ADD_GROUP,
+        "[Add Group]",
+        "**Genshin**\n`Genshin`, 0 partners",
+        "[Manage Group]",
+        "**Star \\*Rail\\***\n`HSR`, 1 partner",
+        "[Manage Group]",
+    ]
+    await push(server, panel, "Manage Group", 1)
+    assert look(panel)[1].startswith("**Group Name**\n`HSR`\n")
+
+
+async def test_groups_need_a_plain_new_name(server):
+    panel = await opened(server, settings.GroupsPanel)
+    group(server)
+    for name, refusal in (
+        ("bad name!", settings.BAD_NAME),
+        ("a/b", settings.BAD_NAME),
+        ("genshin", settings.NAME_TAKEN),
+    ):
+        assert told(await fill(server, panel, "Add Group", name, "")) == [refusal]
+    assert settings.BAD_NAME == (
+        f"{NO} A group name can only have letters, numbers, underscores and hyphens."
+    )
+    assert settings.NAME_TAKEN == f"{NO} A group with that name already exists."
+    assert list(stored(server, "categories")) == ["Genshin"]
+    await panel.refresh()
+    await push(server, panel, "Manage Group")
+    group(server, "HSR")
+    for name, refusal in (
+        ("no spaces", settings.BAD_NAME),
+        ("hsr", settings.NAME_TAKEN),
+    ):
+        assert told(await fill(server, panel, "Change Name", name)) == [refusal]
+    assert sorted(stored(server, "categories")) == ["Genshin", "HSR"]
+
+
+async def test_a_group_is_renamed_with_its_partners_and_keeps_everything_else(server):
+    await turned_on(server)
+    record = {"title": "Genshin Servers", "color": "ff0000", "created_at": 5.5}
+    server.firebase(f"Partner/categories/{GUILD}/Genshin").set(record)
+    alpha, other = add(server, "Alpha", "aaa"), add(server, "Other", "ooo", "HSR")
+    panel = await opened(server, settings.GroupsPanel)
+    await push(server, panel, "Manage Group")
+    assert look(panel) == group_lines(
+        "Genshin",
+        "Genshin Servers",
+        "#ff0000",
+        "no thumbnail",
+        "nothing",
+        "nothing",
+        "1 partner",
+    )
+    assert told(await fill(server, panel, "Change Name", "genshin")) == []
+    assert stored(server, "categories") == {"genshin": record}
+    assert alpha.get()["category"] == "genshin" and other.get()["category"] == "HSR"
+    assert look(panel)[1].startswith("**Group Name**\n`genshin`\n")
+    server.channels[PANEL].messages[1000].edit.assert_awaited_once()
+    renamed = server.channels[LOG].sent[-1][1]["embed"]
+    assert renamed.title == "Group Edited"
+    assert [(field.name, field.value) for field in renamed.fields] == [
+        ("Original Name", "Genshin"),
+        ("New Name", "genshin"),
+    ]
+    assert told(await fill(server, panel, "Change Name", "genshin")) == []
+    assert len(server.channels[LOG].sent) == 1
+
+
+async def test_the_text_around_each_partner_is_two_plain_boxes(server):
+    await turned_on(server)
+    group(server)
+    add(server, "Alpha", "aaa")
+    panel = await opened(server, settings.GroupsPanel)
+    await push(server, panel, "Manage Group")
+    it = await push(server, panel, "Change Text")
+    form = it.response.send_modal.await_args.args[0]
+    assert [(box.label, box.default, box.required) for box in form.children] == [
+        ("Text Before Each Partner", "-", False),
+        ("Text After Each Partner", None, False),
+    ]
+    assert told(await fill(server, panel, "Change Text", " > , ", " < ")) == []
+    saved = stored(server, "categories")["Genshin"]
+    assert (saved["prefix"], saved["suffix"]) == ("> ,", "<")
+    assert look(panel)[5] == "**Text Around Each Partner**\nBefore, `> ,`. After, `<`."
+    embeds = server.channels[PANEL].messages[1000].edit.await_args.kwargs["embeds"]
+    assert embeds[1].fields[0].value == "> , [Alpha](https://discord.gg/aaa) <"
+    await fill(server, panel, "Change Text", "", "")
+    saved = stored(server, "categories")["Genshin"]
+    assert (saved["prefix"], saved["suffix"]) == ("", "")
+    assert look(panel)[5].endswith("Before, nothing. After, nothing.")
+
+
+async def test_a_groups_look_is_designed_and_read_by_the_panel(server):
+    await turned_on(server)
+    legacy = {
+        "title": "Genshin Servers",
+        "color": "ff0000",
+        "prefix": ">",
+        "suffix": "",
+    }
+    server.firebase(f"Partner/categories/{GUILD}/Genshin").set(legacy)
+    add(server, "Alpha", "aaa")
+    panel = await opened(server, settings.GroupsPanel)
+    await push(server, panel, "Manage Group")
+
+    screen = await designed(server, panel, "Edit Look")
+    assert screen.editor.title == "Group Embed"
+    assert screen.editor.parts == ("title", "color", "thumbnail")
+    await use(screen, control(screen, "Save"), staff(server))
+    assert stored(server, "categories") == {"Genshin": legacy}
+
+    screen = await designed(server, panel, "Edit Look")
+    await write(server, screen, "Edit Text", "Friends")
+    await write(server, screen, "Edit Images", "https://cdn/thumb.png")
+    await use(screen, control(screen, "Save"), staff(server))
+    changed = {**legacy, "title": "Friends", "thumbnail": "https://cdn/thumb.png"}
+    assert stored(server, "categories") == {"Genshin": changed}
+    embeds = server.channels[PANEL].messages[1000].edit.await_args.kwargs["embeds"]
+    assert (embeds[1].title, embeds[1].color.value, embeds[1].thumbnail.url) == (
+        "Friends",
+        0xFF0000,
+        "https://cdn/thumb.png",
+    )
+    assert look(panel)[3] == "**Look**\nTitled **Friends**, #ff0000, a thumbnail"
+
+    screen = await designed(server, panel, "Edit Look")
+    await write(server, screen, "Edit Text", "")
+    await write(server, screen, "Edit Images", "")
+    menu = next(item for item in screen.walk_children() if hasattr(item, "options"))
+    teal = staff(server)
+    teal.data = {"values": [f"{pickers.COLORS['teal']}"]}
+    await use(screen, menu, teal)
+    await use(screen, control(screen, "Save"), staff(server))
+    saved = stored(server, "categories")["Genshin"]
+    assert saved == {**legacy, "title": "Genshin", "color": "#1abc9c"}
+    assert posted.is_color(saved["color"])
+    assert look(panel)[3] == "**Look**\nTitled **Genshin**, Teal, no thumbnail"
+
+
+async def test_remove_group_asks_first_and_takes_its_partners_with_it(server):
+    await turned_on(server)
+    group(server)
+    group(server, "HSR")
+    add(server, "Alpha", "aaa")
+    add(server, "Beta", "bbb")
+    kept = add(server, "Other", "ooo", "HSR")
+    panel = await opened(server, settings.GroupsPanel)
+    await push(server, panel, "Manage Group")
+    before = server.firebase("Partner").get()
+    await use(
+        panel, control(panel, "Remove Group"), it := answering(staff(server), False)
+    )
+    assert (it.question, it.button) == (
+        "⚠️ Delete the group `Genshin` and its 2 partners? This can't be undone.",
+        "Delete Group",
+    )
+    assert server.firebase("Partner").get() == before
+
+    await use(panel, control(panel, "Remove Group"), it := answering(staff(server)))
+    assert outcome(it) == {
+        "content": f"{YES} Group `Genshin` and its 2 partners were deleted.",
+        "view": None,
+    }
+    assert list(stored(server, "categories")) == ["HSR"]
+    assert stored(server, "partners") == {kept.key: kept.get()}
+    removed = server.channels[LOG].sent[-1][1]["embed"]
+    assert removed.title == "Group Removed"
+    assert [(field.name, field.value) for field in removed.fields] == [
+        ("Group Name", "Genshin"),
+        ("Partners Deleted", "2"),
+    ]
+    assert look(panel)[3:] == ["**HSR**\n`HSR`, 1 partner", "[Manage Group]"]
+
+
+async def test_a_stored_text_longer_than_its_box_is_kept_unless_it_is_changed(server):
+    name, before = "n" * 150, "b" * 150
+    group(server, name, prefix=before, suffix="s")
+    panel = await opened(server, settings.GroupsPanel)
+    await push(server, panel, "Manage Group")
+    it = await push(server, panel, "Change Text")
+    boxes = it.response.send_modal.await_args.args[0].children
+    assert [box.default for box in boxes] == [before[:100], "s"]
+    await fill(server, panel, "Change Text", before[:100], "t")
+    saved = stored(server, "categories")[name]
+    assert (saved["prefix"], saved["suffix"]) == (before, "t")
+    await fill(server, panel, "Change Name", name[:100])
+    assert list(stored(server, "categories")) == [name]
+    await fill(server, panel, "Change Name", "short")
+    assert list(stored(server, "categories")) == ["short"]
+
+
+async def test_a_group_deleted_meanwhile_is_not_brought_back(server):
+    group(server)
+    panel = await opened(server, settings.GroupsPanel)
+    await push(server, panel, "Manage Group")
+    server.firebase(f"Partner/categories/{GUILD}").delete()
+    gone = f"{NO} That group no longer exists."
+    assert told(await fill(server, panel, "Change Name", "New")) == [gone]
+    group(server)
+    await panel.refresh()
+    await push(server, panel, "Manage Group")
+    screen = await designed(server, panel, "Edit Look")
+    server.firebase(f"Partner/categories/{GUILD}").delete()
+    await write(server, screen, "Edit Text", "Friends")
+    await use(screen, control(screen, "Save"), it := staff(server))
+    assert stored(server, "categories") is None
+
+
+# Partners
+
+
+PARTNERS_INTRO = (
+    "## Partners\nThe servers and bots listed on your partner panel, by group."
+)
+ADDING = [
+    "**Add Partner**\nTakes a server's invite link that never expires, or a bot's "
+    "application ID.",
+    "[Add Partner]",
+    "**Add Many Partners**\nTakes a list with one partner on each line, written as "
+    "`[Server Name](invite link)`.",
+    "[Add Many]",
+]
+GIVE_ROLE = [
+    "**Give Partner Role**\nSelect a partner's representative to give them <@&71>.",
+    "<Select a member>",
+]
+
+
+async def test_partners_need_a_group_first(server):
+    panel = await opened(server, settings.PartnersPanel)
+    assert look(panel) == [
+        PARTNERS_INTRO,
+        "**Group**\nThere are no groups yet. A partner goes into a group, so add one "
+        "under **Manage Groups** first.",
+    ]
+
+
+async def test_the_only_group_is_chosen_and_a_partner_is_added_to_it(server):
+    await turned_on(server)
+    group(server)
+    panel = await opened(server, settings.PartnersPanel)
+    assert look(panel) == [
+        PARTNERS_INTRO,
+        "**Group**\nShowing **Genshin**.",
+        "<Select a group>",
+        *ADDING,
+        *GIVE_ROLE,
+    ]
+    it = await fill(server, panel, "Add Partner", " Good ", " https://discord.gg/good ")
+    assert told(it) == []
     assert server.invites[-1] == (
         "good",
         {"with_counts": "true", "with_expiration": "true"},
     )
-    log = server.channels[LOG].sent[-1][1]["embed"]
-    assert log.title == "Partner Added"
-    assert [field.name for field in log.fields] == [
-        "Server Name",
-        "Invite Code",
-        "Group",
-        "Member Count",
+    (saved,) = stored(server, "partners").values()
+    assert isinstance(saved.pop("created_at"), int)
+    assert saved == {
+        "name": "Good",
+        "invite": "good",
+        "member_count": 55,
+        "staff_id": MEMBER,
+        "category": "Genshin",
+    }
+    assert look(panel)[9:] == [
+        "**Good**\n<https://discord.gg/good>\n-# In Genshin",
+        "[Remove Partner]",
     ]
-    assert server.channels[PANEL].messages[1000].edit.await_count == 1
+    server.channels[PANEL].messages[1000].edit.assert_awaited_once()
+    added = server.channels[LOG].sent[-1][1]["embed"]
+    assert added.title == "Partner Added"
+    assert [(field.name, field.value) for field in added.fields] == [
+        ("Server Name", "Good"),
+        ("Invite Code", "good"),
+        ("Group", "Genshin"),
+        ("Member Count", "55"),
+    ]
+
+
+async def test_add_partner_checks_the_invite(server):
+    group(server)
+    panel = await opened(server, settings.PartnersPanel)
+    for name, link, refusal in (
+        ("Gone", "https://discord.gg/gone", posted.BAD_INVITE),
+        (
+            "Short",
+            "short",
+            f"{NO} That invite link expires. Use one that never expires.",
+        ),
+        ("  ", "good", f"{NO} Type the partner's name."),
+    ):
+        assert told(await fill(server, panel, "Add Partner", name, link)) == [refusal]
+    assert stored(server, "partners") is None
+    with patch.dict(INVITES, {"groupchat": (200, {"channel": {"id": "1"}})}):
+        assert told(await fill(server, panel, "Add Partner", "GC", "groupchat")) == []
+    (saved,) = stored(server, "partners").values()
+    assert (saved["invite"], saved["member_count"]) == ("groupchat", 0)
 
 
 async def test_add_partner_takes_a_bot_id_without_asking_discord(server):
-    await setup(server)
-    await group(server)
-    found, call = run(server, "add_partner", "Botty", "123456", "Genshin")
-    await call
-    assert said(found) == (
-        f"{partner.YES} Bot partner added to the group `Genshin`.",
-        True,
-    )
-    (saved,) = server.firebase(f"Partner/partners/{GUILD}").get().values()
+    await turned_on(server)
+    group(server)
+    panel = await opened(server, settings.PartnersPanel)
+    assert told(await fill(server, panel, "Add Partner", "Botty", "123456")) == []
+    (saved,) = stored(server, "partners").values()
     assert (saved["invite"], saved["member_count"]) == ("123456", "N/A")
     assert server.invites == []
     assert server.channels[LOG].sent[-1][1]["embed"].title == "Bot Partner Added"
-
-
-async def test_add_partner_stops_when_the_role_cannot_be_given(server):
-    await setup(server)
-    await group(server)
-    rep = MagicMock()
-    rep.mention = "<@9>"
-    rep.add_roles = AsyncMock(side_effect=RuntimeError)
-    found, call = run(
-        server, "add_partner", "Good", "https://discord.gg/good", "Genshin", rep
+    assert look(panel)[9] == (
+        "**Botty**\n<https://discord.com/oauth2/authorize?client_id=123456>\n"
+        "-# In Genshin"
     )
-    await call
-    assert said(found) == (
-        f"{partner.NO} I couldn't give <@9> the partner role. Check that they are in "
-        "this server and that the role still exists below my highest role.",
-        True,
+
+
+async def test_changing_partners_needs_manage_messages_as_the_old_commands_did(server):
+    await turned_on(server)
+    group(server)
+    add(server, "Alpha", "aaa")
+    panel = await opened(server, settings.PartnersPanel)
+    needs = [f"{NO} You need the **Manage Messages** permission to use this."]
+    limited = {"manage_messages": False}
+    assert (
+        told(await fill(server, panel, "Add Partner", "Good", "good", **limited))
+        == needs
     )
-    assert server.firebase(f"Partner/partners/{GUILD}").get() is None
+    assert told(await fill(server, panel, "Add Many", "[A](b)", **limited)) == needs
+    assert told(await push(server, panel, "Remove Partner", **limited)) == needs
+    member = MagicMock(spec=discord.Member, add_roles=AsyncMock())
+    select = selects(panel)[1]
+    select._values = [member]
+    await use(panel, select, it := staff(server, **limited))
+    assert told(it) == needs
+    member.add_roles.assert_not_awaited()
+    assert len(stored(server, "partners")) == 1 and server.invites == []
 
 
-async def test_mass_add_reads_links_and_reports_bad_lines(server):
-    await setup(server)
-    await group(server)
-    lines = [
-        "[Alpha](https://discord.gg/aaa)",
-        "",
-        "nonsense",
-        "- [Beta](https://discord.com/invite/bbb/x)",
-        "[Gamma](https://example.com/ccc/)",
-        "[Empty](discord.gg/)",
-    ] + ["bad"] * 5
-    found, call = run(server, "partner_mass_add", "Genshin", "\n".join(lines))
-    await call
-    saved = server.firebase(f"Partner/partners/{GUILD}").get().values()
-    assert [(one["name"], one["invite"], one["member_count"]) for one in saved] == [
-        ("Alpha", "aaa", 0),
-        ("Beta", "bbb", 0),
-        ("Gamma", "ccc", 0),
-    ]
-    assert said(found)[0] == (
-        f"{partner.YES} Added 3 partners to the group `Genshin`.\n\n**Skipped Lines**\n"
-        "Line 3 isn't written as `[Server Name](invite link)`.\n"
-        "Line 6 has no invite link.\n"
+async def test_add_many_reads_links_and_reports_bad_lines(server):
+    await turned_on(server)
+    group(server)
+    panel = await opened(server, settings.PartnersPanel)
+    content = "\n".join(
+        [
+            "- [One](https://discord.gg/one)",
+            "",
+            "[Two](https://discord.com/invite/two/)",
+            "no link here",
+            "[Three](three)",
+            f"[{'n' * 101}](long)",
+            "bad 2",
+            "bad 3",
+            "bad 4",
+            "bad 5",
+            "bad 6",
+        ]
+    )
+    it = await fill(server, panel, "Add Many", content)
+    assert told(it) == [
+        f"{YES} Added 3 partners.\n\n**Skipped Lines**\n"
+        "Line 4 isn't written as `[Server Name](invite link)`.\n"
+        "Line 6 needs a name of 1 to 100 characters.\n"
         "Line 7 isn't written as `[Server Name](invite link)`.\n"
         "Line 8 isn't written as `[Server Name](invite link)`.\n"
         "Line 9 isn't written as `[Server Name](invite link)`.\n"
         "and 2 more."
+    ]
+    saved = sorted(
+        (one["name"], one["invite"], one["member_count"], one["category"])
+        for one in stored(server, "partners").values()
     )
-    log = server.channels[LOG].sent[-1][1]["embed"]
-    assert log.title == "Partners Mass Added"
-    assert [(field.name, field.value) for field in log.fields] == [
+    assert saved == [
+        ("One", "one", 0, "Genshin"),
+        ("Three", "three", 0, "Genshin"),
+        ("Two", "two", 0, "Genshin"),
+    ]
+    assert server.invites == []
+    logged = server.channels[LOG].sent[-1][1]["embed"]
+    assert logged.title == "Partners Mass Added"
+    assert [(field.name, field.value) for field in logged.fields] == [
         ("Group", "Genshin"),
         ("Added", "3"),
         ("Skipped Lines", "7"),
     ]
+    assert told(await fill(server, panel, "Add Many", "nothing")) == [
+        f"{NO} Added 0 partners.\n\n**Skipped Lines**\n"
+        "Line 1 isn't written as `[Server Name](invite link)`."
+    ]
+    assert told(await fill(server, panel, "Add Many", "[Four](four)")) == []
 
 
-async def test_mass_add_hides_why_a_line_could_not_be_saved(server, caplog):
-    await setup(server)
-    await group(server)
-    found, call = run(server, "partner_mass_add", "Missing", "x")
-    await call
-    assert said(found) == (partner.no_group(), True)
-    found, call = run(server, "partner_mass_add", "Genshin", "[Alpha](discord.gg/a)")
-    real = partner.ref
-
-    def broken(name, guild_id, failures=["secret detail"]):
-        if name == "partners" and failures:
-            raise RuntimeError(failures.pop())
-        return real(name, guild_id)
-
-    with patch.object(partner, "ref", broken):
-        await call
-    assert said(found) == (
-        f"{partner.NO} Added 0 partners to the group `Genshin`.\n\n"
-        "**Skipped Lines**\nLine 1 couldn't be saved.",
+async def test_the_menu_shows_one_group_or_all_and_partners_go_to_the_one_shown(server):
+    group(server, title="Genshin *Servers*")
+    group(server, "HSR")
+    add(server, "beta", "bbb")
+    add(server, "Alpha", "aaa", "HSR")
+    add(server, "Lost", "lll", "Deleted")
+    panel = await opened(server, settings.PartnersPanel)
+    assert look(panel) == [
+        PARTNERS_INTRO,
+        "**Group**\nShowing every group. Select one to add partners to it.",
+        "<Select a group>",
+        "**Alpha**\n<https://discord.gg/aaa>\n-# In HSR",
+        "[Remove Partner]",
+        "**beta**\n<https://discord.gg/bbb>\n-# In Genshin \\*Servers\\*",
+        "[Remove Partner]",
+        "**Lost**\n<https://discord.gg/lll>\n-# In a group that no longer exists, so "
+        "it is not on the panel",
+        "[Remove Partner]",
+    ]
+    menu = selects(panel)[0]
+    assert [
+        (option.label, option.value, option.default) for option in menu.options
+    ] == [
+        ("All Groups", "all", True),
+        ("Genshin *Servers*", "0", False),
+        ("HSR", "1", False),
+    ]
+    await choose(server, panel, "1")
+    assert look(panel) == [
+        PARTNERS_INTRO,
+        "**Group**\nShowing **HSR**.",
+        "<Select a group>",
+        *ADDING,
+        "**Alpha**\n<https://discord.gg/aaa>\n-# In HSR",
+        "[Remove Partner]",
+    ]
+    assert [option.default for option in selects(panel)[0].options] == [
+        False,
+        False,
         True,
-    )
-    assert "secret detail" in caplog.text
-
-
-async def test_remove_partner_by_name_or_invite(server):
-    await setup(server)
-    add(server, "Alpha", "aaa")
-    add(server, "Beta", "bbb")
-    for args, answer in (
-        ((), "Give the partner's name or its invite link."),
-        (
-            ("nobody",),
-            "I couldn't find that partner. Check its name or invite link on the panel.",
-        ),
-        (
-            ("alpha", "https://discord.gg/zzz"),
-            "That name and invite link don't belong to the same partner. Give just one of them.",
-        ),
-    ):
-        found, call = run(server, "remove_partner", *args)
-        await call
-        assert said(found) == (f"{partner.NO} {answer}", True)
-    found, call = run(server, "remove_partner", "ALPHA")
-    await call
-    found, call = run(server, "remove_partner", None, "https://discord.gg/bbb")
-    await call
-    assert said(found) == (
-        f"{partner.YES} **Beta** was removed from the partners.",
-        True,
-    )
-    assert server.firebase(f"Partner/partners/{GUILD}").get() is None
-    log = server.channels[LOG].sent[-1][1]["embed"]
-    assert [(field.name, field.value) for field in log.fields] == [
-        ("Server Name", "Beta"),
-        ("Invite Code", "bbb"),
     ]
-
-
-async def test_remove_group_takes_its_partners_with_it(server):
-    await setup(server)
-    await group(server)
-    add(server, "Alpha", "aaa")
-    add(server, "Other", "ooo", "HSR")
-    found, call = run(server, "partner_remove_group", "Missing")
-    await call
-    assert said(found) == (partner.no_group(), True)
-    assert server.asked == []
-    found, call = run(server, "partner_remove_group", "Genshin")
-    await call
-    assert server.asked == [
-        (
-            "Delete the group `Genshin` and its 1 partner? This can't be undone.",
-            "Delete Group",
-        )
-    ]
-    assert pressed(server) == {
-        "content": f"{partner.YES} Group `Genshin` and its 1 partner were deleted.",
-        "view": None,
-    }
-    found.response.send_message.assert_not_awaited()
-    assert server.firebase(f"Partner/categories/{GUILD}").get() is None
-    (left,) = server.firebase(f"Partner/partners/{GUILD}").get().values()
-    assert left["name"] == "Other"
-    log = server.channels[LOG].sent[-1][1]["embed"]
-    assert log.title == "Group Removed"
-
-
-async def test_remove_group_deletes_nothing_until_confirmed(server):
-    await setup(server)
-    await group(server)
-    add(server, "Alpha", "aaa")
-    add(server, "Beta", "bbb")
-    before = server.firebase("Partner").get()
-    logged = len(server.channels[LOG].sent)
-    server.agree = False
-    found, call = run(server, "partner_remove_group", "Genshin")
-    await call
-    assert server.asked[0][0].startswith(
-        "Delete the group `Genshin` and its 2 partners?"
-    )
-    assert server.firebase("Partner").get() == before
-    assert len(server.channels[LOG].sent) == logged
-    server.press.edit_original_response.assert_not_awaited()
-
-
-async def press(server, name, *args, button="yes"):
-    """Runs a command with the real confirm step and presses one of its buttons."""
-    asker, clicker = interaction(server), interaction(server)
-    clicker.response.edit_message = AsyncMock()
-    clicker.edit_original_response = AsyncMock()
-    with patch.object(partner, "confirm", replies.confirm):
-        command = getattr(partner.Partner, name).callback
-        task = asyncio.create_task(command(server.cog, asker, *args))
-        while not asker.response.send_message.await_args:
-            await asyncio.sleep(0)
-        question = asker.response.send_message.await_args
-        view = question.kwargs["view"]
-        await getattr(view, button).callback(clicker)
-        await task
-    return question, view, clicker
-
-
-async def test_remove_group_asks_with_real_buttons(server):
-    await setup(server)
-    await group(server)
-    add(server, "Alpha", "aaa")
-    question, view, clicker = await press(
-        server, "partner_remove_group", "Genshin", button="no"
-    )
-    assert question.args[0] == (
-        "⚠️ Delete the group `Genshin` and its 1 partner? This can't be undone."
-    )
-    assert question.kwargs["ephemeral"] is True
-    assert [item.label for item in view.children] == ["Delete Group", "Cancel"]
-    assert clicker.response.edit_message.await_args.kwargs == {
-        "content": "Cancelled, nothing was changed.",
-        "view": None,
-    }
-    assert server.firebase(f"Partner/categories/{GUILD}/Genshin").get()
-    other = interaction(server, member=5)
-    assert not await view.interaction_check(other)
-    assert said(other) == (replies.NOT_YOURS, True)
-
-    _, _, clicker = await press(server, "partner_remove_group", "Genshin")
-    clicker.response.defer.assert_awaited_once_with()
-    assert clicker.edit_original_response.await_args.kwargs == {
-        "content": f"{partner.YES} Group `Genshin` and its 1 partner were deleted.",
-        "view": None,
-    }
-    assert server.firebase(f"Partner/categories/{GUILD}").get() is None
-
-
-async def edit(server, command, name, **typed):
-    found, call = run(server, command, name)
-    await call
-    modal = found.response.send_modal.await_args.args[0]
-    for field, value in typed.items():
-        getattr(modal, field)._value = value
-    answer = interaction(server)
-    await modal.on_submit(answer)
-    return modal, answer
-
-
-async def test_edit_group_renames_it_and_moves_its_partners(server):
-    await setup(server)
-    await group(server)
-    add(server, "Alpha", "aaa")
-    found, call = run(server, "partner_edit_group", "Missing")
-    await call
-    assert said(found) == (partner.no_group(), True)
-
-    typed = dict(title_input="", color="#00ff01", thumbnail="")
-    modal, answer = await edit(
-        server,
-        "partner_edit_group",
-        "Genshin",
-        name_input="a b",
-        prefix_suffix="",
-        **typed,
-    )
-    assert modal.title == "Edit Partner Group"
-    assert [(item.label, item.default) for item in modal.children] == [
-        ("Group Name", "Genshin"),
-        ("Title Shown on the Panel", "Genshin"),
-        ("Color (hex code)", "#5865F2"),
-        ("Text Before and After Each Partner", "-"),
-        ("Thumbnail URL", ""),
-    ]
-    assert all(len(item.label) <= 45 for item in modal.children)
-    assert said(answer) == (partner.BAD_NAME, True)
-    _, answer = await edit(
-        server, "partner_edit_group", "Genshin", **{**typed, "color": "red"}
-    )
-    assert said(answer) == (partner.BAD_COLOR, True)
-    await group(server, "HSR")
-    _, answer = await edit(
-        server, "partner_edit_group", "Genshin", name_input="hsr", **typed
-    )
-    assert said(answer) == (partner.NAME_TAKEN, True)
+    await fill(server, panel, "Add Partner", "Botty", "123")
+    assert sorted(
+        one["name"]
+        for one in stored(server, "partners").values()
+        if one["category"] == "HSR"
+    ) == ["Alpha", "Botty"]
     server.firebase(f"Partner/categories/{GUILD}/HSR").delete()
-    assert server.firebase(f"Partner/categories/{GUILD}/Genshin/color").get() == (
-        "#5865F2"
-    )
-
-    _, answer = await edit(
-        server,
-        "partner_edit_group",
-        "Genshin",
-        name_input="GI",
-        prefix_suffix=" > , < , x",
-        **typed,
-    )
-    assert said(answer) == (f"{partner.YES} Group `GI` updated.", True)
-    assert server.firebase(f"Partner/categories/{GUILD}").get() == {
-        "GI": {"title": "GI", "color": "#00ff01", "prefix": ">", "suffix": "< , x"}
-    }
-    (moved,) = server.firebase(f"Partner/partners/{GUILD}").get().values()
-    assert moved["category"] == "GI"
-
-
-async def test_edit_group_keeps_a_suffix_only_group_and_an_empty_color(server):
-    await setup(server)
-    server.firebase(f"Partner/categories/{GUILD}/Genshin").set(
-        {"title": "G", "color": "#ff0000", "prefix": "", "suffix": "<"}
-    )
-    modal, answer = await edit(server, "partner_edit_group", "Genshin", color="")
-    assert modal.prefix_suffix.default == ", <"
-    assert said(answer) == (f"{partner.YES} Group `Genshin` updated.", True)
-    assert server.firebase(f"Partner/categories/{GUILD}/Genshin").get() == {
-        "title": "G",
-        "color": "#5865F2",
-        "prefix": "",
-        "suffix": "<",
-    }
-
-
-async def test_edits_without_a_panel_do_not_answer_none(server):
-    await setup(server)
-    await group(server)
-    server.firebase(f"Partner/panels/{GUILD}").delete()
-    _, answer = await edit(server, "partner_edit_group", "Genshin", title_input="G")
-    assert said(answer) == (f"{partner.YES} Group `Genshin` updated.", True)
-    _, answer = await edit(server, "partner_edit_panel", "footer", title_input="Hi")
-    assert said(answer) == (f"{partner.YES} Footer saved.", True)
-    assert server.channels[LOG].sent[-1][1]["embed"].title == "Panel Edited (Footer)"
-
-
-async def test_edit_panel_saves_only_what_changed(server):
-    await setup(server)
-    typed = dict(
-        title_input="Partners", description=" hi ", color="", thumbnail="", image=""
-    )
-    modal, answer = await edit(server, "partner_edit_panel", "header", **typed)
-    assert modal.title == "Edit Header Embed"
-    assert [item.label for item in modal.children] == [
-        "Title",
-        "Description",
-        "Color (hex code)",
-        "Thumbnail URL",
-        "Image URL",
+    assert told(await fill(server, panel, "Add Partner", "Late", "456")) == [
+        f"{NO} That group no longer exists."
     ]
-    assert [item.placeholder for item in modal.children] == [
-        "The embed's title",
-        "The embed's text",
-        "A hex code starting with #",
-        "Link to a small image for the corner",
-        "Link to a large image for the bottom",
-    ]
-    assert said(answer) == (f"{partner.YES} Header saved.", True)
-    assert server.firebase(f"Partner/config/{GUILD}/embed/header").get() == {
-        "title": "Partners",
-        "description": "hi",
-        "color": "#5865F2",
-    }
-    log = server.channels[LOG].sent[-1][1]["embed"]
-    assert log.title == "Panel Edited (Header)"
-    assert [field.name for field in log.fields] == ["title", "description", "color"]
+    await choose(server, panel, "all")
+    assert look(panel)[1].startswith("**Group**\nShowing every group.")
+    assert look(panel)[-2].startswith("**Lost**\n") and "[Add Partner]" not in look(
+        panel
+    )
 
-    modal, answer = await edit(server, "partner_edit_panel", "header", **typed)
-    assert modal.title_input.default == "Partners"
-    assert said(answer) == (f"{partner.NO} You didn't change anything.", True)
-    _, answer = await edit(
-        server, "partner_edit_panel", "header", **{**typed, "color": "red"}
+
+async def test_a_partner_is_removed_after_a_question(server):
+    await turned_on(server)
+    group(server)
+    alpha, beta = add(server, "Alpha *One*", "aaa"), add(server, "Beta", "bbb")
+    panel = await opened(server, settings.PartnersPanel)
+    await use(
+        panel,
+        buttons(panel, "Remove Partner")[0],
+        it := answering(staff(server), False),
     )
-    assert said(answer) == (partner.BAD_COLOR, True)
-    assert (
-        server.firebase(f"Partner/config/{GUILD}/embed/header/color").get() == "#5865F2"
+    assert (it.question, it.button) == (
+        "⚠️ Remove **Alpha \\*One\\*** from your partners?",
+        "Remove Partner",
     )
+    assert len(stored(server, "partners")) == 2
+    await use(
+        panel, buttons(panel, "Remove Partner")[0], it := answering(staff(server))
+    )
+    assert outcome(it) == {
+        "content": f"{YES} **Alpha \\*One\\*** was removed from the partners.",
+        "view": None,
+    }
+    assert stored(server, "partners") == {beta.key: beta.get()}
+    removed = server.channels[LOG].sent[-1][1]["embed"]
+    assert removed.title == "Partner Removed"
+    assert [(field.name, field.value) for field in removed.fields] == [
+        ("Server Name", "Alpha *One*"),
+        ("Invite Code", "aaa"),
+    ]
+    server.channels[PANEL].messages[1000].edit.assert_awaited_once()
+    assert look(panel)[9:] == [
+        "**Beta**\n<https://discord.gg/bbb>\n-# In Genshin",
+        "[Remove Partner]",
+    ]
+
+    stale = buttons(panel, "Remove Partner")[0]
+    beta.delete()
+    await use(panel, stale, it := staff(server))
+    assert told(it) == [f"{NO} That partner was already removed."]
+
+
+async def test_the_partner_role_is_given_to_a_picked_member(server):
+    await turned_on(server)
+    group(server)
+    panel = await opened(server, settings.PartnersPanel)
+    role = server.guild.get_role(PARTNER_ROLE)
+
+    async def give(member):
+        select = selects(panel)[1]
+        select._values = [member]
+        await use(panel, select, it := staff(server))
+        return told(it)
+
+    member = MagicMock(spec=discord.Member, mention="<@9>", add_roles=AsyncMock())
+    assert await give(member) == [f"{YES} <@9> now has <@&71>."]
+    member.add_roles.assert_awaited_once_with(role)
+    visitor = MagicMock(spec=discord.User, mention="<@9>")
+    assert await give(visitor) == [f"{NO} That member isn't in this server."]
+    member.add_roles = AsyncMock(
+        side_effect=discord.Forbidden(MagicMock(status=403), "secret detail")
+    )
+    assert await give(member) == [
+        f"{NO} I couldn't give <@9> the partner role. Check that they are in this "
+        "server and that the role still exists below my highest role."
+    ]
+    role.managed = True
+    assert await give(member) == [pickers.ROLE_MANAGED.format("<@&71>")]
+    server.firebase(f"Partner/config/{GUILD}/partner_role").set(5)
+    await panel.refresh()
+    assert "<Select a member>" not in look(panel)
+
+
+# The blacklist
+
+
+BLACKLIST_INTRO = (
+    "## Partnership Blacklist\nA blacklisted server can't send a partnership request "
+    "here. Staff can still open a thread for it."
+)
 
 
 async def test_blacklist_adds_lists_and_removes(server):
-    found, call = run(server, "partner_blacklist")
-    await call
-    assert said(found) == ("No servers are blacklisted.", True)
-    found, call = run(server, "partner_blacklist", "https://discord.gg/gone")
-    await call
-    assert said(found) == (partner.BAD_INVITE, True)
-    found, call = run(server, "partner_blacklist", "https://discord.gg/good")
-    await call
-    assert said(found) == (
-        f"{partner.YES} **Good** is now blacklisted from partnerships.",
+    panel = await opened(server, settings.BlacklistPanel)
+    assert look(panel) == [
+        BLACKLIST_INTRO,
+        "**Add Server**\nTakes an invite link to the server.",
+        "[Add Server]",
+    ]
+    it = await fill(server, panel, "Add Server", "https://discord.gg/good")
+    assert told(it) == [f"{YES} **Good** is now blacklisted from partnerships."]
+    it = await fill(server, panel, "Add Server", "known")
+    assert told(it) == [f"{YES} **Known** is now blacklisted from partnerships."]
+    assert stored(server, "Blacklist") == {"900": True, "111": True}
+    assert look(panel)[3:] == [
+        "**Blacklisted Server 1**\nI'm not in this server, so I can't see its name. "
+        "Its ID is `111`.",
+        "[Remove Server]",
+        "**Blacklisted Server 2**\n**Good \\*Server\\***",
+        "[Remove Server]",
+    ]
+    assert told(await fill(server, panel, "Add Server", "gone")) == [posted.BAD_INVITE]
+
+    await turned_on(server)
+    assert said(await request(server, "good")) == (
+        f"{NO} That server is blacklisted from partnerships here. "
+        "If you think this is a mistake, ask the staff of this server.",
         True,
     )
-    assert server.invites[-1] == ("good", {})
-    found, call = run(server, "partner_blacklist")
-    await call
-    listed, private = said(found)
-    assert (listed.title, private) == ("Blacklisted Servers", True)
-    assert listed.description == (
-        "These are server IDs. Remove one with /partner unblacklist.\n- `900`"
+    await use(
+        panel, buttons(panel, "Remove Server")[1], it := answering(staff(server), False)
     )
-    found, call = run(server, "partner_unblacklist", "900")
-    await call
-    assert said(found) == (
-        f"{partner.YES} That server was removed from the blacklist.",
-        True,
+    assert (it.question, it.button) == (
+        "⚠️ Remove this server from the blacklist? It can send partnership requests "
+        "again.",
+        "Remove Server",
     )
-    found, call = run(server, "partner_unblacklist", "900")
-    await call
-    assert said(found) == (
-        f"{partner.NO} That server isn't on the blacklist. "
-        "Use /partner blacklist to see the server IDs on it.",
+    assert len(stored(server, "Blacklist")) == 2
+    await use(panel, buttons(panel, "Remove Server")[1], it := answering(staff(server)))
+    assert outcome(it) == {
+        "content": f"{YES} That server was removed from the blacklist.",
+        "view": None,
+    }
+    assert stored(server, "Blacklist") == {"111": True}
+    assert said(await request(server, "good")) == (
+        f"{YES} Your request is open in <#600>.",
         True,
     )
 
 
 async def test_blacklist_without_a_server_name(server):
     with patch.dict(INVITES, {"nameless": (200, {"guild": {"id": "902"}})}):
-        found, call = run(server, "partner_blacklist", "nameless")
-        await call
-    assert said(found) == (
-        f"{partner.YES} That server is now blacklisted from partnerships.",
-        True,
+        panel = await opened(server, settings.BlacklistPanel)
+        it = await fill(server, panel, "Add Server", "nameless")
+    assert told(it) == [f"{YES} That server is now blacklisted from partnerships."]
+    assert stored(server, "Blacklist") == {"902": True}
+
+
+# What Discord takes
+
+
+def measured(panel):
+    """Gives a drawn panel's number of components and characters of text as Discord counts them."""
+    parts, text = 0, 0
+    waiting = list(panel.to_components())
+    while waiting:
+        part = waiting.pop()
+        parts += 1
+        text += len(part.get("content", ""))
+        waiting += part.get("components", [])
+        waiting += [part["accessory"]] if "accessory" in part else []
+    return parts, text
+
+
+async def every_page(server, panel):
+    """Gives the size of each page of a panel, also as it is once it has expired."""
+    sizes = []
+    for page in range(500):
+        panel.page = page
+        await panel.refresh()
+        if page >= panel.pages:
+            break
+        json.dumps(panel.to_components())
+        sizes.append(measured(panel))
+    panel.expired = True
+    panel.draw()
+    sizes.append(measured(panel))
+    panel.expired, panel.page = False, 0
+    await panel.refresh()
+    return sizes
+
+
+async def test_every_panel_fits_one_message_with_the_longest_real_data(server):
+    long = "W" * 6000
+    await turned_on(server, cooldown=315_000_000, manager="72")
+    for number in range(60):
+        name = f"{number:02}{'_' * 5998}"
+        group(server, name, title=long, prefix=long, suffix=long, thumbnail=long)
+        for partner_number in range(8):
+            add(server, f"*{long}", "c" * 6000, name)
+    for number in range(300):
+        server.firebase(f"Partner/Blacklist/{GUILD}/{10**19 + number}").set(True)
+    server.firebase(f"Partner/config/{GUILD}/embed/header").set({"title": long})
+
+    sizes = {}
+    panel = await opened(server)
+    sizes["main"] = await every_page(server, panel)
+    panel = await opened(server, settings.GroupsPanel)
+    sizes["groups"] = await every_page(server, panel)
+    await push(server, panel, "Manage Group")
+    sizes["group"] = await every_page(server, panel)
+    panel = await opened(server, settings.PartnersPanel)
+    sizes["partners"] = await every_page(server, panel)
+    await choose(server, panel, "more")
+    await choose(server, panel, "3")
+    assert panel.chosen.startswith("26")
+    sizes["partners of a group"] = await every_page(server, panel)
+    sizes["posted"] = await every_page(
+        server, await opened(server, settings.PostedPanel)
     )
-    assert server.firebase(f"Partner/Blacklist/{GUILD}").get() == {"902": True}
+    panel = await opened(server, settings.BlacklistPanel)
+    sizes["blacklist"] = await every_page(server, panel)
+
+    assert {name: len(found) - 1 for name, found in sizes.items()} == {
+        "main": 1,
+        "groups": 8,
+        "group": 1,
+        "partners": 61,
+        "partners of a group": 2,
+        "posted": 1,
+        "blacklist": 38,
+    }
+    largest = {
+        name: (max(parts for parts, _ in found), max(text for _, text in found))
+        for name, found in sizes.items()
+    }
+    assert all(parts <= 40 and text <= 4000 for parts, text in largest.values())
+    assert largest == {
+        "main": (38, 778),
+        "groups": (31, 930),
+        "group": (20, 594),
+        "partners": (31, 1792),
+        "partners of a group": (31, 1268),
+        "posted": (17, 575),
+        "blacklist": (31, 994),
+    }
+
+
+async def test_the_group_menu_offers_every_group_a_part_at_a_time(server):
+    for number in range(50):
+        group(server, f"g{number:02}")
+    panel = await opened(server, settings.PartnersPanel)
+    seen = []
+    for _ in range(3):
+        options = selects(panel)[0].options
+        assert len(options) <= 25
+        assert (options[0].label, options[-1].label) == ("All Groups", "More Groups")
+        seen += [option.label for option in options[1:-1]]
+        await choose(server, panel, "more")
+    assert seen == [f"g{number:02}" for number in range(50)]
+    assert selects(panel)[0].options[1].label == "g00"
+    await choose(server, panel, "more")
+    await choose(server, panel, "2")
+    assert panel.chosen == "g25" and look(panel)[1] == "**Group**\nShowing **g25**."
+
+
+async def test_what_discord_shows_fits_its_limits(server):
+    for command in partner.Partner.__cog_app_commands__:
+        assert len(command.description) <= 100, command.name
+        assert command.description[0].isupper() and "⚠" not in command.description
+        for option in command.parameters:
+            assert len(option.description) <= 100, (command.name, option.name)
+    await turned_on(server)
+    group(server)
+    add(server, "Alpha", "aaa")
+    forms = [posted.PartnershipRequestModal()]
+    for kind, labels in (
+        (None, ["Change Cooldown"]),
+        (settings.GroupsPanel, ["Add Group"]),
+        (settings.PartnersPanel, ["Add Partner", "Add Many"]),
+        (settings.BlacklistPanel, ["Add Server"]),
+    ):
+        panel = await opened(server, kind)
+        for label in labels:
+            it = await push(server, panel, label)
+            forms.append(it.response.send_modal.await_args.args[0])
+    panel = await opened(server, settings.GroupsPanel)
+    await push(server, panel, "Manage Group")
+    for label in ("Change Name", "Change Text"):
+        it = await push(server, panel, label)
+        forms.append(it.response.send_modal.await_args.args[0])
+    assert len(forms) == 8
+    for form in forms:
+        assert len(form.title) <= 45
+        for item in form.children:
+            assert len(item.label) <= 45 and len(item.placeholder or "") <= 100
+            assert ":" not in item.label
+
+
+# Requests and threads
 
 
 @pytest.mark.parametrize("deferred", [False, True])
 async def test_an_invite_that_cannot_be_checked_is_logged_and_never_shown(
     server, caplog, deferred
 ):
-    await setup(server)
-    await group(server)
+    await turned_on(server)
+    group(server)
 
     async def offline(code, **params):
         raise RuntimeError("secret detail")
 
-    with patch.object(partner, "fetch_invite", offline):
+    with patch.object(posted, "fetch_invite", offline):
         answers = [await request(server, "good")]
-        for name, args in (
-            ("partner_create", ("good",)),
-            ("partner_blacklist", ("good",)),
-            ("add_partner", ("Good", "good", "Genshin")),
-        ):
-            found, call = run(server, name, *args)
-            found.response.is_done.return_value = deferred
-            await call
-            answers.append(found)
-    assert [said(found) for found in answers] == [(partner.INVITE_UNCHECKED, True)] * 4
+        found, call = run(server, "partner_create", "good")
+        found.response.is_done.return_value = deferred
+        await call
+        answers.append(found)
+        panel = await opened(server, settings.BlacklistPanel)
+        pressed = [await fill(server, panel, "Add Server", "good")]
+        panel = await opened(server, settings.PartnersPanel)
+        pressed.append(await fill(server, panel, "Add Partner", "Good", "good"))
+    assert [said(found) for found in answers] == [(posted.INVITE_UNCHECKED, True)] * 2
+    assert [told(it) for it in pressed] == [[posted.INVITE_UNCHECKED]] * 2
     assert caplog.text.count("Partnership invite check failed") == 4
     assert "secret detail" in caplog.text
-    assert server.firebase(f"Partner/partners/{GUILD}").get() is None
-    assert server.firebase(f"Partner/Blacklist/{GUILD}").get() is None
+    assert stored(server, "partners") is None
+    assert stored(server, "Blacklist") is None
     server.channels[REQUESTS].create_thread.assert_not_awaited()
 
 
 async def test_an_invite_to_no_server_is_refused(server):
-    await setup(server)
+    await turned_on(server)
     with patch.dict(INVITES, {"groupchat": (200, {"channel": {"id": "1"}})}):
-        assert said(await request(server, "groupchat")) == (partner.BAD_INVITE, True)
+        assert said(await request(server, "groupchat")) == (posted.BAD_INVITE, True)
         found, call = run(server, "partner_create", "groupchat")
         await call
-        assert said(found) == (partner.BAD_INVITE, True)
-        found, call = run(server, "partner_blacklist", "groupchat")
-        await call
-        assert said(found) == (partner.BAD_INVITE, True)
+        assert said(found) == (posted.BAD_INVITE, True)
+        panel = await opened(server, settings.BlacklistPanel)
+        it = await fill(server, panel, "Add Server", "groupchat")
+        assert told(it) == [posted.BAD_INVITE]
     server.channels[REQUESTS].create_thread.assert_not_awaited()
 
 
 async def test_requests_need_setup_and_a_request_channel(server):
-    assert said(await request(server, "good")) == (partner.not_set_up(), True)
+    not_set_up = (
+        f"{NO} The partnership system isn't set up in this server yet. "
+        "An admin can turn it on with /partner settings."
+    )
+    assert said(await request(server, "good")) == (not_set_up, True)
     found, call = run(server, "partner_create", "good")
     await call
-    assert said(found) == (partner.not_set_up(), True)
-    await setup(server)
+    assert said(found) == (not_set_up, True)
+    await turned_on(server)
     requests = server.channels.pop(REQUESTS)
     gone = (
-        f"{partner.NO} The request channel no longer exists. "
-        "An admin can pick a new one with /partner setup."
+        f"{NO} The request channel no longer exists. "
+        "An admin can select a new one with /partner settings."
     )
     assert said(await request(server, "good")) == (gone, True)
     found, call = run(server, "partner_create", "good")
@@ -1082,7 +1960,7 @@ async def test_requests_need_setup_and_a_request_channel(server):
 
 
 async def request(server, link, member=MEMBER):
-    modal = partner.PartnershipRequestModal()
+    modal = posted.PartnershipRequestModal()
     modal.invite_link._value = link
     found = interaction(server, member)
     await modal.on_submit(found)
@@ -1090,16 +1968,16 @@ async def request(server, link, member=MEMBER):
 
 
 async def test_request_opens_a_private_thread(server):
-    await setup(server, "1h", manager=72)
+    await turned_on(server, 3600, "72")
     found = await request(server, "https://discord.gg/good")
     created = server.channels[REQUESTS].create_thread
     assert created.await_args.kwargs == {
         "name": "🟡 Good",
         "type": discord.ChannelType.private_thread,
     }
-    opened = created.return_value
-    opened.add_user.assert_awaited_once_with(found.user)
-    first = opened.send.await_args.kwargs
+    thread_opened = created.return_value
+    thread_opened.add_user.assert_awaited_once_with(found.user)
+    first = thread_opened.send.await_args.kwargs
     assert first["content"] == "<@&72> https://discord.gg/good"
     embed = first["embed"]
     assert (embed.title, embed.color.value) == ("New Partnership Request", 0xFEE75C)
@@ -1107,7 +1985,7 @@ async def test_request_opens_a_private_thread(server):
         ("Server ID", "900"),
         ("Server Name", "Good"),
         ("Members", "55"),
-        ("Permanent Server Invite", f"{partner.YES} Yes"),
+        ("Permanent Server Invite", f"{YES} Yes"),
         ("Requester ID", str(MEMBER)),
         ("Requester Mention", f"<@{MEMBER}>"),
     ]
@@ -1115,64 +1993,65 @@ async def test_request_opens_a_private_thread(server):
     assert embed.thumbnail.url == "https://cdn.discordapp.com/icons/900/abc.png"
     assert embed.description == (
         "-# - Staff can use /partner status to update this thread and "
-        "/partner add-partner to add the partner to the panel.\n"
+        "/partner settings to add the partner to the panel.\n"
         "-# - Anyone here can use /partner invite to invite other server "
         "representatives or staff to this thread."
     )
-    assert said(found) == (f"{partner.YES} Your request is open in <#600>.", True)
+    assert said(found) == (f"{YES} Your request is open in <#600>.", True)
     log = server.channels[LOG].sent[-1][1]
     assert log["embed"].title == "New Partnership Request (Good)"
     assert log["view"].children[0].url == "jump/600"
     assert log["view"].children[0].label == "Open Thread"
 
-    with patch.object(partner, "soon", lambda seconds: f"in {round(seconds)}s"):
+    with patch.object(posted, "soon", lambda seconds: f"in {round(seconds)}s"):
         again = await request(server, "https://discord.gg/good")
     assert said(again) == (
-        f"{partner.NO} You can send another request in 3600s.",
+        f"{NO} You can send another request in 3600s.",
         True,
     )
     again = await request(server, "https://discord.gg/good")
     assert re.fullmatch(
-        rf"{partner.NO} You can send another request <t:\d+:R>\.", said(again)[0]
+        rf"{NO} You can send another request <t:\d+:R>\.", said(again)[0]
     )
     assert created.await_count == 1
+    assert isinstance(stored(server, "Cooldown")[str(MEMBER)], float)
 
 
 async def test_request_refuses_bad_blacklisted_and_known_servers(server):
-    await setup(server)
-    assert said(await request(server, "gone")) == (partner.BAD_INVITE, True)
+    await turned_on(server)
+    assert said(await request(server, "gone")) == (posted.BAD_INVITE, True)
     server.firebase(f"Partner/Blacklist/{GUILD}/900").set(True)
     assert said(await request(server, "good")) == (
-        f"{partner.NO} That server is blacklisted from partnerships here. "
+        f"{NO} That server is blacklisted from partnerships here. "
         "If you think this is a mistake, ask the staff of this server.",
         True,
     )
     assert said(await request(server, "known")) == (
-        f"{partner.NO} That server already has a partnership thread, <#500>.",
+        f"{NO} That server already has a partnership thread, <#500>.",
         True,
     )
     server.channels[REQUESTS].create_thread.assert_not_awaited()
-    assert server.firebase(f"Partner/Cooldown/{GUILD}").get() is None
+    assert stored(server, "Cooldown") is None
 
 
 async def test_request_without_a_manager_role_or_icon(server):
-    await setup(server)
+    await turned_on(server)
     await request(server, "https://discord.gg/short")
     first = server.channels[REQUESTS].create_thread.return_value.send.await_args.kwargs
     assert first["content"] == " https://discord.gg/short"
-    assert first["embed"].thumbnail.url == partner.NO_ICON
+    assert first["embed"].thumbnail.url == posted.NO_ICON
     assert first["embed"].fields[2].value == "Unknown"
-    assert first["embed"].fields[3].value == f"{partner.NO} No"
+    assert first["embed"].fields[3].value == f"{NO} No"
 
 
 async def test_staff_create_skips_the_blacklist(server):
-    await setup(server)
+    await turned_on(server)
     server.firebase(f"Partner/Blacklist/{GUILD}/900").set(True)
     found, call = run(server, "partner_create", "https://discord.gg/good")
     await call
-    opened = server.channels[REQUESTS].create_thread.return_value
-    opened.add_user.assert_not_awaited()
-    first = opened.send.await_args.kwargs
+    thread_opened = server.channels[REQUESTS].create_thread.return_value
+    thread_opened.add_user.assert_not_awaited()
+    first = thread_opened.send.await_args.kwargs
     assert first["content"] == "https://discord.gg/good"
     assert first["embed"].title == "Partnership Thread (Started by Staff)"
     assert [field.name for field in first["embed"].fields][4:] == [
@@ -1182,7 +2061,7 @@ async def test_staff_create_skips_the_blacklist(server):
     assert first["embed"].thumbnail.url is None
     assert server.invites[-1] == ("good", {"with_counts": "true"})
     assert said(found) == (
-        f"{partner.YES} Thread created in <#600>. Use /partner invite there to "
+        f"{YES} Thread created in <#600>. Use /partner invite there to "
         "invite the server's representatives.",
         True,
     )
@@ -1193,7 +2072,7 @@ async def test_staff_create_skips_the_blacklist(server):
     found, call = run(server, "partner_create", "https://discord.gg/known")
     await call
     assert said(found) == (
-        f"{partner.NO} That server already has a partnership thread, <#500>.",
+        f"{NO} That server already has a partnership thread, <#500>.",
         True,
     )
 
@@ -1205,35 +2084,36 @@ async def test_staff_create_skips_the_blacklist(server):
 async def test_status_renames_the_thread_and_recolours_its_embed(
     server, status, name, colour
 ):
-    await setup(server)
+    await turned_on(server)
     found, call = run(server, "partner_status", status, "because")
-    opened = thread(600, "900")
+    thread_opened = thread(600, "900")
     found.channel = MagicMock(spec=discord.Thread)
     found.channel.name = name
-    found.channel.history = opened.history
+    found.channel.history = thread_opened.history
     found.channel.edit = AsyncMock()
     await call
     emoji = partner.STATUSES[status][0]
     found.channel.edit.assert_awaited_once_with(name=f"{emoji} Good")
-    embed = opened.first.edit.await_args.kwargs["embed"]
+    embed = thread_opened.first.edit.await_args.kwargs["embed"]
     assert embed.color.value == colour
     assert (
         embed.footer.text == f"Status: {emoji} {status.capitalize()} | Reason: because"
     )
     assert said(found) == (
-        f"{partner.YES} Status set to {emoji} {status.capitalize()}.",
+        f"{YES} Status set to {emoji} {status.capitalize()}.",
         True,
     )
     assert (
         server.channels[LOG].sent[-1][1]["embed"].title
         == f"Partner Status Updated {emoji}"
     )
+    assert stored(server, "Blacklist") is None
 
 
 async def test_status_and_invite_only_work_in_threads(server):
     found, call = run(server, "partner_status", "accepted")
     await call
-    assert said(found) == (f"{partner.NO} Use this inside a partnership thread.", True)
+    assert said(found) == (f"{NO} Use this inside a partnership thread.", True)
     found, call = run(server, "partner_invite", MagicMock())
     await call
     assert said(found) == (partner.THREAD_ONLY, True)
@@ -1247,106 +2127,20 @@ async def test_invite_adds_a_member_to_the_thread(server):
     found.channel.add_user = AsyncMock()
     await call
     found.channel.add_user.assert_awaited_once_with(guest)
-    assert said(found) == (f"{partner.YES} <@9> was added to this thread.", True)
+    assert said(found) == (f"{YES} <@9> was added to this thread.", True)
 
     found, call = run(server, "partner_invite", guest)
     found.channel = MagicMock(spec=discord.Thread)
     found.channel.add_user = AsyncMock(side_effect=RuntimeError)
     await call
     assert said(found) == (
-        f"{partner.NO} I couldn't add <@9>. Check that they are in this server "
+        f"{NO} I couldn't add <@9>. Check that they are in this server "
         "and that I can manage this thread.",
         True,
     )
 
 
-async def test_disable_deletes_the_panel_and_all_settings(server):
-    found, call = run(server, "partner_disable")
-    await call
-    assert said(found) == (partner.not_set_up(), True)
-    assert server.asked == []
-    await setup(server)
-    await group(server)
-    add(server, "Alpha", "aaa")
-    server.firebase(f"Partner/Blacklist/{GUILD}/900").set(True)
-    found, call = run(server, "partner_disable")
-    await call
-    assert server.asked == [
-        (
-            "Turn off the partnership system? This deletes the panel, the settings, "
-            "1 group and 1 partner. Partnership threads and the blacklist are kept.",
-            "Turn Off",
-        )
-    ]
-    server.channels[PANEL].messages[1000].delete.assert_awaited_once()
-    assert server.firebase("Partner").get() == {
-        "Blacklist": {str(GUILD): {"900": True}}
-    }
-    assert pressed(server) == {
-        "content": f"{partner.YES} The partnership system is turned off. The panel, "
-        "the settings, 1 group and 1 partner were deleted.",
-        "view": None,
-    }
-    found.response.send_message.assert_not_awaited()
-    log = server.channels[LOG].sent[-1][1]["embed"]
-    assert log.title == "Partnership System Turned Off"
-    assert [(field.name, field.value) for field in log.fields] == [
-        ("Deleted", "The panel, the settings, 1 group and 1 partner")
-    ]
-
-
-async def test_disable_deletes_nothing_until_confirmed(server):
-    await setup(server)
-    await group(server)
-    add(server, "Alpha", "aaa")
-    before = server.firebase("Partner").get()
-    logged = len(server.channels[LOG].sent)
-    server.agree = False
-    _, call = run(server, "partner_disable")
-    await call
-    assert len(server.asked) == 1
-    assert server.firebase("Partner").get() == before
-    server.channels[PANEL].messages[1000].delete.assert_not_awaited()
-    assert len(server.channels[LOG].sent) == logged
-
-
-async def test_disable_asks_with_real_buttons(server):
-    await setup(server)
-    question, view, clicker = await press(server, "partner_disable", button="no")
-    assert question.args[0] == (
-        "⚠️ Turn off the partnership system? This deletes the panel, the settings, "
-        "0 groups and 0 partners. Partnership threads and the blacklist are kept."
-    )
-    assert [item.label for item in view.children] == ["Turn Off", "Cancel"]
-    assert server.firebase(f"Partner/config/{GUILD}").get()
-    _, _, clicker = await press(server, "partner_disable")
-    clicker.response.defer.assert_awaited_once_with()
-    assert clicker.edit_original_response.await_args.kwargs["view"] is None
-    assert server.firebase(f"Partner/config/{GUILD}").get() is None
-
-
-async def test_what_discord_shows_fits_its_limits():
-    for command in partner.Partner.__cog_app_commands__:
-        assert len(command.description) <= 100, command.name
-        assert command.description[0].isupper() and "⚠" not in command.description
-        for option in command.parameters:
-            assert len(option.description) <= 100, (command.name, option.name)
-    for modal in (
-        partner.PartnershipRequestModal(),
-        partner.EditPanelModal("header", {}),
-        partner.EditGroupModal("Genshin", {}),
-    ):
-        for item in modal.children:
-            assert len(item.label) <= 45 and len(item.placeholder or "") <= 100
-
-
-async def test_autocomplete_suggests_matching_groups(server):
-    for name in ("Genshin", "HSR", "Hangouts"):
-        server.firebase(f"Partner/categories/{GUILD}/{name}").set({"title": name})
-    found = await partner.category_autocomplete(interaction(server), "h")
-    assert [choice.value for choice in found] == ["Genshin", "HSR", "Hangouts"]
-    found = await partner.category_autocomplete(interaction(server), "hs")
-    assert [choice.value for choice in found] == ["HSR"]
+# The listener
 
 
 async def test_firebase_changes_queue_each_server_they_touch(server):
@@ -1389,9 +2183,27 @@ async def test_listener_updates_a_changed_server_once(server):
 async def test_listener_skips_servers_without_a_panel(server):
     listener = partner.PartnershipFirebaseListener(server.bot)
     await listener._execute_panel_update(GUILD)
-    await setup(server)
+    await turned_on(server)
     await listener._execute_panel_update(GUILD)
     assert server.channels[PANEL].messages[1000].edit.await_count == 1
+
+
+async def test_the_listener_shows_what_the_panel_saved(server):
+    """The listener is the unchanged code that reads what the settings panel writes."""
+    await turned_on(server)
+    listener = partner.PartnershipFirebaseListener(server.bot)
+    panel = await opened(server, settings.GroupsPanel)
+    await fill(server, panel, "Add Group", "Genshin", "Genshin Servers")
+    panel = await opened(server, settings.PartnersPanel)
+    await fill(server, panel, "Add Partner", "Good", "good")
+    await listener._execute_panel_update(GUILD)
+    embeds = server.channels[PANEL].messages[1000].edit.await_args.kwargs["embeds"]
+    assert [embed.title for embed in embeds] == [
+        "Server Partner List",
+        "Genshin Servers",
+        "Instructions",
+    ]
+    assert embeds[1].fields[0].value == "- [Good](https://discord.gg/good) "
 
 
 async def test_one_server_never_touches_another(server):
@@ -1405,31 +2217,103 @@ async def test_one_server_never_touches_another(server):
     }
     for name, value in other.items():
         server.firebase(f"Partner/{name}/88").set(value)
-    await setup(server, "1h")
+    panel = await opened(server)
+    for number, chosen in enumerate((REQUESTS, PANEL, LOG, PARTNER_ROLE)):
+        await pick(server, panel, number, chosen)
+    await push(server, panel, "Turn On")
+    await fill(server, panel, "Change Cooldown", "1h")
     await request(server, "https://discord.gg/good")
-    assert list(server.firebase(f"Partner/Cooldown/{GUILD}").get()) == [str(MEMBER)]
-    await setup(server, "1h")
-    await group(server)
-    add(server, "Alpha", "aaa")
-    for command, args in (
-        ("partner_blacklist", ("https://discord.gg/good",)),
-        ("partner_unblacklist", ("900",)),
-        ("remove_partner", ("Alpha",)),
-        ("partner_remove_group", ("Genshin",)),
-        ("partner_disable", ()),
-    ):
-        _, call = run(server, command, *args)
-        await call
+    assert list(stored(server, "Cooldown")) == [str(MEMBER)]
+    groups = await opened(server, settings.GroupsPanel)
+    await fill(server, groups, "Add Group", "Genshin", "")
+    await fill(server, groups, "Change Name", "Genshin2")
+    await fill(server, groups, "Change Text", "a", "b")
+    partners = await opened(server, settings.PartnersPanel)
+    await fill(server, partners, "Add Partner", "Alpha", "123")
+    await fill(server, partners, "Add Many", "[Beta](bbb)")
+    await use(partners, control(partners, "Remove Partner"), answering(staff(server)))
+    blacklist = await opened(server, settings.BlacklistPanel)
+    await fill(server, blacklist, "Add Server", "good")
+    await use(blacklist, control(blacklist, "Remove Server"), answering(staff(server)))
+    await use(groups, control(groups, "Remove Group"), answering(staff(server)))
+    await use(panel, control(panel, "Turn Off"), answering(staff(server)))
     assert sorted(server.firebase("Partner/Cooldown").get()) == [str(GUILD), "88"]
+    assert server.firebase(f"Partner/config/{GUILD}").get() is None
     for name, value in other.items():
         assert server.firebase(f"Partner/{name}/88").get() == value
 
 
-async def test_setup_again_keeps_the_panel_wording(server):
-    await setup(server)
-    server.firebase(f"Partner/config/{GUILD}/embed/header/title").set("Partners")
-    await setup(server)
-    assert (
-        server.firebase(f"Partner/config/{GUILD}/embed/header/title").get()
-        == "Partners"
+async def test_only_the_keys_the_old_commands_wrote_are_stored(server):
+    panel = await opened(server)
+    for number, chosen in enumerate((REQUESTS, PANEL, LOG, PARTNER_ROLE, MANAGER_ROLE)):
+        await pick(server, panel, number, chosen)
+    await push(server, panel, "Turn On")
+    groups = await opened(server, settings.GroupsPanel)
+    await fill(server, groups, "Add Group", "Genshin", "")
+    screen = await designed(server, groups, "Edit Look")
+    await write(server, screen, "Edit Images", "https://cdn/thumb.png")
+    await use(screen, control(screen, "Save"), staff(server))
+    partners = await opened(server, settings.PartnersPanel)
+    await fill(server, partners, "Add Partner", "Good", "good")
+    await fill(server, partners, "Add Many", "[Beta](bbb)")
+    listing = await opened(server, settings.PostedPanel)
+    for label in ("Edit Header", "Edit Footer"):
+        screen = await designed(server, listing, label)
+        await write(server, screen, "Edit Text", "Title", "Text")
+        await write(
+            server, screen, "Edit Images", "https://cdn/t.png", "https://cdn/i.png"
+        )
+        await use(screen, control(screen, "Save"), staff(server))
+    blacklist = await opened(server, settings.BlacklistPanel)
+    await fill(server, blacklist, "Add Server", "good")
+    await request(server, "https://discord.gg/known2")
+
+    def shape(value):
+        if isinstance(value, dict):
+            return {key: shape(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [shape(item) for item in value]
+        return type(value).__name__
+
+    section = dict.fromkeys(("title", "description", "thumbnail", "image"), "str")
+    partner_shape = {
+        "name": "str",
+        "invite": "str",
+        "member_count": "int",
+        "staff_id": "int",
+        "created_at": "int",
+        "category": "str",
+    }
+    found = shape(server.firebase("Partner").get())
+    found["partners"][str(GUILD)] = sorted(
+        found["partners"][str(GUILD)].values(), key=str
     )
+    assert found == {
+        "config": {
+            str(GUILD): {
+                "log_channel": "int",
+                "partner_role": "int",
+                "request_channel": "int",
+                "panel_channel": "int",
+                "user_cooldown": "int",
+                "partner_manager_role_id": "str",
+                "enabled": "bool",
+                "embed": {"header": section, "footer": section},
+            }
+        },
+        "panels": {str(GUILD): {"message_ids": ["int"], "channel_id": "int"}},
+        "categories": {
+            str(GUILD): {
+                "Genshin": {
+                    "title": "str",
+                    "color": "str",
+                    "prefix": "str",
+                    "suffix": "str",
+                    "thumbnail": "str",
+                    "created_at": "float",
+                }
+            }
+        },
+        "partners": {str(GUILD): [partner_shape, partner_shape]},
+        "Blacklist": {str(GUILD): {"900": "bool"}},
+    }

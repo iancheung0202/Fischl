@@ -17,6 +17,19 @@ Fischl uses two databases.
 | Welcome (`shared/`) | `Welcome`, `Welcome Content`, `WelcomeV2` |
 | Embeds (`shared/`) | `Embed Templates` |
 
+### What is under `Partner`
+
+BrawlKit reads the same path, so no key, type or meaning here may change. `/partner settings` writes exactly what the old `/partner` commands wrote. Each part is keyed by the server ID.
+
+| Path | Keys |
+|---|---|
+| `Partner/config/<server>` | `request_channel`, `panel_channel`, `log_channel`, `partner_role` (numbers), `partner_manager_role_id` (the role ID as text, `""` for none), `user_cooldown` (seconds), `enabled` (`true`, written when turned on and never read), `embed/header` and `embed/footer` (`title`, `description`, `color` as a hex text, `thumbnail`, `image`, each left out when empty). A server is on when this record exists; Turn Off deletes it. |
+| `Partner/panels/<server>` | `channel_id` and `message_ids` (a list). Panels posted by the old `/partner setup` have one `message_id` instead; both are read. |
+| `Partner/categories/<server>/<group name>` | `title`, `color` (hex text), `prefix`, `suffix`, `thumbnail` (left out when there is none), `created_at` (seconds, a decimal number) |
+| `Partner/partners/<server>/<push key>` | `name`, `invite` (an invite code, or a bot's application ID in digits), `member_count` (a number, or `"N/A"` for a bot), `staff_id`, `created_at` (whole seconds), `category` (the group name) |
+| `Partner/Blacklist/<server>/<blacklisted server ID>` | `true` |
+| `Partner/Cooldown/<server>/<member ID>` | When the member last sent a request, in seconds |
+
 ## Moved to Postgres
 
 Each system keeps its tables and queries in one store file. `scripts/firebase_to_postgres.py` copied the data in one go, checked every row against Firebase, and refuses to run again once the tables hold data. What it read is saved next to the old files, outside the repo, on the server. The Firebase paths were left as they were on the day of the move and are no longer read or written.
