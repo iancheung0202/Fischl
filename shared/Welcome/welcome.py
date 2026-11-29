@@ -1,4 +1,4 @@
-"""Welcome: the message new members are greeted with, its editor and /welcome."""
+"""Welcome: the message new members are greeted with, its settings panel and /welcome."""
 
 import asyncio
 import collections
@@ -13,14 +13,13 @@ import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
-from discord.ui import Button, ChannelSelect, Modal, Select, View
+from discord.ui import Button, View
 from firebase_admin import db
 
-from ..Utility.embed import link_emoji, now, text_input
-from ..Utility.replies import failed
+from ..Utility import designer, panels
+from ..Utility.embed import link_emoji, now
+from ..Utility.replies import NO, YES, failed, say, trouble
 
-YES = "<:yes:1036811164891480194>"
-NO = "<:no:1036810470860013639>"
 # Fischl's own channel that hosts the drawn cards; other bots cannot see it.
 CARD_LOG = 1026904121237831700
 # Servers whose new members also get the welcome message in a DM.
@@ -30,19 +29,53 @@ DEFAULT_ICON = "./assets/DefaultIcon.png"
 CARD_SIZE = (1024, 576)
 CARD_NAME = "welcome.png"
 CARD_DIMMING = 0.6
-EDITOR_TIMEOUT = 3600
-ENABLE_TIMEOUT = 1800
 LEGACY_CACHE_SECONDS = 300
 COLOR_API = "https://www.thecolorapi.com/id"
 HEX_DIGITS = set("0123456789abcdefABCDEF")
-NOT_SET_UP = (
-    f"{NO} Welcome messages aren't set up in this server yet. An admin can turn them"
-    " on with `/welcome settings`."
+# The parts of the welcome message the designer edits.
+PARTS = (
+    "content",
+    "title",
+    "description",
+    "color",
+    "image",
+    "thumbnail",
+    "footer",
+    "footer_icon",
+    "author",
+    "author_icon",
+    "fields",
+    "links",
 )
-DISABLE_WARNING = (
-    "This deletes this server's welcome message: its text, embed, link buttons and"
-    " channel. The background image you uploaded is kept.\n\n"
-    "**This cannot be undone.**"
+PLACEHOLDERS = {
+    "{mention}": "mentions the new member",
+    "{user}": "is their username",
+    "{server}": "is the server's name",
+    "{count}": "is the member count",
+    "{count-th}": "is the member count as 1st, 2nd, 3rd and so on",
+}
+# The most of a message's opening line the panel shows.
+SUMMARY_LENGTH = 100
+NO_CHANNEL = "Not set. New members get nothing until you pick one."
+CHANNEL_GONE = "The channel set before no longer exists. Pick a new one."
+NO_MESSAGE = "Not written yet. New members get nothing until it has text or an embed."
+CARD_WITHOUT_BACKGROUND = "On, but no card is drawn until a background is uploaded."
+BACKGROUND_SET = "Uploaded. Replace it with `/welcome upload`."
+NO_BACKGROUND = "Not uploaded. Add one with `/welcome upload`."
+SAMPLE_HINT = "Sends the welcome message to the channel as if you had just joined."
+CARD_NEEDS_BACKGROUND = (
+    f"{NO} This server has no background image yet. Add one with `/welcome upload`"
+    " first."
+)
+SAMPLE_UNFINISHED = (
+    f"{NO} The welcome message isn't finished yet. Pick a channel and write the"
+    " message first."
+)
+SAMPLE_CHANNEL_GONE = f"{NO} I couldn't find the welcome channel. Pick a new one."
+OFF_WARNING = (
+    "Turn off welcome messages? This deletes this server's welcome message: its"
+    " text, embed, link buttons and channel. The background image you uploaded is"
+    " kept."
 )
 # Why a welcome message was not sent: half set up, turned off, or its channel is gone.
 UNSET, OFF, GONE = "unset", "off", "gone"
@@ -498,542 +531,171 @@ async def greet(client, member, dm=True):
     return channel
 
 
-class WelcomeModal(Modal):
-    """A modal of the editor; after it is filled in, the screen it came from saves and redraws."""
-
-    def __init__(self, title: str, view: "EditorView"):
-        super().__init__(title=title)
-        self.view = view
-        self.editor = view.editor
-
-    def keep(self) -> None:
-        """Puts what was typed into the editor."""
-
-    async def on_submit(self, interaction: discord.Interaction):
-        await interaction.response.defer()
-        self.keep()
-        await self.editor.save()
-        await self.view.show(interaction, from_modal=True)
+def message_of(editor: WelcomeEditor) -> dict:
+    """Gives a server's welcome message in the form the designer edits, as a copy of its own."""
+    saved = editor.to_dict()
+    return {
+        "message_content": saved["message_content"],
+        "embed_data": saved["embed"],
+        "button_links": saved["button_links"],
+    }
 
 
-class WelcomeMessageContentModal(WelcomeModal):
-    """Asks for the text above the embed."""
-
-    def __init__(self, view):
-        super().__init__("Edit Welcome Message Content", view)
-        self.add_item(
-            text_input(
-                "Message Content",
-                "Text shown above the embed",
-                self.editor.message_content,
-                max_length=2000,
-                style=discord.TextStyle.paragraph,
-            )
-        )
-
-    def keep(self) -> None:
-        self.editor.message_content = self.children[0].value
+def summary(editor: WelcomeEditor) -> str:
+    """Gives the message in a line for the panel: how it opens, or that nothing is written."""
+    data = editor.embed_data
+    if editor.is_embed_empty() and not editor.message_content:
+        return NO_MESSAGE
+    texts = (editor.message_content, data["title"], data["description"])
+    first = next((text.strip() for text in texts if text.strip()), "")
+    if not first:
+        return "Opens with a preview."
+    opening = discord.utils.escape_markdown(first.splitlines()[0][:SUMMARY_LENGTH])
+    return f"{opening}\nOpens with a preview."
 
 
-class WelcomeEmbedModal(WelcomeModal):
-    """Asks for the embed's title, description, colour, footer text and author name."""
-
-    def __init__(self, view):
-        super().__init__("Edit Welcome Embed", view)
-        data = self.editor.embed_data
-        self.add_item(
-            text_input("Title", "Welcome embed title", data["title"], max_length=256)
-        )
-        self.add_item(
-            text_input(
-                "Description",
-                "Welcome embed description",
-                data["description"],
-                max_length=4000,
-                style=discord.TextStyle.paragraph,
-            )
-        )
-        self.add_item(
-            text_input("Color (Hex)", "#FF0000", f"#{data['color']:06x}", max_length=7)
-        )
-        self.add_item(
-            text_input(
-                "Footer Text", "Footer text", data["footer"]["text"], max_length=2048
-            )
-        )
-        self.add_item(
-            text_input(
-                "Author Name", "Author name", data["author"]["name"], max_length=256
-            )
-        )
-
-    def keep(self) -> None:
-        """Keeps what was typed; a colour that is not `#` and hex digits is ignored."""
-        data = self.editor.embed_data
-        title, description, color, footer, author = (c.value for c in self.children)
-        data["title"], data["description"] = title, description
-        color = color.strip()
-        if color.startswith("#"):
-            with contextlib.suppress(ValueError):
-                data["color"] = int(color[1:], 16)
-        data["footer"]["text"], data["author"]["name"] = footer, author
+async def current(guild_id: int, fresh: bool = True):
+    """Gives a server's welcome message as saved now; an empty one for a server without, when `fresh`."""
+    editor = await saved_editor(guild_id)
+    return editor or (WelcomeEditor(guild_id) if fresh else None)
 
 
-class WelcomeMediaModal(WelcomeModal):
-    """Asks for the image, thumbnail, author icon and footer icon links."""
-
-    def __init__(self, view):
-        super().__init__("Edit Welcome Media", view)
-        data = self.editor.embed_data
-        self.add_item(text_input("Image URL", "Main image/banner URL", data["image"]))
-        self.add_item(
-            text_input("Thumbnail URL", "Thumbnail image URL", data["thumbnail"])
-        )
-        self.add_item(
-            text_input("Author Icon URL", "Author icon URL", data["author"]["icon_url"])
-        )
-        self.add_item(
-            text_input("Footer Icon URL", "Footer icon URL", data["footer"]["icon_url"])
-        )
-
-    def keep(self) -> None:
-        data = self.editor.embed_data
-        image, thumbnail, author_icon, footer_icon = (c.value for c in self.children)
-        data["image"], data["thumbnail"] = image, thumbnail
-        data["author"]["icon_url"] = author_icon
-        data["footer"]["icon_url"] = footer_icon
+async def forget(guild_id: int) -> None:
+    """Deletes a server's welcome message, from the old lists too."""
+    async with saving[guild_id]:
+        paths = [f"/WelcomeV2/{guild_id}"]
+        for path in ("/Welcome", "/Welcome Content"):
+            keys = keys_of_server(await read(path), guild_id)
+            paths += [f"{path}/{key}" for key in keys]
+        await asyncio.gather(*map(remove, paths))
+        legacy_cache["at"] = None
 
 
-class WelcomeFieldModal(WelcomeModal):
-    """Asks for a field's name, value and whether it is inline; adds a field when no index is given."""
+class WelcomePanel(panels.Panel):
+    """The /welcome settings panel."""
 
-    def __init__(self, view, index=None):
-        super().__init__("Edit Welcome Field", view)
-        self.index = index
-        fields = self.editor.embed_data["fields"]
-        field = {"name": "", "value": "", "inline": True}
-        field = field if index is None else fields[index]
-        self.add_item(
-            text_input(
-                "Field Name",
-                "Field title",
-                field["name"],
-                max_length=256,
-                required=True,
-            )
-        )
-        self.add_item(
-            text_input(
-                "Field Value",
-                "Field content",
-                field["value"],
-                max_length=1024,
-                required=True,
-                style=discord.TextStyle.paragraph,
-            )
-        )
-        self.add_item(
-            text_input(
-                "Inline (Y/N)",
-                "Y for inline, N for not inline",
-                "Y" if field["inline"] else "N",
-                max_length=1,
-                required=True,
-            )
-        )
+    title = "Welcome Messages"
+    intro = (
+        "New members are greeted in a channel you choose, with your own message and"
+        " a card that shows their avatar and name."
+    )
+    # Whether Turn On was pressed here; nothing is saved until something is set.
+    started = False
 
-    def keep(self) -> None:
-        name, value, inline = (c.value for c in self.children)
-        field = {"name": name, "value": value, "inline": inline.upper() == "Y"}
-        fields = self.editor.embed_data["fields"]
-        if self.index is None:
-            fields.append(field)
-        else:
-            fields[self.index] = field
+    async def load(self):
+        """Reads the server's welcome message, from the old lists when it was never edited since."""
+        self.editor = await current(self.guild.id, self.started)
+        self.on = self.editor is not None
+        self.has_background = os.path.exists(background(self.guild.id))
 
-
-class WelcomeButtonLinkModal(WelcomeModal):
-    """Asks for a link button's label, URL and emoji; adds a link when no index is given."""
-
-    def __init__(self, view, index=None):
-        super().__init__("Edit Welcome Button Link", view)
-        self.index = index
-        link = {"label": "", "url": "", "emoji": ""}
-        link = link if index is None else self.editor.button_links[index]
-        self.add_item(
-            text_input(
-                "Button Label",
-                "Text shown on button",
-                link["label"],
-                max_length=80,
-                required=True,
-            )
-        )
-        self.add_item(
-            text_input("URL", "https://example.com", link["url"], required=True)
-        )
-        self.add_item(
-            text_input(
-                "Emoji (optional)", "A unicode emoji or <:name:id>", link["emoji"]
-            )
-        )
-
-    def keep(self) -> None:
-        label, url, emoji = (c.value for c in self.children)
-        link = {"label": label, "url": url, "emoji": emoji}
-        if self.index is None:
-            self.editor.button_links.append(link)
-        else:
-            self.editor.button_links[self.index] = link
-
-
-class EditorView(View):
-    """One screen of the welcome editor."""
-
-    def __init__(self, editor: WelcomeEditor, guild: discord.Guild):
-        super().__init__(timeout=EDITOR_TIMEOUT)
-        self.editor = editor
-        self.guild = guild
-
-    def shown(self, interaction: discord.Interaction) -> dict:
-        """Gives what this screen shows."""
-        raise NotImplementedError
-
-    async def show(self, interaction: discord.Interaction, **_):
-        """Draws this screen over the message the press came from."""
-        shown = self.shown(interaction)
-        if interaction.response.is_done():
-            await interaction.edit_original_response(**shown)
-        else:
-            await interaction.response.edit_message(**shown)
-
-    async def refuse(self, interaction: discord.Interaction, reason: str):
-        """Answers a press that cannot be done."""
-        await interaction.response.send_message(reason, ephemeral=True)
-
-
-class ListView(EditorView):
-    """A screen that adds, edits and removes the entries of one list: fields or link buttons."""
-
-    noun = ""
-    title = ""
-    hint = ""
-    modal = None
-
-    def __init__(self, editor: WelcomeEditor, guild: discord.Guild):
-        super().__init__(editor, guild)
-        self.selected_index = 0 if self.entries() else None
-        self.select = Select(placeholder=f"Select a {self.noun.lower()} to edit", row=0)
-        self.select.callback = self.pick
-        self.add.label = f"Add {self.noun}"
-        self.edit.label = f"Edit {self.noun}"
-        self.remove.label = f"Remove {self.noun}"
-        self.update_select()
-
-    def entries(self) -> list:
-        """Gives the list this screen edits."""
-        raise NotImplementedError
-
-    def label(self, entry: dict) -> str:
-        """Gives the text an entry is listed under."""
-        raise NotImplementedError
-
-    def update_select(self) -> None:
-        """Lists the entries in the dropdown, which is left out when there are none."""
-        self.remove_item(self.select)
-        if not self.entries():
-            return
-        self.select.options = [
-            discord.SelectOption(
-                label=self.label(entry)[:50] or f"{self.noun} {index + 1}",
-                value=str(index),
-            )
-            for index, entry in enumerate(self.entries())
-        ]
-        self.add_item(self.select)
-
-    def shown(self, interaction: discord.Interaction) -> dict:
-        self.update_select()
-        embed = self.editor.preview(interaction.user, self.guild) or discord.Embed(
-            title=self.title, description=self.hint, color=discord.Color.light_gray()
-        )
-        return {"embed": embed, "view": self}
-
-    async def pick(self, interaction: discord.Interaction):
-        """Remembers which entry Edit and Remove act on."""
-        self.selected_index = int(interaction.data["values"][0])
-        await self.show(interaction)
-
-    @discord.ui.button(style=discord.ButtonStyle.success, emoji="➕", row=1)
-    async def add(self, interaction: discord.Interaction, button: Button):
-        """Asks for a new entry."""
-        await interaction.response.send_modal(self.modal(self))
-
-    @discord.ui.button(style=discord.ButtonStyle.primary, emoji="✏️", row=1)
-    async def edit(self, interaction: discord.Interaction, button: Button):
-        """Asks for new values of the selected entry."""
-        if self.selected_index is None:
-            noun = self.noun.lower()
-            return await self.refuse(interaction, f"{NO} Select a {noun} first.")
-        await interaction.response.send_modal(self.modal(self, self.selected_index))
-
-    @discord.ui.button(style=discord.ButtonStyle.danger, emoji="🗑️", row=1)
-    async def remove(self, interaction: discord.Interaction, button: Button):
-        """Removes the selected entry."""
-        if self.selected_index is None:
-            noun = self.noun.lower()
-            return await self.refuse(interaction, f"{NO} Select a {noun} first.")
-        await interaction.response.defer()
-        self.entries().pop(self.selected_index)
-        self.selected_index = None
-        await self.editor.save()
-        await self.show(interaction)
-
-    @discord.ui.button(label="Back", style=discord.ButtonStyle.gray, emoji="↩️", row=2)
-    async def go_back(self, interaction: discord.Interaction, button: Button):
-        """Returns to the first screen."""
-        await WelcomeSettingsView(self.editor, self.guild).show(interaction)
-
-
-class WelcomeFieldsEditorView(ListView):
-    """The screen that edits the embed's fields."""
-
-    noun = "Field"
-    title = "Fields Editor"
-    hint = "Add and manage embed fields for your welcome message."
-    modal = WelcomeFieldModal
-
-    def entries(self) -> list:
-        return self.editor.embed_data["fields"]
-
-    def label(self, entry: dict) -> str:
-        return entry["name"]
-
-
-class WelcomeButtonLinksEditorView(ListView):
-    """The screen that edits the link buttons; it also shows them as they will look."""
-
-    noun = "Link"
-    title = "Button Links Editor"
-    hint = "Add and manage button links for your welcome message."
-    modal = WelcomeButtonLinkModal
-
-    def entries(self) -> list:
-        return self.editor.button_links
-
-    def label(self, entry: dict) -> str:
-        return entry["label"]
-
-    async def show(self, interaction: discord.Interaction, *, from_modal=False, **_):
-        await super().show(interaction)
-        if from_modal or not self.editor.button_links:
-            return
-        preview = View()
-        for link in self.editor.button_links:
-            preview.add_item(
-                Button(
-                    label=link["label"],
-                    url=link["url"],
-                    emoji=link_emoji(link["emoji"]),
-                    style=discord.ButtonStyle.link,
-                )
-            )
-        with contextlib.suppress(discord.HTTPException):
-            await interaction.followup.send(
-                "**Button Preview**", view=preview, ephemeral=True
-            )
-
-
-class WelcomeSettingsView(EditorView):
-    """The editor's first screen: the channel, each part of the message, the card and Disable."""
-
-    def __init__(self, editor: WelcomeEditor, guild: discord.Guild):
-        super().__init__(editor, guild)
-        self.channel_select = ChannelSelect(
-            placeholder="Select the welcome channel",
-            channel_types=[discord.ChannelType.text],
-        )
-        self.channel_select.callback = self.select_channel
-        self.add_item(self.channel_select)
-
-    def shown(self, interaction: discord.Interaction) -> dict:
+    def settings(self):
+        """Lists the channel, the message, the card, its background and the sample."""
         editor = self.editor
-        channel = editor.channel_id and self.guild.get_channel(editor.channel_id)
-        self.channel_select.default_values = [channel] if channel else []
-        enabled = editor.welcome_image_enabled
-        self.toggle_image.label = f"Turn {'Off' if enabled else 'On'} Custom Image"
-        self.toggle_image.style = (
-            discord.ButtonStyle.danger if enabled else discord.ButtonStyle.success
-        )
-        content = editor.message_content or None
-        embed = editor.preview(interaction.user, self.guild)
-        if not content and not embed:
-            embed = discord.Embed(
-                title="Welcome Message Settings",
-                description=(
-                    "Use the options below to build your server's welcome message."
-                    " Nothing is set yet."
+        if not editor:
+            return []
+        card = "Turn Off Card" if editor.welcome_image_enabled else "Turn On Card"
+        return [
+            panels.Setting(
+                "Channel",
+                self.channel_value(),
+                self.channel_select(
+                    self.set_channel, editor.channel_id, clearable=False
                 ),
-                color=discord.Color.blue(),
-            )
-        return {"content": content, "embed": embed, "view": self}
-
-    async def select_channel(self, interaction: discord.Interaction):
-        """Sets the channel new members are welcomed in."""
-        await interaction.response.defer()
-        self.editor.channel_id = int(interaction.data["values"][0])
-        await self.editor.save()
-        await self.show(interaction)
-
-    @discord.ui.button(
-        label="Message", style=discord.ButtonStyle.secondary, emoji="💬", row=0
-    )
-    async def edit_message(self, interaction: discord.Interaction, button: Button):
-        """Asks for the text above the embed."""
-        await interaction.response.send_modal(WelcomeMessageContentModal(self))
-
-    @discord.ui.button(
-        label="Embed", style=discord.ButtonStyle.secondary, emoji="🖼️", row=0
-    )
-    async def edit_embed(self, interaction: discord.Interaction, button: Button):
-        """Asks for the embed's texts and colour."""
-        await interaction.response.send_modal(WelcomeEmbedModal(self))
-
-    @discord.ui.button(
-        label="Media", style=discord.ButtonStyle.secondary, emoji="📷", row=0
-    )
-    async def edit_media(self, interaction: discord.Interaction, button: Button):
-        """Asks for the embed's image and icon links."""
-        await interaction.response.send_modal(WelcomeMediaModal(self))
-
-    @discord.ui.button(
-        label="Fields", style=discord.ButtonStyle.secondary, emoji="📋", row=0
-    )
-    async def edit_fields(self, interaction: discord.Interaction, button: Button):
-        """Opens the fields screen."""
-        await WelcomeFieldsEditorView(self.editor, self.guild).show(interaction)
-
-    @discord.ui.button(
-        label="Link Buttons", style=discord.ButtonStyle.secondary, emoji="🔗", row=0
-    )
-    async def edit_links(self, interaction: discord.Interaction, button: Button):
-        """Opens the link buttons screen."""
-        await WelcomeButtonLinksEditorView(self.editor, self.guild).show(interaction)
-
-    @discord.ui.button(
-        label="Toggle Custom Image",
-        style=discord.ButtonStyle.secondary,
-        emoji="🖼️",
-        row=1,
-    )
-    async def toggle_image(self, interaction: discord.Interaction, button: Button):
-        """Turns the drawn card on or off; it needs an uploaded background."""
-        if not os.path.exists(background(interaction.guild_id)):
-            return await self.refuse(
-                interaction,
-                f"{NO} This server has no background image yet. Add one with"
-                " `/welcome upload` first.",
-            )
-        await interaction.response.defer()
-        self.editor.welcome_image_enabled = not self.editor.welcome_image_enabled
-        await self.editor.save()
-        await self.show(interaction)
-
-    @discord.ui.button(
-        label="Variable Guide", style=discord.ButtonStyle.blurple, emoji="❓", row=1
-    )
-    async def show_guide(self, interaction: discord.Interaction, button: Button):
-        """Lists the variables a welcome text can use."""
-        embed = discord.Embed(
-            title="Welcome Message Variables",
-            description=(
-                "Put these in your welcome message and I fill them in for each new"
-                " member."
             ),
-            color=discord.Color.blue(),
-        )
-        embed.add_field(
-            name="Available Variables",
-            value=(
-                "`{mention}` - Mentions the new member\n"
-                "`{user}` - Shows their username\n"
-                "`{server}` - Shows the server name\n"
-                "`{count}` - Shows the member count\n"
-                "`{count-th}` - Shows the member count as 1st, 2nd, 3rd and so on"
+            panels.Setting(
+                "Message",
+                summary(editor),
+                self.button("Edit Message", self.edit_message),
             ),
-            inline=False,
-        )
-        embed.add_field(
-            name="Example",
-            value="Welcome {mention} to {server}! You are our {count-th} member!",
-            inline=False,
-        )
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+            panels.Setting(
+                "Welcome Card", self.card_value(), self.button(card, self.toggle_card)
+            ),
+            panels.Setting(
+                "Card Background",
+                BACKGROUND_SET if self.has_background else NO_BACKGROUND,
+            ),
+            panels.Setting(
+                "Sample", SAMPLE_HINT, self.button("Send Sample", self.send_sample)
+            ),
+        ]
 
-    @discord.ui.button(
-        label="Turn Off Welcome", style=discord.ButtonStyle.danger, row=1
-    )
-    async def disable_system(self, interaction: discord.Interaction, button: Button):
-        """Asks before the server's welcome message is deleted."""
-        embed = discord.Embed(
-            title="⚠️ Turn Off Welcome Messages?",
-            description=DISABLE_WARNING,
-            color=discord.Color.red(),
-        )
-        await interaction.response.edit_message(
-            content=None, embed=embed, view=ConfirmDisableView(self)
-        )
+    def channel_value(self) -> str:
+        """Gives the channel in words: its mention, or why nobody is welcomed."""
+        channel_id = self.editor.channel_id
+        if not channel_id:
+            return NO_CHANNEL
+        if not self.guild.get_channel(channel_id):
+            return CHANNEL_GONE
+        return f"<#{channel_id}>"
 
+    def card_value(self) -> str:
+        """Gives whether the card is on, and when it is on without a background."""
+        if not self.editor.welcome_image_enabled:
+            return "Off"
+        return "On" if self.has_background else CARD_WITHOUT_BACKGROUND
 
-class ConfirmDisableView(View):
-    """Turns welcomes off for the server, or goes back to the editor."""
+    def off_warning(self):
+        """Names what turning off deletes."""
+        return OFF_WARNING
 
-    def __init__(self, settings: WelcomeSettingsView):
-        super().__init__(timeout=settings.timeout)
-        self.settings = settings
+    async def turn_on(self, interaction):
+        """Shows the empty settings; the server is saved once something is set."""
+        self.started = True
 
-    @discord.ui.button(label="Turn Off Welcome", style=discord.ButtonStyle.danger)
-    async def confirm_disable(self, interaction: discord.Interaction, button: Button):
+    async def turn_off(self, interaction):
         """Deletes the server's welcome message, from the old lists too."""
-        await interaction.response.defer()
-        guild_id = interaction.guild_id
-        async with saving[guild_id]:
-            paths = [f"/WelcomeV2/{guild_id}"]
-            for path in ("/Welcome", "/Welcome Content"):
-                keys = keys_of_server(await read(path), guild_id)
-                paths += [f"{path}/{key}" for key in keys]
-            await asyncio.gather(*map(remove, paths))
-            legacy_cache["at"] = None
-        embed = discord.Embed(
-            title="Welcome Messages Turned Off",
-            description=(
-                "This server's welcome message was deleted. Set it up again any time"
-                " with `/welcome settings`."
-            ),
-            color=discord.Color.red(),
-            timestamp=now(),
+        self.started = False
+        await forget(self.guild.id)
+
+    async def set_channel(self, interaction, channel):
+        """Saves the channel new members are welcomed in."""
+        editor = await current(self.guild.id)
+        editor.channel_id = channel.id
+        await editor.save()
+
+    async def toggle_card(self, interaction):
+        """Turns the drawn card on or off; turning it on needs an uploaded background."""
+        editor = await current(self.guild.id)
+        turning_on = not editor.welcome_image_enabled
+        if turning_on and not os.path.exists(background(self.guild.id)):
+            return await say(interaction, CARD_NEEDS_BACKGROUND)
+        editor.welcome_image_enabled = turning_on
+        await editor.save()
+
+    async def send_sample(self, interaction):
+        """Welcomes the member who pressed, the way a new member would be."""
+        try:
+            channel = await greet(interaction.client, interaction.user, dm=False)
+        except discord.HTTPException as error:
+            return await say(interaction, trouble(error, "post in the welcome channel"))
+        if channel == GONE:
+            return await say(interaction, SAMPLE_CHANNEL_GONE)
+        if channel in (UNSET, OFF):
+            return await say(interaction, SAMPLE_UNFINISHED)
+        await say(interaction, f"{YES} Sample sent to {channel.mention}.")
+
+    async def edit_message(self, interaction):
+        """Opens the designer on the welcome message, previewed for the member who pressed."""
+        editor, member = await current(self.guild.id), interaction.user
+        await designer.open(
+            interaction,
+            message_of(editor),
+            save=self.save_message,
+            done=self.refresh,
+            parts=PARTS,
+            title="Welcome Message",
+            placeholders=PLACEHOLDERS,
+            fill=lambda text: script(text, member, self.guild),
+            empty_ok=True,
         )
-        await interaction.edit_original_response(content=None, embed=embed, view=None)
 
-    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
-    async def cancel_disable(self, interaction: discord.Interaction, button: Button):
-        """Goes back to the editor with nothing changed."""
-        await self.settings.show(interaction)
-
-
-class WelcomeEnableView(View):
-    """Offers to turn welcomes on in a server that has none."""
-
-    def __init__(self):
-        super().__init__(timeout=ENABLE_TIMEOUT)
-
-    @discord.ui.button(
-        label="Set Up Welcome", style=discord.ButtonStyle.green, emoji="👋"
-    )
-    async def enable_system(self, interaction: discord.Interaction, button: Button):
-        """Opens an empty editor; nothing is saved until something is set."""
-        editor = WelcomeEditor(interaction.guild_id)
-        await WelcomeSettingsView(editor, interaction.guild).show(interaction)
+    async def save_message(self, interaction, message):
+        """Keeps the designed message, leaving the channel and the card as they are."""
+        editor = await current(self.guild.id)
+        editor.message_content = message["message_content"]
+        editor.embed_data = message["embed_data"]
+        editor.button_links = message["button_links"]
+        await editor.save()
 
 
 @app_commands.guild_only()
@@ -1049,25 +711,12 @@ class Welcome(commands.GroupCog, name="welcome"):
 
     @app_commands.command(
         name="settings",
-        description="Set up and edit this server's welcome message",
+        description="Set up and manage welcome messages in this server",
     )
     @app_commands.checks.has_permissions(manage_guild=True)
     async def welcome_settings(self, interaction: discord.Interaction) -> None:
-        """Opens the editor, or offers to enable welcomes."""
-        await interaction.response.defer(ephemeral=True)
-        editor = await saved_editor(interaction.guild_id)
-        if editor:
-            view = WelcomeSettingsView(editor, interaction.guild)
-            return await view.show(interaction)
-        embed = discord.Embed(
-            title="Welcome Messages",
-            description=(
-                "Welcome messages aren't set up in this server yet. Press **Set Up"
-                " Welcome** to build one."
-            ),
-            color=discord.Color.orange(),
-        )
-        await interaction.followup.send(embed=embed, view=WelcomeEnableView())
+        """Opens the settings panel."""
+        await WelcomePanel.open(interaction)
 
     @app_commands.command(
         name="upload",
@@ -1103,29 +752,6 @@ class Welcome(commands.GroupCog, name="welcome"):
             timestamp=now(),
         )
         await interaction.followup.send(embed=embed)
-
-    @app_commands.command(
-        name="sample",
-        description="Send a sample welcome message to the welcome channel",
-    )
-    @app_commands.checks.has_permissions(manage_guild=True)
-    async def welcome_sample(self, interaction: discord.Interaction) -> None:
-        """Welcomes the member who ran it, the way a new member would be."""
-        await interaction.response.defer(ephemeral=True)
-        channel = await greet(self.bot, interaction.user, dm=False)
-        if channel == UNSET:
-            return await interaction.followup.send(
-                f"{NO} The welcome message isn't finished yet. Pick a channel and add"
-                " some content in `/welcome settings`."
-            )
-        if channel == GONE:
-            return await interaction.followup.send(
-                f"{NO} I couldn't find the welcome channel. Pick a new one in"
-                " `/welcome settings`."
-            )
-        if channel == OFF:
-            return await interaction.followup.send(NOT_SET_UP)
-        await interaction.followup.send(f"{YES} Sample sent to {channel.mention}.")
 
 
 class OnWelcomeMemberJoin(commands.Cog):

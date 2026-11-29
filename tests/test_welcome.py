@@ -1,4 +1,4 @@
-"""Welcome under shared/: the join message, old and new records, the editor and /welcome."""
+"""Welcome under shared/: the join message, old and new records, the settings panel and /welcome."""
 
 import asyncio
 import io
@@ -8,9 +8,12 @@ from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
+from discord.ui import TextDisplay
 from firebase_admin import db
 from PIL import Image, ImageFont
 
+from shared.Utility import designer, panels
+from shared.Utility.replies import NO, NOT_YOURS, YES
 from shared.Welcome import welcome as module
 from shared.Welcome.welcome import (
     GONE,
@@ -18,14 +21,8 @@ from shared.Welcome.welcome import (
     UNSET,
     OnWelcomeMemberJoin,
     Welcome,
-    WelcomeButtonLinkModal,
-    WelcomeButtonLinksEditorView,
     WelcomeEditor,
-    WelcomeEmbedModal,
-    WelcomeEnableView,
-    WelcomeFieldModal,
-    WelcomeFieldsEditorView,
-    WelcomeSettingsView,
+    WelcomePanel,
     greet,
     legacy_color,
     ordinal,
@@ -33,6 +30,8 @@ from shared.Welcome.welcome import (
     saved_editor,
     script,
 )
+from tests import pressing
+from tests.pressing import BEN, control, typed, use
 
 GUILD = 5
 CHANNEL = 50
@@ -391,183 +390,6 @@ def test_editor_merges_an_older_record_with_the_defaults():
     assert made.embed_data["fields"] == [] and made.button_links == []
 
 
-async def test_settings_command_opens_the_editor(firebase):
-    db.reference(f"/WelcomeV2/{GUILD}").set(modern())
-    it = press()
-    it.response.is_done.return_value = True
-    await Welcome.welcome_settings.callback(Welcome(client()), it)
-    it.response.defer.assert_awaited_once_with(ephemeral=True)
-    shown = it.edit_original_response.call_args.kwargs
-    assert shown["content"] == "Hi {mention}"
-    assert shown["embed"].title == "Welcome to Mondstadt"
-    assert isinstance(shown["view"], WelcomeSettingsView)
-
-
-async def test_settings_command_offers_to_enable(firebase):
-    it = press()
-    await Welcome.welcome_settings.callback(Welcome(client()), it)
-    sent = it.followup.send.call_args.kwargs
-    assert sent["embed"].title == "Welcome Messages"
-    assert sent["embed"].description == (
-        "Welcome messages aren't set up in this server yet. Press **Set Up Welcome**"
-        " to build one."
-    )
-    assert isinstance(sent["view"], WelcomeEnableView)
-    assert sent["view"].enable_system.label == "Set Up Welcome"
-
-
-async def test_enable_opens_an_empty_editor_and_saves_nothing(firebase):
-    it = press()
-    view = WelcomeEnableView()
-    await view.enable_system.callback(it)
-    shown = it.response.edit_message.call_args.kwargs
-    assert shown["embed"].title == "Welcome Message Settings"
-    assert db.reference(f"/WelcomeV2/{GUILD}").get() is None
-
-
-async def test_selecting_a_channel_saves_and_redraws_once(firebase):
-    view = WelcomeSettingsView(WelcomeEditor(GUILD), guild())
-    it = press(data={"values": [str(CHANNEL)]})
-    it.response.defer.side_effect = lambda **_: it.response.is_done.configure_mock(
-        return_value=True
-    )
-    await view.select_channel(it)
-    assert db.reference(f"/WelcomeV2/{GUILD}/channel_id").get() == CHANNEL
-    it.edit_original_response.assert_awaited_once()
-    it.response.edit_message.assert_not_called()
-
-
-async def test_toggle_image_needs_a_background(firebase, fresh):
-    view = WelcomeSettingsView(WelcomeEditor(GUILD), guild())
-    it = press()
-    await view.toggle_image.callback(it)
-    assert it.response.send_message.call_args[0][0] == (
-        f"{module.NO} This server has no background image yet. Add one with"
-        " `/welcome upload` first."
-    )
-    assert not view.editor.welcome_image_enabled
-    with_background(fresh)
-    it = press()
-    await view.toggle_image.callback(it)
-    assert view.editor.welcome_image_enabled
-    assert view.toggle_image.label == "Turn Off Custom Image"
-    assert view.toggle_image.style == discord.ButtonStyle.danger
-
-
-async def test_disable_removes_only_this_server(firebase):
-    old_records()
-    db.reference(f"/WelcomeV2/{GUILD}").set(modern())
-    db.reference("/WelcomeV2/99").set(modern())
-    view = WelcomeSettingsView(WelcomeEditor(GUILD), guild())
-    it = press()
-    await view.disable_system.callback(it)
-    asked = it.response.edit_message.call_args.kwargs
-    assert asked["embed"].title == "⚠️ Turn Off Welcome Messages?"
-    assert asked["embed"].description == (
-        "This deletes this server's welcome message: its text, embed, link buttons"
-        " and channel. The background image you uploaded is kept.\n\n"
-        "**This cannot be undone.**"
-    )
-    assert [item.label for item in asked["view"].children] == [
-        "Turn Off Welcome",
-        "Cancel",
-    ]
-    assert db.reference(f"/WelcomeV2/{GUILD}").get() == modern()
-    back = press()
-    await asked["view"].cancel_disable.callback(back)
-    assert back.response.edit_message.call_args.kwargs["view"] is view
-    assert db.reference(f"/WelcomeV2/{GUILD}").get() == modern()
-    it = press()
-    await asked["view"].confirm_disable.callback(it)
-    assert db.reference(f"/WelcomeV2/{GUILD}").get() is None
-    assert db.reference("/WelcomeV2/99").get()
-    left = list(db.reference("/Welcome").get().values())
-    assert [record["Server ID"] for record in left] == [99]
-    assert not db.reference("/Welcome Content").get()
-    shown = it.edit_original_response.call_args.kwargs
-    assert shown["embed"].title == "Welcome Messages Turned Off"
-    assert shown["view"] is None
-    assert await greet(client(), member()) == OFF
-
-
-async def test_embed_modal_saves_and_ignores_a_bad_color(firebase):
-    view = WelcomeSettingsView(WelcomeEditor(GUILD), guild())
-    modal = WelcomeEmbedModal(view)
-    for child, value in zip(modal.children, ["T", "D", "red", "F", "A"]):
-        child._value = value
-    it = press()
-    it.response.is_done.return_value = True
-    await modal.on_submit(it)
-    saved = db.reference(f"/WelcomeV2/{GUILD}/embed").get()
-    assert (saved["title"], saved["description"]) == ("T", "D")
-    assert saved["color"] == discord.Color.blurple().value
-    assert saved["footer"]["text"] == "F" and saved["author"]["name"] == "A"
-    it.response.defer.assert_awaited_once()
-    assert it.edit_original_response.call_args.kwargs["embed"].title == "T"
-    modal.children[2]._value = "#00ff00"
-    await modal.on_submit(press())
-    assert db.reference(f"/WelcomeV2/{GUILD}/embed/color").get() == 0x00FF00
-
-
-async def test_a_modal_that_is_not_submitted_saves_nothing(firebase):
-    view = WelcomeSettingsView(WelcomeEditor(GUILD), guild())
-    it = press()
-    await view.edit_embed.callback(it)
-    assert isinstance(it.response.send_modal.call_args.args[0], WelcomeEmbedModal)
-    assert db.reference(f"/WelcomeV2/{GUILD}").get() is None
-
-
-async def test_fields_screen_adds_edits_and_removes(firebase):
-    view = WelcomeFieldsEditorView(WelcomeEditor(GUILD), guild())
-    assert view.select not in view.children
-    it = press()
-    await view.edit.callback(it)
-    assert it.response.send_message.call_args.args[0] == (
-        f"{module.NO} Select a field first."
-    )
-    modal = WelcomeFieldModal(view)
-    for child, value in zip(modal.children, ["Name", "Value", "n"]):
-        child._value = value
-    await modal.on_submit(press())
-    fields = view.editor.embed_data["fields"]
-    assert fields == [{"name": "Name", "value": "Value", "inline": False}]
-    assert view.select in view.children and view.select.options[0].label == "Name"
-    await view.pick(press(data={"values": ["0"]}))
-    it = press()
-    await view.edit.callback(it)
-    assert it.response.send_modal.call_args.args[0].children[0].default == "Name"
-    await view.remove.callback(press())
-    assert fields == [] and view.selected_index is None
-    assert not db.reference(f"/WelcomeV2/{GUILD}/embed").get().get("fields")
-
-
-async def test_links_screen_previews_the_buttons(firebase):
-    made = WelcomeEditor(GUILD)
-    view = WelcomeButtonLinksEditorView(made, guild())
-    assert view.add.label == "Add Link" and view.remove.label == "Remove Link"
-    modal = WelcomeButtonLinkModal(view)
-    for child, value in zip(modal.children, ["Site", "https://x.y", "not an emoji"]):
-        child._value = value
-    it = press()
-    await modal.on_submit(it)
-    it.followup.send.assert_not_called()
-    assert made.button_links == [
-        {"label": "Site", "url": "https://x.y", "emoji": "not an emoji"}
-    ]
-    it = press(data={"values": ["0"]})
-    await view.pick(it)
-    assert it.followup.send.call_args.args == ("**Button Preview**",)
-    assert it.followup.send.call_args.kwargs["view"].children[0].url == "https://x.y"
-
-
-async def test_back_returns_to_the_first_screen(firebase):
-    view = WelcomeFieldsEditorView(WelcomeEditor(GUILD), guild())
-    it = press()
-    await view.go_back.callback(it)
-    shown = it.response.edit_message.call_args.kwargs["view"]
-    assert isinstance(shown, WelcomeSettingsView) and shown.editor is view.editor
-
-
 async def test_upload_refuses_a_file_that_is_not_an_image(firebase):
     it = press()
     await Welcome.welcome_upload.callback(
@@ -597,31 +419,6 @@ async def test_upload_crops_dims_and_turns_the_card_on(firebase, fresh):
         "Your background image is saved. Turn the welcome card on or off in"
         " `/welcome settings`."
     )
-
-
-async def test_sample_reports_each_outcome(firebase):
-    cog, it = Welcome(client()), press()
-    await Welcome.welcome_sample.callback(cog, it)
-    assert it.followup.send.call_args.args[0] == (
-        f"{module.NO} Welcome messages aren't set up in this server yet. An admin"
-        " can turn them on with `/welcome settings`."
-    )
-    db.reference(f"/WelcomeV2/{GUILD}").set(modern() | {"channel_id": None})
-    await Welcome.welcome_sample.callback(cog, it)
-    assert it.followup.send.call_args.args[0] == (
-        f"{module.NO} The welcome message isn't finished yet. Pick a channel and add"
-        " some content in `/welcome settings`."
-    )
-    db.reference(f"/WelcomeV2/{GUILD}").set(modern() | {"channel_id": 51})
-    await Welcome.welcome_sample.callback(cog, it)
-    assert it.followup.send.call_args.args[0] == (
-        f"{module.NO} I couldn't find the welcome channel. Pick a new one in"
-        " `/welcome settings`."
-    )
-    db.reference(f"/WelcomeV2/{GUILD}").set(modern())
-    await Welcome.welcome_sample.callback(cog, it)
-    assert it.followup.send.call_args.args[0] == (f"{module.YES} Sample sent to <#50>.")
-    assert cog.bot.channel.send.call_args.kwargs["content"] == "Hi <@7>"
 
 
 async def test_upload_changes_only_the_flag(firebase, fresh):
@@ -658,28 +455,6 @@ async def test_two_first_saves_at_once_leave_one_record_per_list(firebase):
     await asyncio.gather(first.save(), second.save())
     assert len(db.reference("/Welcome").get()) == 1
     assert len(db.reference("/Welcome Content").get()) == 1
-
-
-async def test_disable_removes_duplicate_old_records(firebase):
-    for path in ("/Welcome", "/Welcome Content"):
-        for key in ("a", "b"):
-            db.reference(f"{path}/{key}").set({"Server ID": GUILD})
-        db.reference(f"{path}/c").set({"Server ID": 99})
-    view = WelcomeSettingsView(WelcomeEditor(GUILD), guild())
-    await module.ConfirmDisableView(view).confirm_disable.callback(press())
-    assert list(db.reference("/Welcome").get()) == ["c"]
-    assert list(db.reference("/Welcome Content").get()) == ["c"]
-
-
-async def test_disable_alongside_a_save_leaves_no_orphan(firebase):
-    made = WelcomeEditor(GUILD)
-    made.channel_id = CHANNEL
-    view = WelcomeSettingsView(WelcomeEditor(GUILD), guild())
-    confirm = module.ConfirmDisableView(view)
-    await asyncio.gather(made.save(), confirm.confirm_disable.callback(press()))
-    assert not db.reference("/Welcome").get()
-    assert not db.reference("/Welcome Content").get()
-    assert db.reference(f"/WelcomeV2/{GUILD}").get() is None
 
 
 def test_editor_survives_unknown_embed_shapes():
@@ -720,3 +495,579 @@ async def test_a_failed_command_is_explained_without_its_error(firebase, caplog)
         f"{module.NO} Something went wrong on our side. Please try again in a moment."
     )
     assert "secret detail" in caplog.text
+
+
+# The settings panel.
+
+OFF_QUESTION = (
+    "Turn off welcome messages? This deletes this server's welcome message: its"
+    " text, embed, link buttons and channel. The background image you uploaded is"
+    " kept."
+)
+HEAD = (
+    "## Welcome Messages\nNew members are greeted in a channel you choose, with your"
+    " own message and a card that shows their avatar and name."
+)
+
+
+@pytest.fixture(autouse=True)
+async def panels_end():
+    """Ends every panel a test opened, so no expiry timer outlives it."""
+    made, original = [], panels.Panel.__init__
+
+    def remember(self, interaction):
+        original(self, interaction)
+        made.append(self)
+
+    panels.Panel.__init__ = remember
+    yield
+    panels.Panel.__init__ = original
+    for panel in made:
+        panel.retire()
+
+
+def tap(user=AMY, bot=None):
+    """A press by a member of the server, whose channel 50 the bot may post in."""
+    it = pressing.press(user)
+    it.guild, it.user, it.client = guild(), member(), bot or client()
+    it.user.id = user
+    channel = MagicMock(spec=discord.TextChannel, id=CHANNEL, mention="<#50>")
+    channel.permissions_for.return_value = discord.Permissions.all()
+    it.guild.get_channel = {CHANNEL: channel}.get
+    it.guild.get_channel_or_thread = {CHANNEL: channel}.get
+    it.channel50 = channel
+    return it
+
+
+async def opened(it=None):
+    """Opens the panel for Amy; gives it and the interaction it was opened with."""
+    it = it or tap()
+    return await WelcomePanel.open(it), it
+
+
+def texts(panel) -> list:
+    """Gives the panel's texts from top to bottom."""
+    return [i.content for i in panel.walk_children() if isinstance(i, TextDisplay)]
+
+
+def labels(panel) -> list:
+    """Gives the labels and placeholders of the panel's controls from top to bottom."""
+    return [
+        getattr(i, "label", None) or i.placeholder
+        for i in panel.walk_children()
+        if hasattr(i, "disabled")
+    ]
+
+
+def saved():
+    """Gives the server's new-style record."""
+    return db.reference(f"/WelcomeV2/{GUILD}").get()
+
+
+async def pick_channel(panel, it, channel_id=CHANNEL):
+    """Picks a channel in the panel's select."""
+    select = control(panel, "Select a channel")
+    select._values = [SimpleNamespace(id=channel_id)]
+    await use(panel, select, it)
+
+
+async def designing(panel, it):
+    """Presses Edit Message; gives the designer's first screen."""
+    await use(panel, control(panel, "Edit Message"), it)
+    return it.followup.send.call_args.kwargs["view"]
+
+
+async def test_settings_command_opens_the_panel_turned_off(firebase):
+    it = tap()
+    await Welcome.welcome_settings.callback(Welcome(client()), it)
+    it.response.defer.assert_awaited_once_with(ephemeral=True)
+    sent = it.followup.send.call_args.kwargs
+    assert sent["ephemeral"] and isinstance(sent["view"], WelcomePanel)
+    assert texts(sent["view"]) == [HEAD, "**Status**\nTurned off"]
+    assert labels(sent["view"]) == ["Turn On"]
+
+
+def test_the_commands_are_settings_and_upload_for_manage_server():
+    commands = {one.name: one for one in Welcome.__cog_app_commands__}
+    assert sorted(commands) == ["settings", "upload"]
+    assert [one.name for one in commands["settings"].parameters] == []
+    assert [one.name for one in commands["upload"].parameters] == ["background_image"]
+
+
+async def test_turn_on_shows_empty_settings_and_saves_nothing(firebase):
+    panel, _ = await opened()
+    it = tap()
+    await use(panel, control(panel, "Turn On"), it)
+    assert texts(panel) == [
+        HEAD,
+        "**Status**\nTurned on",
+        "**Channel**\nNot set. New members get nothing until you pick one.",
+        "**Message**\nNot written yet. New members get nothing until it has text or"
+        " an embed.",
+        "**Welcome Card**\nOff",
+        "**Card Background**\nNot uploaded. Add one with `/welcome upload`.",
+        "**Sample**\nSends the welcome message to the channel as if you had just"
+        " joined.",
+    ]
+    assert labels(panel) == [
+        "Turn Off",
+        "Select a channel",
+        "Edit Message",
+        "Turn On Card",
+        "Send Sample",
+    ]
+    assert db.reference("/").get() is None
+    again, _ = await opened()
+    assert texts(again)[1] == "**Status**\nTurned off"
+
+
+async def test_a_saved_server_shows_every_value(firebase, fresh):
+    with_background(fresh)
+    db.reference(f"/WelcomeV2/{GUILD}").set(
+        modern(description="More") | {"welcome_image_enabled": True}
+    )
+    panel, _ = await opened()
+    assert texts(panel)[1:] == [
+        "**Status**\nTurned on",
+        "**Channel**\n<#50>",
+        "**Message**\nHi {mention}\nOpens with a preview.",
+        "**Welcome Card**\nOn",
+        "**Card Background**\nUploaded. Replace it with `/welcome upload`.",
+        "**Sample**\nSends the welcome message to the channel as if you had just"
+        " joined.",
+    ]
+    assert "Turn Off Card" in labels(panel)
+    select = control(panel, "Select a channel")
+    assert [one.id for one in select.default_values] == [CHANNEL]
+    assert select.min_values == 1
+    assert select.channel_types == [discord.ChannelType.text]
+
+
+@pytest.mark.parametrize(
+    "parts, shown",
+    [
+        ({"message_content": ""}, "Welcome to {server}\nOpens with a preview."),
+        (
+            {"message_content": "# Big *day*\nsecond line"},
+            "\\# Big \\*day\\*\nOpens with a preview.",
+        ),
+        ({"message_content": "x" * 300}, "x" * 100 + "\nOpens with a preview."),
+        (
+            {"message_content": " ", "embed": {"image": "https://x.y/a.png"}},
+            "Opens with a preview.",
+        ),
+    ],
+)
+async def test_the_message_is_shown_by_its_opening_line(firebase, parts, shown):
+    record = modern() | parts
+    db.reference(f"/WelcomeV2/{GUILD}").set(record)
+    panel, _ = await opened()
+    assert texts(panel)[3] == f"**Message**\n{shown}"
+
+
+async def test_half_set_up_states_are_shown_as_they_are(firebase):
+    record = modern() | {"channel_id": 51, "welcome_image_enabled": True}
+    db.reference(f"/WelcomeV2/{GUILD}").set(record)
+    panel, _ = await opened()
+    assert texts(panel)[2:5] == [
+        "**Channel**\nThe channel set before no longer exists. Pick a new one.",
+        "**Message**\nHi {mention}\nOpens with a preview.",
+        "**Welcome Card**\nOn, but no card is drawn until a background is uploaded.",
+    ]
+    assert control(panel, "Select a channel").default_values == []
+
+
+async def test_a_legacy_server_opens_with_its_content_and_nothing_is_written(firebase):
+    old_records(color="00008b", image=True)
+    before = db.reference("/").get()
+    panel, it = await opened()
+    assert texts(panel)[1:5] == [
+        "**Status**\nTurned on",
+        "**Channel**\n<#50>",
+        "**Message**\nHey {mention}\nOpens with a preview.",
+        "**Welcome Card**\nOn, but no card is drawn until a background is uploaded.",
+    ]
+    screen = await designing(panel, it)
+    assert screen.editor.embed_data["color"] == 0x8B
+    assert screen.editor.embed_data["title"] == "Hello {user}"
+    assert db.reference("/").get() == before
+
+
+async def test_old_settings_without_content_open_turned_on_and_empty(firebase):
+    db.reference("/Welcome/a").set({"Server ID": GUILD, "Welcome Channel ID": CHANNEL})
+    panel, _ = await opened()
+    assert texts(panel)[1:4] == [
+        "**Status**\nTurned on",
+        "**Channel**\n<#50>",
+        "**Message**\nNot written yet. New members get nothing until it has text or"
+        " an embed.",
+    ]
+
+
+async def test_picking_a_channel_saves_it_and_redraws(firebase):
+    panel, _ = await opened()
+    await use(panel, control(panel, "Turn On"), tap())
+    it = tap()
+    await pick_channel(panel, it)
+    assert saved()["channel_id"] == CHANNEL
+    assert texts(panel)[2] == "**Channel**\n<#50>"
+    it.followup.send.assert_not_awaited()
+    assert it.edit_original_response.await_count == 1
+    settings = list(db.reference("/Welcome").get().values())
+    assert settings == [
+        {
+            "Server ID": GUILD,
+            "Welcome Channel ID": CHANNEL,
+            "Welcome Image Enabled": False,
+        }
+    ]
+    assert await greet(client(), member()) == UNSET
+
+
+async def test_a_channel_i_cannot_post_in_is_refused_and_not_saved(firebase):
+    db.reference(f"/WelcomeV2/{GUILD}").set(modern())
+    panel, _ = await opened()
+    it = tap()
+    closed = MagicMock(spec=discord.TextChannel, id=51, mention="<#51>")
+    closed.permissions_for.return_value = discord.Permissions(view_channel=True)
+    it.guild.get_channel_or_thread = {51: closed}.get
+    await pick_channel(panel, it, 51)
+    it.followup.send.assert_awaited_once_with(
+        f"{NO} I can't use <#51>. I need the **Send Messages** permission there.",
+        ephemeral=True,
+    )
+    assert saved() == modern()
+
+
+async def test_a_change_keeps_what_another_admin_saved_meanwhile(firebase):
+    db.reference(f"/WelcomeV2/{GUILD}").set(modern() | {"channel_id": 51})
+    panel, _ = await opened()
+    db.reference(f"/WelcomeV2/{GUILD}/message_content").set("Changed elsewhere")
+    await pick_channel(panel, tap())
+    assert saved() == modern() | {"message_content": "Changed elsewhere"}
+
+
+async def test_another_members_press_is_refused(firebase):
+    db.reference(f"/WelcomeV2/{GUILD}").set(modern())
+    panel, _ = await opened()
+    for label in ("Select a channel", "Edit Message", "Send Sample", "Turn Off"):
+        it = tap(BEN)
+        await use(panel, control(panel, label), it)
+        it.response.send_message.assert_awaited_once_with(NOT_YOURS, ephemeral=True)
+        it.followup.send.assert_not_awaited()
+    assert saved() == modern()
+
+
+async def test_the_card_needs_a_background_to_turn_on(firebase, fresh):
+    db.reference(f"/WelcomeV2/{GUILD}").set(modern())
+    panel, _ = await opened()
+    it = tap()
+    await use(panel, control(panel, "Turn On Card"), it)
+    it.followup.send.assert_awaited_once_with(
+        f"{NO} This server has no background image yet. Add one with"
+        " `/welcome upload` first.",
+        ephemeral=True,
+    )
+    assert saved() == modern()
+    with_background(fresh)
+    await use(panel, control(panel, "Turn On Card"), tap())
+    assert saved() == modern() | {"welcome_image_enabled": True}
+    assert texts(panel)[4:6] == [
+        "**Welcome Card**\nOn",
+        "**Card Background**\nUploaded. Replace it with `/welcome upload`.",
+    ]
+    mirrored = list(db.reference("/Welcome").get().values())
+    assert mirrored[0]["Welcome Image Enabled"] is True
+    await use(panel, control(panel, "Turn Off Card"), tap())
+    assert saved() == modern()
+    assert texts(panel)[4] == "**Welcome Card**\nOff"
+
+
+async def test_a_card_left_on_without_a_background_can_be_turned_off(firebase):
+    db.reference(f"/WelcomeV2/{GUILD}").set(modern() | {"welcome_image_enabled": True})
+    panel, _ = await opened()
+    it = tap()
+    await use(panel, control(panel, "Turn Off Card"), it)
+    it.followup.send.assert_not_awaited()
+    assert saved() == modern()
+
+
+async def test_an_upload_shows_in_the_panel_after_the_next_press(firebase, fresh):
+    db.reference(f"/WelcomeV2/{GUILD}").set(modern())
+    panel, _ = await opened()
+    raw = io.BytesIO()
+    Image.new("RGB", (64, 64)).save(raw, "PNG")
+    upload = SimpleNamespace(
+        content_type="image/png", read=AsyncMock(return_value=raw.getvalue())
+    )
+    await Welcome.welcome_upload.callback(Welcome(client()), press(), upload)
+    await panel.refresh()
+    assert texts(panel)[4:6] == [
+        "**Welcome Card**\nOn",
+        "**Card Background**\nUploaded. Replace it with `/welcome upload`.",
+    ]
+
+
+async def test_send_sample_reports_each_outcome(firebase):
+    panel, _ = await opened()
+    await use(panel, control(panel, "Turn On"), tap())
+    unfinished = (
+        f"{NO} The welcome message isn't finished yet. Pick a channel and write the"
+        " message first."
+    )
+
+    async def sample(bot=None):
+        it = tap(bot=bot)
+        await use(panel, control(panel, "Send Sample"), it)
+        it.response.defer.assert_awaited_once_with()
+        it.followup.send.assert_awaited_once()
+        assert it.followup.send.call_args.kwargs == {"ephemeral": True}
+        return it.followup.send.call_args.args[0], it
+
+    assert (await sample())[0] == unfinished
+    db.reference(f"/WelcomeV2/{GUILD}").set(modern() | {"channel_id": None})
+    assert (await sample())[0] == unfinished
+    db.reference(f"/WelcomeV2/{GUILD}").set(modern() | {"channel_id": 51})
+    assert (await sample())[0] == (
+        f"{NO} I couldn't find the welcome channel. Pick a new one."
+    )
+    db.reference(f"/WelcomeV2/{GUILD}").set(modern())
+    said, it = await sample()
+    assert said == f"{YES} Sample sent to <#50>."
+    sent = it.client.channel.send.call_args.kwargs
+    assert (
+        sent["content"] == "Hi <@7>" and sent["embed"].title == "Welcome to Mondstadt"
+    )
+    it.user.send.assert_not_awaited()
+    bot = client()
+    bot.channel.send.side_effect = discord.Forbidden(MagicMock(status=403), "no")
+    assert (await sample(bot))[0] == (
+        f"{NO} I don't have permission to post in the welcome channel."
+    )
+
+
+async def test_send_sample_in_a_dm_copy_server_sends_no_dm(firebase, monkeypatch):
+    monkeypatch.setattr(module, "DM_COPY_SERVERS", {GUILD})
+    db.reference(f"/WelcomeV2/{GUILD}").set(modern())
+    panel, _ = await opened()
+    it = tap()
+    await use(panel, control(panel, "Send Sample"), it)
+    it.client.channel.send.assert_awaited_once()
+    it.user.send.assert_not_awaited()
+
+
+async def test_the_designer_opens_on_the_stored_message(firebase):
+    record = modern(
+        description="You are the {count-th}",
+        fields=[{"name": "N", "value": "V", "inline": True}],
+    ) | {"button_links": [{"label": "Site", "url": "https://x.y", "emoji": ""}]}
+    db.reference(f"/WelcomeV2/{GUILD}").set(record)
+    panel, it = await opened()
+    screen = await designing(panel, it)
+    shown = it.followup.send.call_args.kwargs
+    assert shown["ephemeral"] and shown["content"] == "Hi <@7>"
+    preview, note = shown["embeds"]
+    assert preview.title == "Welcome to Mondstadt"
+    assert preview.description == "You are the 21st"
+    assert note.title == "Welcome Message"
+    assert note.description == (
+        "This is a preview. Nothing is saved until you press **Save**.\n\n"
+        "**Placeholders**\n"
+        "`{mention}` mentions the new member\n"
+        "`{user}` is their username\n"
+        "`{server}` is the server's name\n"
+        "`{count}` is the member count\n"
+        "`{count-th}` is the member count as 1st, 2nd, 3rd and so on"
+    )
+    assert [getattr(i, "label", None) or i.placeholder for i in screen.children] == [
+        "Edit Text",
+        "Edit Images",
+        "Edit Fields",
+        "Edit Links",
+        "Choose a color",
+        "Save",
+        "Cancel",
+    ]
+    assert designer.message_of(screen.editor) == {
+        "message_content": record["message_content"],
+        "embed_data": record["embed"],
+        "button_links": record["button_links"],
+    }
+
+
+async def test_saving_an_unchanged_message_writes_the_same_record(firebase):
+    record = modern(
+        description="D",
+        color=0x123456,
+        timestamp=True,
+        footer={"text": "F", "icon_url": "https://x.y/f.png"},
+        fields=[{"name": "N", "value": "V", "inline": False}],
+    ) | {
+        "welcome_image_enabled": True,
+        "button_links": [{"label": "Site", "url": "https://x.y/{user}", "emoji": "👋"}],
+    }
+    db.reference(f"/WelcomeV2/{GUILD}").set(record)
+    panel, it = await opened()
+    screen = await designing(panel, it)
+    press_save = tap()
+    await use(screen, control(screen, "Save"), press_save)
+    assert (
+        saved() == db.reference(f"/WelcomeV2/{GUILD}").get() == record_as_stored(record)
+    )
+    press_save.delete_original_response.assert_awaited_once()
+    press_save.followup.send.assert_not_awaited()
+    assert texts(panel)[3] == "**Message**\nHi {mention}\nOpens with a preview."
+    sent = await greet(client(), member())
+    assert sent.send.call_args.kwargs["embed"].color.value == 0x123456
+
+
+def record_as_stored(record):
+    """Gives a record the way the in-memory Firebase gives it back."""
+    db.reference("/scratch").set(record)
+    stored = db.reference("/scratch").get()
+    db.reference("/scratch").delete()
+    return stored
+
+
+async def test_a_designed_message_is_saved_and_read_by_the_join(firebase):
+    db.reference(f"/WelcomeV2/{GUILD}").set(modern() | {"welcome_image_enabled": True})
+    panel, it = await opened()
+    screen = await designing(panel, it)
+    form = designer.PartsForm(screen, "Edit Text", designer.TEXTS)
+    await typed(form, "Hey {user}", "T", "Member {count}", "Foot", "By me").on_submit(
+        tap()
+    )
+    color = designer.ColorForm(screen)
+    await typed(color, "teal").on_submit(tap())
+    screen = screen.editor.screen
+    await use(screen, control(screen, "Save"), tap())
+    record = saved()
+    assert record["channel_id"] == CHANNEL and record["welcome_image_enabled"] is True
+    assert record["message_content"] == "Hey {user}"
+    assert record["embed"]["title"] == "T"
+    assert record["embed"]["description"] == "Member {count}"
+    assert record["embed"]["color"] == 0x1ABC9C
+    assert record["embed"]["footer"]["text"] == "Foot"
+    assert record["embed"]["author"]["name"] == "By me"
+    assert list(db.reference("/Welcome Content").get().values()) == [
+        {
+            "Server ID": GUILD,
+            "Message Content": "Hey {user}",
+            "Title": "T",
+            "Description": "Member {count}",
+            "Color": "#1abc9c",
+        }
+    ]
+    assert texts(panel)[3] == "**Message**\nHey {user}\nOpens with a preview."
+    channel = await greet(client(), member())
+    sent = channel.send.call_args.kwargs
+    assert sent["content"] == "Hey amy"
+    assert sent["embed"].description == "Member 21"
+    assert sent["embed"].color.value == 0x1ABC9C
+
+
+async def test_a_legacy_message_saved_in_the_designer_moves_to_the_new_record(firebase):
+    old_records(color="00008b")
+    panel, it = await opened()
+    screen = await designing(panel, it)
+    await use(screen, control(screen, "Save"), tap())
+    record = saved()
+    assert record["channel_id"] == CHANNEL
+    assert record["message_content"] == "Hey {mention}"
+    assert record["embed"]["title"] == "Hello {user}"
+    assert record["embed"]["color"] == 0x8B
+    assert len(db.reference("/Welcome").get()) == 2
+    assert len(db.reference("/Welcome Content").get()) == 1
+
+
+async def test_cancel_in_the_designer_saves_nothing(firebase):
+    db.reference(f"/WelcomeV2/{GUILD}").set(modern())
+    panel, it = await opened()
+    screen = await designing(panel, it)
+    screen.editor.message_content = "Changed"
+    await use(screen, control(screen, "Cancel"), tap())
+    assert saved() == modern()
+
+
+async def test_the_message_can_be_emptied_which_stops_the_greeting(firebase):
+    db.reference(f"/WelcomeV2/{GUILD}").set(modern())
+    panel, it = await opened()
+    screen = await designing(panel, it)
+    screen.editor.message_content = screen.editor.embed_data["title"] = ""
+    await use(screen, control(screen, "Save"), tap())
+    assert saved()["channel_id"] == CHANNEL and saved()["message_content"] == ""
+    assert texts(panel)[3] == (
+        "**Message**\nNot written yet. New members get nothing until it has text or"
+        " an embed."
+    )
+    assert await greet(client(), member()) == UNSET
+
+
+@pytest.fixture
+def asked(monkeypatch):
+    """Answers the confirm question with a press, or with None when `answer.press` is cleared."""
+    answer = SimpleNamespace(press=tap())
+    answer.confirm = AsyncMock(side_effect=lambda *_: answer.press)
+    monkeypatch.setattr(panels, "confirm", answer.confirm)
+    return answer
+
+
+async def test_turn_off_asks_first_and_removes_only_this_server(firebase, asked, fresh):
+    old_records()
+    with_background(fresh)
+    db.reference(f"/WelcomeV2/{GUILD}").set(modern())
+    db.reference("/WelcomeV2/99").set(modern())
+    panel, _ = await opened()
+    asked.press, it = None, tap()
+    await use(panel, control(panel, "Turn Off"), it)
+    asked.confirm.assert_awaited_once_with(it, OFF_QUESTION, "Turn Off")
+    assert saved() == modern()
+    asked.press = tap()
+    await use(panel, control(panel, "Turn Off"), tap())
+    asked.press.edit_original_response.assert_awaited_once_with(
+        content=f"{YES} Welcome Messages turned off.", view=None
+    )
+    assert saved() is None
+    assert db.reference("/WelcomeV2/99").get()
+    left = list(db.reference("/Welcome").get().values())
+    assert [record["Server ID"] for record in left] == [99]
+    assert not db.reference("/Welcome Content").get()
+    assert os.path.exists(f"{fresh}/{GUILD}.png")
+    assert texts(panel) == [HEAD, "**Status**\nTurned off"]
+    assert await greet(client(), member()) == OFF
+
+
+async def test_turn_off_removes_duplicate_old_records(firebase, asked):
+    for path in ("/Welcome", "/Welcome Content"):
+        for key in ("a", "b"):
+            db.reference(f"{path}/{key}").set({"Server ID": GUILD})
+        db.reference(f"{path}/c").set({"Server ID": 99})
+    panel, _ = await opened()
+    await use(panel, control(panel, "Turn Off"), tap())
+    assert list(db.reference("/Welcome").get()) == ["c"]
+    assert list(db.reference("/Welcome Content").get()) == ["c"]
+
+
+async def test_turn_off_alongside_a_save_leaves_no_orphan(firebase):
+    made = WelcomeEditor(GUILD)
+    made.channel_id = CHANNEL
+    await asyncio.gather(made.save(), module.forget(GUILD))
+    assert not db.reference("/Welcome").get()
+    assert not db.reference("/Welcome Content").get()
+    assert saved() is None
+
+
+async def test_turn_off_before_anything_was_saved_goes_back_to_off(firebase, asked):
+    panel, _ = await opened()
+    await use(panel, control(panel, "Turn On"), tap())
+    await use(panel, control(panel, "Turn Off"), tap())
+    assert texts(panel) == [HEAD, "**Status**\nTurned off"]
+    assert db.reference("/").get() is None
+
+
+async def test_the_panel_fits_one_message_with_the_longest_values(firebase):
+    db.reference(f"/WelcomeV2/{GUILD}").set(
+        modern() | {"message_content": "*" * 2000, "welcome_image_enabled": True}
+    )
+    panel, _ = await opened()
+    assert len(texts(panel)[3]) < 300
