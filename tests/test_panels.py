@@ -777,6 +777,11 @@ def test_a_cut_value_never_ends_inside_a_mention_emoji_or_timestamp():
     assert len(shown) <= 300 and shown.endswith(">…") and shown.count("<") == 12
     assert panels.cut("x" * 290 + "<:yes:1036811164891480194>") == "x" * 290 + "…"
     assert panels.cut("a > b " * 60) == ("a > b " * 60)[:299].rstrip() + "…"
+    assert (
+        panels.cut("x" * 41, 40) == "x" * 39 + "…"
+        and panels.cut("x" * 40, 40) == "x" * 40
+    )
+    assert panels.cut("x" * 30 + "<@&123456789>", 40) == "x" * 30 + "…"
     assert panels.cut("x" * 300) == "x" * 300
 
 

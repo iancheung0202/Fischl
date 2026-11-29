@@ -12,7 +12,7 @@ from discord.ext import commands
 from commands.Vanity import vanityStore as store
 from commands.Vanity.vanityEvent import HELD, log_embed, script
 from shared.Utility import designer, panels, pickers
-from utils.replies import NO, WENT_WRONG, YES, failed, log, say
+from utils.replies import NO, WENT_WRONG, YES, failed, listed, log, say
 
 LINK_PATTERN = re.compile(r"^[\w.-]+\.[a-zA-Z]{2,}/.+$")
 # What I need in the log channel and the thank-you channel; both get embeds.
@@ -75,14 +75,6 @@ def slug_of(link):
     """Gives the part of a link the listener looks for in a status, or None when it has none."""
     parts = (link or "").split(".")
     return (parts[1] if len(parts) > 1 else None) or None
-
-
-def listed(names):
-    """Gives names as "the role", "the role and the log channel" and so on."""
-    names = list(names)
-    if len(names) < 2:
-        return "".join(names)
-    return f"{', '.join(names[:-1])} and {names[-1]}"
 
 
 async def announce(guild, log_channel):

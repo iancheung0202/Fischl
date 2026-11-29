@@ -3,6 +3,7 @@
 import asyncio
 import copy
 import datetime
+import re
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -10,7 +11,7 @@ import discord
 import pytest
 from discord.ui import Button, Select
 
-from commands.Partnership import partnershipSystem
+from commands.Partnership import partnerPanel
 from commands.Tag import tagEvent
 from commands.Tag import tagStore as tag_store
 from commands.Vanity import vanityStore as vanity_store
@@ -256,29 +257,33 @@ SECTIONS = [
 ]
 
 
+# The hex codes a posted partner panel shows as a color.
+PANEL_HEX = re.compile(r"(#*|0[xX])[0-9a-fA-F]{1,6}")
+
+
 @pytest.mark.parametrize("section", SECTIONS)
 def test_a_partner_panel_section_is_loaded_and_written_back_without_a_change(section):
     message = PARTNER_PANEL.load(section)
     assert PARTNER_PANEL.dump(message, section) == section
     written = PARTNER_PANEL.dump(message)
     assert PARTNER_PANEL.load(written) == message
-    assert all(written.values()) and partnershipSystem.is_color(written["color"])
-    sent = partnershipSystem.edge(section, 0, "Hint", "Header")
-    again = partnershipSystem.edge(written, 0, "Hint", "Header")
+    assert all(written.values()) and PANEL_HEX.fullmatch(written["color"])
+    sent = partnerPanel.edge(section, 0, "Hint", "Header")
+    again = partnerPanel.edge(written, 0, "Hint", "Header")
     assert look(again) == look(sent)
     if sent.title != "Hint":
         assert look(preview(message)) == look(sent)
-    assert message["embed_data"]["color"] == partnershipSystem.color(
-        section.get("color", partnershipSystem.BLURPLE)
+    assert message["embed_data"]["color"] == partnerPanel.color(
+        section.get("color", partnerPanel.BLURPLE)
     )
 
 
 def test_a_partner_color_the_panel_cannot_read_falls_back_to_blurple():
     for text in ("", "red", "#1234567", "#12 34", None):
-        assert not partnershipSystem.is_color(text or "")
+        assert not PANEL_HEX.fullmatch(text or "")
         assert designer.partner_color(text) == BLURPLE
     for text in ("#5865F2", "abc", "0XFF", "###1"):
-        assert designer.partner_color(text) == partnershipSystem.color(text)
+        assert designer.partner_color(text) == partnerPanel.color(text)
 
 
 @pytest.mark.parametrize(
@@ -314,9 +319,9 @@ def test_a_stored_color_the_live_tag_code_fails_on_posts_again_once_saved():
 
 def test_a_stored_partner_color_the_panel_fails_on_posts_again_once_saved():
     section = {"title": "T", "color": "#1234567"}
-    assert partnershipSystem.color(section["color"]) > 0xFFFFFF
+    assert partnerPanel.color(section["color"]) > 0xFFFFFF
     saved = PARTNER_PANEL.dump(PARTNER_PANEL.load(section), section)
-    assert partnershipSystem.color(saved["color"]) == BLURPLE
+    assert partnerPanel.color(saved["color"]) == BLURPLE
 
 
 @pytest.mark.parametrize(

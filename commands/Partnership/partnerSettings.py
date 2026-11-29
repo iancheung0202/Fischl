@@ -1,6 +1,7 @@
 """The /partner settings panel, and the panels it opens for groups, partners, the posted panel and the blacklist."""
 
 import asyncio
+import contextlib
 import datetime
 import functools
 import re
@@ -12,7 +13,9 @@ from commands.Partnership.partnerPanel import (
     _log_action,
     _update_panel,
     delete_panel,
+    groups_of,
     invite_code,
+    invite_url,
     lookup,
     panel_messages,
     plural,
@@ -20,11 +23,10 @@ from commands.Partnership.partnerPanel import (
     ref,
     send_panel,
     trouble,
-    updated,
 )
 from shared.Utility import designer, panels, pickers, times
 from utils.commands import SlashCommand
-from utils.replies import NO, WENT_WRONG, YES, log, say
+from utils.replies import NO, WENT_WRONG, YES, listed, log, say
 
 # What I need where requests open as private threads, where the panel is kept and where actions are logged.
 REQUESTS = (
@@ -84,21 +86,12 @@ def select_again(what):
 
 def cut(text, limit=SHOWN):
     """Gives a stored name on one line, short enough to show."""
-    text = " ".join(f"{text}".split())
-    return text if len(text) <= limit else f"{text[: limit - 1]}…"
+    return panels.cut(" ".join(f"{text}".split()), limit)
 
 
 def plain(text, limit=SHOWN):
     """Gives a stored name cut short, with its markdown shown as typed."""
     return discord.utils.escape_markdown(cut(text, limit))
-
-
-def listed(names):
-    """Gives names as "the role", "the role and the log channel" and so on."""
-    names = list(names)
-    if len(names) < 2:
-        return "".join(names)
-    return f"{', '.join(names[:-1])} and {names[-1]}"
 
 
 def typed_over(typed, kept, limit):
@@ -120,13 +113,6 @@ def where(guild, posted):
     if guild.get_channel(channel) is None:
         return "Its channel no longer exists."
     return f"In <#{channel}>, {plural(len(sent), 'message')}."
-
-
-def invite_url(invite):
-    """Gives the link a stored invite stands for; all digits is a bot's application ID."""
-    if f"{invite}".isdigit():
-        return f"https://discord.com/oauth2/authorize?client_id={invite}"
-    return f"https://discord.gg/{invite}"
 
 
 def log_note():
@@ -235,7 +221,7 @@ class GroupsPanel(SubPanel):
 
     async def load(self):
         """Reads the server's groups and partners."""
-        self.groups = await read("categories", self.guild.id) or {}
+        self.groups = await groups_of(self.guild.id)
         self.partners = await read("partners", self.guild.id) or {}
         if self.opened not in self.groups:
             self.opened = None
@@ -349,7 +335,7 @@ class GroupsPanel(SubPanel):
         name, title = name.strip(), title.strip()
         if not NAME.fullmatch(name):
             return await say(interaction, BAD_NAME)
-        groups = await read("categories", self.guild.id) or {}
+        groups = await groups_of(self.guild.id)
         if name.lower() in (known.lower() for known in groups):
             return await say(interaction, NAME_TAKEN)
         group = {
@@ -380,7 +366,7 @@ class GroupsPanel(SubPanel):
         if not NAME.fullmatch(new):
             return await say(interaction, BAD_NAME)
         groups = ref("categories", self.guild.id)
-        taken = (known.lower() for known in await asyncio.to_thread(groups.get) or {})
+        taken = (known.lower() for known in await groups_of(self.guild.id))
         if new.lower() != old.lower() and new.lower() in taken:
             return await say(interaction, NAME_TAKEN)
         partners = ref("partners", self.guild.id)
@@ -453,6 +439,7 @@ class GroupsPanel(SubPanel):
         name, group = await self.current(interaction)
         if not group:
             return
+        self.partners = await read("partners", self.guild.id) or {}
         press = await self.agreed(
             interaction,
             f"Delete the group `{cut(name)}` and its {plural(self.count(name), 'partner')}? This can't be undone.",
@@ -491,11 +478,13 @@ class PartnersPanel(SubPanel):
         # Which part of a long list of groups the menu offers.
         self.window = 0
         self.started = False
+        # What Find Partner was given; only partners with it in their name or invite are shown.
+        self.sought = ""
 
     async def load(self):
         """Reads the server's groups, partners and partner role."""
         guild_id = self.guild.id
-        self.groups = await read("categories", guild_id) or {}
+        self.groups = await groups_of(guild_id)
         self.partners = await read("partners", guild_id) or {}
         config = await read("config", guild_id) or {}
         self.role = self.guild.get_role(as_id(config.get("partner_role")) or 0)
@@ -560,33 +549,73 @@ class PartnersPanel(SubPanel):
         if not self.chosen:
             return []
         one = [
-            panels.box("Name", max_length=NAME_LIMIT),
-            panels.box("Invite Link, or a Bot's Application ID", max_length=200),
+            panels.box("Name"),
+            panels.box("Invite Link, or a Bot's Application ID"),
         ]
         many = [panels.box("Partners, One on Each Line", long=True)]
         return [
             panels.Setting(
                 "Add Partner",
                 "Takes a server's invite link that never expires, or a bot's application ID.",
-                self.form("Add Partner", "Add Partner", one, self.add_partner),
+                self.gated("Add Partner", "Add Partner", one, self.add_partner),
             ),
             panels.Setting(
                 "Add Many Partners",
                 "Takes a list with one partner on each line, written as"
                 " `[Server Name](invite link)`.",
-                self.form("Add Many", "Add Many Partners", many, self.add_many),
+                self.gated("Add Many", "Add Many Partners", many, self.add_many),
             ),
         ]
 
-    def entries(self):
-        """Gives one line for each partner shown, by name, with its Remove button."""
-        shown = [
-            (key, one)
-            for key, one in self.partners.items()
-            if not self.chosen or one.get("category") == self.chosen
+    def gated(self, label, title, boxes, handler):
+        """Gives a button that opens a form only for a member who may change partners."""
+        made = discord.ui.Button(label=label, style=discord.ButtonStyle.secondary)
+        made.callback = functools.partial(self.open_form, title, boxes, handler)
+        return made
+
+    async def open_form(self, title, boxes, handler, interaction):
+        """Opens a form, unless the member lacks Manage Messages."""
+        if await may_edit(interaction):
+            await self.show_form(title, boxes, handler, interaction)
+
+    def finding(self):
+        """Gives the line that narrows the partners shown to a name or an invite."""
+        typed = [
+            panels.box("Name or Invite", self.sought, required=False, max_length=100)
         ]
+        sought = cut(self.sought).replace("`", "'")
+        shown = (
+            f"Showing partners with `{sought}` in their name or invite."
+            if self.sought
+            else "Shows only the partners with a name or an invite you type."
+        )
+        return panels.Setting(
+            "Find Partner",
+            f"{shown}\n-# Send the form empty to show every partner again.",
+            self.form("Find Partner", "Find Partner", typed, self.find),
+        )
+
+    async def find(self, interaction, typed):
+        """Keeps what to look for and goes back to the first page."""
+        self.sought = typed.strip()
+        self.page = 0
+
+    def found(self, partner):
+        """Tells whether a partner is in the chosen group and has what Find Partner was given."""
+        if self.chosen and partner.get("category") != self.chosen:
+            return False
+        sought = self.sought.lower()
+        return any(
+            sought in f"{partner.get(key, '')}".lower() for key in ("name", "invite")
+        )
+
+    def entries(self):
+        """Gives the Find Partner line, then one line for each partner shown, by name, with its Remove button."""
+        if not self.partners:
+            return []
+        shown = [found for found in self.partners.items() if self.found(found[1])]
         shown.sort(key=lambda found: f"{found[1].get('name', '')}".lower())
-        return [self.entry(key, one) for key, one in shown]
+        return [self.finding()] + [self.entry(key, one) for key, one in shown]
 
     def entry(self, key, partner):
         """Gives one partner's line: its name, its link and its group."""
@@ -597,7 +626,7 @@ class PartnersPanel(SubPanel):
             else "In a group that no longer exists, so it is not on the panel"
         )
         return panels.Setting(
-            plain(partner.get("name", "")),
+            plain(partner.get("name") or "No name"),
             f"<{cut(invite_url(partner.get('invite', '')), 120)}>\n-# {place}",
             self.button("Remove Partner", functools.partial(self.remove_partner, key)),
         )
@@ -647,7 +676,7 @@ class PartnersPanel(SubPanel):
         """Gives the chosen group when the member may add to it and it still exists; says why not otherwise."""
         if not await may_edit(interaction):
             return None
-        groups = await read("categories", self.guild.id) or {}
+        groups = await groups_of(self.guild.id)
         if self.chosen not in groups:
             await say(interaction, GROUP_GONE)
             return None
@@ -700,6 +729,10 @@ class PartnersPanel(SubPanel):
         await record(
             interaction, "Bot Partner Added" if bot else "Partner Added", details
         )
+        await say(
+            interaction,
+            f"{YES} Added **{plain(name)}** to the group `{cut(group)}`.",
+        )
 
     async def add_many(self, interaction, content):
         """Adds every line written as [Server Name](invite link) to the chosen group, and names the lines it skipped."""
@@ -719,10 +752,8 @@ class PartnersPanel(SubPanel):
                 continue
             name = match.group(1).strip()
             code = invite_code(match.group(2).strip())
-            if not name or len(name) > NAME_LIMIT:
-                errors.append(
-                    f"Line {number} needs a name of 1 to {NAME_LIMIT} characters."
-                )
+            if not name:
+                errors.append(f"Line {number} needs a name.")
                 continue
             if not code:
                 errors.append(f"Line {number} has no invite link.")
@@ -735,14 +766,13 @@ class PartnersPanel(SubPanel):
                 log.exception("Partnership mass add could not save a partner")
                 errors.append(f"Line {number} couldn't be saved.")
         await repost(interaction)
+        done = f"{YES if added else NO} Added {plural(added, 'partner')} to the group `{cut(group)}`."
         if errors:
             skipped = "\n".join(errors[:5])
             if len(errors) > 5:
                 skipped += f"\nand {len(errors) - 5} more."
-            await say(
-                interaction,
-                f"{YES if added else NO} Added {plural(added, 'partner')}.\n\n**Skipped Lines**\n{skipped}",
-            )
+            done += f"\n\n**Skipped Lines**\n{skipped}"
+        await say(interaction, done)
         details = {"Group": group, "Added": added, "Skipped Lines": len(errors)}
         await record(interaction, "Partners Mass Added", details)
 
@@ -754,7 +784,7 @@ class PartnersPanel(SubPanel):
         partner = await asyncio.to_thread(stored.get)
         if not partner:
             return await say(interaction, PARTNER_GONE)
-        name = plain(partner.get("name", ""))
+        name = plain(partner.get("name") or "No name")
         press = await self.agreed(
             interaction, f"Remove **{name}** from your partners?", "Remove Partner"
         )
@@ -789,13 +819,18 @@ class PostedPanel(SubPanel):
         """Lists the posted panel, the update and the two embeds staff write."""
         if not self.config:
             return [panels.Setting("Panel", "Turn partnerships on to send a panel.")]
-        target = self.config.get("panel_channel")
+        target = as_id(self.config.get("panel_channel"))
+        place = (
+            f"**Send Panel** posts a new one in <#{target}>."
+            if target
+            else "**Send Panel** needs a panel channel. Select one in"
+            f" {SlashCommand('partner settings')} first."
+        )
         rows = [
             panels.Setting(
                 "Posted Panel",
-                f"{where(self.guild, self.posted)}\n-# **Send Panel** posts a new"
-                f" one in <#{target}>. A panel sent before it stays where it is"
-                " and no longer updates.",
+                f"{where(self.guild, self.posted)}\n-# {place} A panel sent before"
+                " it stays where it is and no longer updates.",
                 self.button("Send Panel", self.send),
             )
         ]
@@ -911,7 +946,7 @@ class BlacklistPanel(SubPanel):
 
     def settings(self):
         """Lists the way to add a server and every blacklisted server."""
-        typed = [panels.box("The Server's Invite Link", max_length=200)]
+        typed = [panels.box("The Server's Invite Link")]
         rows = [
             panels.Setting(
                 "Add Server",
@@ -953,15 +988,24 @@ class BlacklistPanel(SubPanel):
 
     async def remove_server(self, server_id, interaction):
         """Takes a server off the blacklist, once the member confirms."""
+        known = self.bot.get_guild(as_id(server_id) or 0)
+        server = (
+            f"**{plain(known.name)}**"
+            if known
+            else f"the server with the ID `{cut(server_id)}`"
+        )
         press = await self.agreed(
             interaction,
-            "Remove this server from the blacklist? It can send partnership requests again.",
+            f"Remove {server} from the blacklist? It can send partnership requests again.",
             "Remove Server",
         )
         if press is None:
             return
         await asyncio.to_thread(ref("Blacklist", self.guild.id).child(server_id).delete)
-        await finish(press, f"{YES} That server was removed from the blacklist.")
+        await finish(
+            press,
+            f"{YES} {server[0].upper()}{server[1:]} was removed from the blacklist.",
+        )
 
 
 class PartnerPanel(panels.Panel):
@@ -983,7 +1027,7 @@ class PartnerPanel(panels.Panel):
         """Reads the server's settings, groups, partners, posted panel and blacklist."""
         guild_id = self.guild.id
         self.config = await read("config", guild_id) or {}
-        self.groups = await read("categories", guild_id) or {}
+        self.groups = await groups_of(guild_id)
         self.partners = await read("partners", guild_id) or {}
         self.posted = await read("panels", guild_id)
         self.blacklist = await read("Blacklist", guild_id) or {}
@@ -1035,6 +1079,7 @@ class PartnerPanel(panels.Panel):
                 channel,
                 needs=needs,
                 clearable=not self.on,
+                types=pickers.TEXT if key == "request_channel" else pickers.POSTABLE,
             ),
         )
 
@@ -1130,14 +1175,36 @@ class PartnerPanel(panels.Panel):
         self.draft = {}
         await post(interaction, PLACES)
 
+    async def ask_off(self, interaction):
+        """Asks before turning off with what is stored now, then says how it went on the question's message."""
+        await self.load()
+        if not self.on:
+            return await say(interaction, TURNED_OFF)
+        press = await self.ask(interaction, self.off_warning(), "Turn Off")
+        if press is None:
+            return
+        await press.response.defer()
+        try:
+            done = await self.turn_off(press)
+        except Exception as error:
+            log.error("%s could not be turned off", self.title, exc_info=error)
+            done = self.apology
+        with contextlib.suppress(discord.HTTPException):
+            await finish(press, done)
+
     async def turn_off(self, interaction):
-        """Deletes the posted panel, the settings, the groups and the partners."""
+        """Deletes the posted panel, the settings, the groups and the partners, and gives what to say; nothing is deleted when partnerships are off by now."""
         guild_id = self.guild.id
-        deleted = f"The panel, the settings, {plural(len(self.groups), 'group')} and {plural(len(self.partners), 'partner')}"
+        if not await read("config", guild_id):
+            return TURNED_OFF
+        groups = len(await groups_of(guild_id))
+        partners = len(await read("partners", guild_id) or {})
+        deleted = f"The panel, the settings, {plural(groups, 'group')} and {plural(partners, 'partner')}"
         await record(interaction, "Partnership System Turned Off", {"Deleted": deleted})
         await delete_panel(guild_id, interaction.client)
         for name in ("config", "panels", "categories", "partners"):
             await asyncio.to_thread(ref(name, guild_id).delete)
+        return f"{YES} {self.title} turned off."
 
     async def put(self, interaction, key, value) -> bool:
         """Keeps a value: saved at once with partnerships on, else held for Turn On; tells whether the saved settings changed."""
@@ -1157,8 +1224,25 @@ class PartnerPanel(panels.Panel):
 
     async def choose(self, key, interaction, picked):
         """Keeps a selected channel or role, and posts in a channel that was newly chosen."""
+        if key == "panel_channel" and picked:
+            return await self.move_panel(interaction, picked)
         if await self.put(interaction, key, picked and picked.id) and key in PLACES:
             await post(interaction, [key])
+
+    async def move_panel(self, interaction, channel):
+        """Posts the panel in a newly chosen channel before saving the channel, so an update that starts on the change finds the new panel."""
+        config = await read("config", self.guild.id)
+        if not config or config.get("panel_channel") == channel.id:
+            return await self.put(interaction, "panel_channel", channel.id)
+        try:
+            await send_panel(self.guild.id, channel)
+        except Exception:
+            log.exception(
+                "Partnership settings could not post in server %s", self.guild.id
+            )
+            await say(interaction, COULD_NOT_POST.format(channel.mention))
+        changed = {"panel_channel": channel.id}
+        await asyncio.to_thread(ref("config", self.guild.id).update, changed)
 
     async def set_cooldown(self, interaction, typed):
         """Saves the wait between requests, or says why what was typed cannot be used; nothing typed is no wait."""

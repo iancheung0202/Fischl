@@ -8,18 +8,12 @@ from discord.ext import commands
 from firebase_admin import db
 
 from commands.Partnership import partnerSettings
-from commands.Partnership.partnerPanel import (  # noqa: F401
-    BLURPLE,
-    PartnerRequestButton,
+from commands.Partnership.partnerPanel import (  # noqa: F401 (utils/persistent.py imports the view from here)
     PartnerRequestButtonView,
-    PartnershipRequestModal,
     _log_action,
     _update_panel,
-    color,
-    edge,
-    is_color,
     lookup,
-    ref,
+    read,
     request_channel,
     thread_embed,
     thread_for,
@@ -98,7 +92,7 @@ class PartnershipFirebaseListener:
 
     async def _execute_panel_update(self, guild_id):
         try:
-            if not ref("panels", guild_id).get():
+            if not await read("panels", guild_id):
                 return
             result = await _update_panel(guild_id, self.bot)
             if updated(result):
@@ -216,7 +210,7 @@ class Partner(commands.GroupCog, name="partner"):
     @STAFF
     async def partner_create(self, interaction: discord.Interaction, invite_link: str):
         await interaction.response.defer(ephemeral=True)
-        config = ref("config", interaction.guild.id).get()
+        config = await read("config", interaction.guild.id)
         channel = await request_channel(interaction, config)
         if not channel:
             return

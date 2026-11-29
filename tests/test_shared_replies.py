@@ -214,3 +214,11 @@ def test_tickets_load_without_fischls_folders_under_another_package_name():
         text=True,
     )
     assert ran.returncode == 0, ran.stderr
+
+
+def test_listed_joins_names_as_a_sentence_would():
+    assert fischl.listed is replies.listed
+    assert replies.listed([]) == ""
+    assert replies.listed(["the role"]) == "the role"
+    assert replies.listed(iter(["the role", "the log"])) == "the role and the log"
+    assert replies.listed(["a", "b", "c"]) == "a, b and c"

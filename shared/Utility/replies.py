@@ -30,6 +30,14 @@ def permissions(names) -> str:
     return ", ".join(name.title() for name in shown)
 
 
+def listed(names) -> str:
+    """Gives names as "the role", "the role and the log channel" and so on."""
+    names = list(names)
+    if len(names) < 2:
+        return "".join(names)
+    return f"{', '.join(names[:-1])} and {names[-1]}"
+
+
 def refusal(error: Exception, apology: str = WENT_WRONG) -> str:
     """Gives the sentence a member reads when a command check turned them away, or the apology."""
     checks = discord.app_commands

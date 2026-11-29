@@ -2,7 +2,6 @@
 
 import asyncio
 import datetime
-import re
 from typing import List
 
 import aiohttp
@@ -16,7 +15,7 @@ from utils.replies import NO, YES, log, say, soon
 BLURPLE = "#5865F2"
 NO_ICON = "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcTEkPA5_-j6SudIbSZh-ExIs1eSeuCYIIRthjHfg0P2dbwUH2E&s"
 # The most embeds Discord takes in one message.
-EMBEDS_PER_MESSAGE = 10
+EMBEDS_PER_MESSAGE, FIELDS_PER_EMBED, FIELD_LIMIT, EMBED_LIMIT = 10, 25, 1024, 6000
 BAD_INVITE = f"{NO} That invite link isn't valid. Check it and try again."
 INVITE_UNCHECKED = (
     f"{NO} I couldn't check that invite link. Please try again in a moment."
@@ -33,14 +32,21 @@ async def read(name, guild_id):
     return await asyncio.to_thread(ref(name, guild_id).get)
 
 
+def keyed(found):
+    """Gives stored groups by name; Firebase hands groups named 0, 1, 2 back as a list."""
+    if isinstance(found, list):
+        return {f"{number}": one for number, one in enumerate(found) if one is not None}
+    return found or {}
+
+
+async def groups_of(guild_id):
+    """Reads a server's groups by name."""
+    return keyed(await read("categories", guild_id))
+
+
 def color(text):
     """Turns a hex code like #5865F2 into a number."""
     return int(text.lstrip("#"), 16)
-
-
-def is_color(text):
-    """Says whether the text is a hex code the panel can use as a color."""
-    return bool(re.fullmatch(r"(#*|0[xX])[0-9a-fA-F]{1,6}", text))
 
 
 def not_set_up():
@@ -83,55 +89,98 @@ def edge(section, colour, title, name):
     return embed
 
 
+def invite_url(invite):
+    """Gives the link a stored invite stands for; all digits is a bot's application ID."""
+    if f"{invite}".isdigit():
+        return f"https://discord.com/oauth2/authorize?client_id={invite}"
+    return f"https://discord.gg/{invite}"
+
+
 def link(partner, group):
-    """Gives a partner's line on the panel; an all-digit invite is a bot's ID."""
-    url = (
-        f"https://discord.com/oauth2/authorize?client_id={partner['invite']}"
-        if partner["invite"].isdigit()
-        else f"https://discord.gg/{partner['invite']}"
+    """Gives a partner's line on the panel, with the name cut when the line would not fit a field."""
+    url = invite_url(partner["invite"])
+    name, prefix, suffix = (
+        partner["name"],
+        group.get("prefix", ""),
+        group.get("suffix", ""),
     )
-    return f"{group.get('prefix', '')} [{partner['name']}]({url}) {group.get('suffix', '')}"
+    spare = FIELD_LIMIT - 1 - len(f"{prefix} []({url}) {suffix}")
+    if len(name) > spare > 0:
+        name = f"{name[: spare - 1]}…"
+    return f"{prefix} [{name}]({url}) {suffix}"
+
+
+def letter(partner):
+    """Gives the capital first character a partner is filed under."""
+    return partner["name"][0].upper()[:1]
+
+
+def shelf(first):
+    """Gives the field label for a first character: itself from A to Z, # before and Z after."""
+    return "#" if first < "A" else min(first, "Z")
 
 
 def letter_fields(partners, group):
-    """Splits a group's sorted partners into fields named by their first letters."""
-    fields = []
-    first, start = "A", 0
-    while first <= "Z" and start < len(partners):
-        while start < len(partners) and partners[start]["name"][0].upper() < first:
-            start += 1
-        if start == len(partners):
-            break
-
-        lines, length, end = [], 0, start
-        for index in range(start, len(partners)):
-            line = link(partners[index], group)
-            if length + len(line) + 1 > 1024:
-                break
-            lines.append(line)
-            length += len(line) + 1
-            end = index + 1
-        if not lines:
-            # A line too long for a field is left out; at "Z" no later letter would skip it.
-            start += first == "Z"
-            first = chr(ord(first) + 1) if first != "Z" else "Z"
+    """Splits a group's sorted partners into fields named by their first letters, each partner once."""
+    fields, length = [], FIELD_LIMIT
+    for partner in partners:
+        line = link(partner, group)
+        if len(line) + 1 > FIELD_LIMIT:
             continue
+        if length + len(line) + 1 > FIELD_LIMIT:
+            fields.append([])
+            length = 0
+        fields[-1].append((letter(partner), line))
+        length += len(line) + 1
 
-        last = partners[end - 1]["name"][0].upper()
-        fields.append([first, last, "\n".join(lines)])
-        first = chr(ord(last) + 1) if last != "Z" else "Z"
-        start = end
+    named, before = [], None
+    for field in fields:
+        named.append(
+            [
+                starts(before, field[0][0]),
+                shelf(field[-1][0]),
+                "\n".join(line for _, line in field),
+            ]
+        )
+        before = field[-1][0]
+    if named:
+        named[-1][1] = "Z"
+    return [(f"{first} - {last}", value) for first, last, value in named]
 
-    if fields:
-        fields[-1][1] = "Z"
-    return [(f"{first} - {last}", value) for first, last, value in fields]
+
+def starts(before, first):
+    """Gives a field's opening label from the character the field before ended on."""
+    if before is None:
+        return "#" if first < "A" else "A"
+    if "A" <= before < "Z" and first > before:
+        return chr(ord(before) + 1)
+    return shelf(first)
+
+
+def group_embeds(name, group, fields):
+    """Gives a group's embeds, each within 25 fields and Discord's 6,000 characters."""
+    embeds, size = [], 0
+    for field, value in fields:
+        full = embeds and len(embeds[-1].fields) == FIELDS_PER_EMBED
+        if not embeds or full or size + len(field) + len(value) > EMBED_LIMIT:
+            embed = discord.Embed(
+                title=group.get("title", name),
+                color=color(group.get("color", BLURPLE)),
+            )
+            if group.get("thumbnail"):
+                embed.set_thumbnail(url=group["thumbnail"])
+            embeds.append(embed)
+            size = _calculate_embed_size(embed)
+        embeds[-1].add_field(name=field, value=value, inline=False)
+        size += len(field) + len(value)
+    return embeds
 
 
 async def _build_panel_embeds(guild_id: int) -> List[discord.Embed]:
     """Builds the panel: the header, each group's partners by letter, and the footer."""
-    config = ref("config", guild_id).get()
-    partners = ref("partners", guild_id).get() or {}
-    groups = ref("categories", guild_id).get() or {}
+    config = await read("config", guild_id)
+    partners = await read("partners", guild_id) or {}
+    groups = await groups_of(guild_id)
     sections = config.get("embed", {})
     header = sections.get("header", {})
     footer = sections.get("footer", {})
@@ -140,20 +189,14 @@ async def _build_panel_embeds(guild_id: int) -> List[discord.Embed]:
     embeds = [edge(header, fallback, "Server Partner List", "Header")]
     for name, group in groups.items():
         members = sorted(
-            (p for p in partners.values() if p.get("category") == name),
+            (
+                p
+                for p in partners.values()
+                if p.get("category") == name and p.get("name") and "invite" in p
+            ),
             key=lambda partner: partner["name"].lower(),
         )
-        fields = letter_fields(members, group)
-        for index in range(0, len(fields), 25):
-            embed = discord.Embed(
-                title=group.get("title", name),
-                color=color(group.get("color", BLURPLE)),
-            )
-            if group.get("thumbnail"):
-                embed.set_thumbnail(url=group["thumbnail"])
-            for field, value in fields[index : index + 25]:
-                embed.add_field(name=field, value=value, inline=False)
-            embeds.append(embed)
+        embeds += group_embeds(name, group, letter_fields(members, group))
 
     last = edge(footer, fallback, "Instructions", "Footer")
     last.set_footer(text="⚡ Panel automatically updated • Powered by Fischl")
@@ -171,7 +214,7 @@ def _calculate_embed_size(embed: discord.Embed) -> int:
 
 
 def _group_embeds_by_message_limit(
-    embeds: List[discord.Embed], limit: int = 6000
+    embeds: List[discord.Embed], limit: int = EMBED_LIMIT
 ) -> List[List[discord.Embed]]:
     """Splits embeds into messages that each stay under Discord's size limit and its 10 embeds."""
     groups, size = [[]], 0
@@ -211,14 +254,15 @@ async def send_panel(guild_id: int, channel):
             embeds=group, view=request_view(index == len(groups) - 1)
         )
         sent.append(message.id)
-    ref("panels", guild_id).set({"message_ids": sent, "channel_id": channel.id})
+    saved = {"message_ids": sent, "channel_id": channel.id}
+    await asyncio.to_thread(ref("panels", guild_id).set, saved)
     return sent, len(embeds)
 
 
 async def _update_panel(guild_id: int, bot):
     """Rewrites a server's panel in place and gives the line to tell staff, or None."""
-    config = ref("config", guild_id).get()
-    panel = ref("panels", guild_id).get()
+    config = await read("config", guild_id)
+    panel = await read("panels", guild_id)
     if not config or not panel:
         return None
 
@@ -250,9 +294,10 @@ async def _update_panel(guild_id: int, bot):
             except (discord.NotFound, discord.Forbidden):
                 pass
 
-        ref("panels", guild_id).set(
-            {"message_ids": new, "channel_id": panel["channel_id"]}
-        )
+        # A panel sent while this one was being updated is the one to keep.
+        if await read("panels", guild_id) == panel:
+            saved = {"message_ids": new, "channel_id": panel["channel_id"]}
+            await asyncio.to_thread(ref("panels", guild_id).set, saved)
         return f"{YES} Panel updated ({plural(len(groups), 'message')})."
     except Exception:
         log.exception("Partnership panel update failed in server %s", guild_id)
@@ -261,7 +306,7 @@ async def _update_panel(guild_id: int, bot):
 
 async def delete_panel(guild_id: int, bot):
     """Deletes the posted panel's messages where it still can."""
-    panel = ref("panels", guild_id).get()
+    panel = await read("panels", guild_id)
     if not panel:
         return
     try:
@@ -279,7 +324,7 @@ async def _log_action(
     client, guild_id: int, user: discord.User, action: str, details: dict, button=None
 ):
     """Posts what a member did in the server's partnership log channel."""
-    channel_id = (ref("config", guild_id).get() or {}).get("log_channel")
+    channel_id = (await read("config", guild_id) or {}).get("log_channel")
     channel = client.get_channel(channel_id) if channel_id else None
     if not channel:
         return
@@ -291,7 +336,7 @@ async def _log_action(
     )
     embed.set_author(name=str(user), icon_url=user.display_avatar.url)
     for key, value in details.items():
-        embed.add_field(name=key, value=str(value), inline=False)
+        embed.add_field(name=key, value=str(value)[:FIELD_LIMIT], inline=False)
 
     view = None
     if button:
@@ -400,8 +445,9 @@ class PartnershipRequestModal(Modal, title="Partnership Request"):
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
         cooldown = ref("Cooldown", interaction.guild.id).child(str(interaction.user.id))
-        waited = datetime.datetime.now().timestamp() - (cooldown.get() or 0)
-        config = ref("config", interaction.guild.id).get()
+        last = await asyncio.to_thread(cooldown.get)
+        waited = datetime.datetime.now().timestamp() - (last or 0)
+        config = await read("config", interaction.guild.id)
         channel = await request_channel(interaction, config)
         if not channel:
             return
@@ -432,7 +478,8 @@ class PartnershipRequestModal(Modal, title="Partnership Request"):
             else NO_ICON
         )
 
-        if ref("Blacklist", interaction.guild.id).child(guild["id"]).get():
+        listed = ref("Blacklist", interaction.guild.id).child(guild["id"])
+        if await asyncio.to_thread(listed.get):
             await interaction.followup.send(
                 f"{NO} That server is blacklisted from partnerships here. If you think this is a mistake, ask the staff of this server.",
                 ephemeral=True,
@@ -480,7 +527,7 @@ class PartnershipRequestModal(Modal, title="Partnership Request"):
         await interaction.followup.send(
             f"{YES} Your request is open in {thread.mention}.", ephemeral=True
         )
-        cooldown.set(datetime.datetime.now().timestamp())
+        await asyncio.to_thread(cooldown.set, datetime.datetime.now().timestamp())
 
 
 class PartnerRequestButtonView(discord.ui.View):
