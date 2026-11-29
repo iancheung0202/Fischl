@@ -1180,3 +1180,13 @@ async def test_buttons_that_show_a_state_carry_its_emote(store):
         "Sold Out": OUT,
         "Owned": YES,
     }
+
+
+async def test_the_controls_of_an_older_drawing_of_the_shop_stay_answered(store):
+    store.add("Sword", "A sharp title", 1500, stock=3)
+    view, _ = await opened(store)
+    old = [one for one in view.walk_children() if isinstance(one, (Button, Select))]
+    view.draw()
+    assert old and not set(old) & set(view.walk_children())
+    assert all(one.view is view for one in old)
+    assert view._get_snapshot_diff() is None and view._get_snapshot_diff() is None

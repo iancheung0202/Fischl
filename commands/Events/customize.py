@@ -1,4 +1,4 @@
-"""Profile card looks: /customize opens one private panel with a live card preview, and nothing is stored until Save."""
+"""How a member's cards look: the Customize page under Settings of the balance command shows the changes on a card as they are made, and nothing is stored until Save; a background is uploaded through a form on that page."""
 
 import asyncio
 import contextlib
@@ -10,20 +10,13 @@ import re
 import time
 
 import discord
-from discord import app_commands
 from discord.ext import commands
-from discord.ui import (
-    ActionRow,
-    Container,
-    MediaGallery,
-    Select,
-    Separator,
-    TextDisplay,
-)
+from discord.ui import ActionRow, Select, Separator, TextDisplay
 
-from commands.Events.cardBase import DRAW_LOCK
+from commands.Events.cardBase import DRAW_LOCK, accent_of, resolve_font_path
 from commands.Events.config import (
     ANIMATED_INVENTORY_BG_PATH,
+    CUSTOMIZE,
     DEFAULT_BG_PATH,
     FONT_PRESETS,
     FRAMES_DIRECTORY,
@@ -37,16 +30,14 @@ from commands.Events.helperFunctions import (
     unpin_all_items,
     upsert_cosmetics,
 )
-from commands.Events.moraCards import profile_card
+from commands.Events.mora import ICONS
+from commands.Events.moraCards import moves
 from commands.Events.quests import update_quest
 from commands.Events.trackData import is_elite_active
 from shared.Utility import panels
-from utils.commands import SlashCommand
 from utils.replies import CANCELLED, NO, WENT_WRONG, YES, say
 
 CARD_SIZE = (720, 256)
-# The numbers a preview card shows in place of the member's own.
-SAMPLE = ("69,420", "69", "6,767", "67") * 2
 # The choices one menu holds, and how many a page shows next to More Choices.
 OPTIONS, MENU = 25, 24
 MORE = "more"
@@ -62,23 +53,23 @@ COLUMNS = {
 }
 # How old a waiting upload is, in seconds, before no open panel can still hold it.
 STALE = 3600
-OPEN = SlashCommand("customize")
+UPLOAD_LABEL = "Upload Background"
+ATTACH = f"Press **{UPLOAD_LABEL}** and attach it again."
 PLACEHOLDERS = "*The numbers on the card are placeholders.*"
+# The emoji on the choices of each part's menu, by its name in the balance command's emojis.
+MENU_ICONS = {"frame": "look", "font": "another", "title": "milestones", "pin": "items"}
 NOT_OWNED = "Not owned, preview only"
 UNOWNED = "*You don't own this frame, so it won't be saved.*"
-UPLOAD = f"*To change it, run {OPEN} and attach a picture as `background`.*"
-UPLOAD_GIF = f"*To change it, run {OPEN} and attach a picture as `background` or a GIF as `animated_background`.*"
+PICTURE = ("Picture", "A PNG or JPG. Pages show its middle as a 720x96 strip", False)
+GIF = ("Animated GIF", "Elite Track: a GIF in place of the picture", False)
+NO_FILE = f"{NO} No file was attached. Attach a picture and send the form again."
 ANIMATED_LOST = "Default, your animated one is missing"
 FONTS_LOCKED = "🔒 More fonts: Elite Track"
 TITLES_LOCKED = "🔒 Custom titles: Elite Track"
 ACCENT_LOCKED = "🔒 Elite Track"
 ACCENT_PAUSED = "*It shows while your Elite Track is active.*"
 PIN_NOTE = "*It shows next to your name when you win a minigame.*"
-CLOSED = f"{NO} This panel has closed. Run {OPEN} to open it again."
-MOVED = f"This panel closed because you opened a new one with {OPEN}. Your changes moved there."
-REPLACED = (
-    f"This panel closed because you opened a new one with {OPEN}. Nothing was saved."
-)
+CLOSED = f"{NO} This page has closed. Open {CUSTOMIZE} again."
 NOTHING = f"{NO} There is nothing to save yet. Change a part first."
 BOTH = f"{NO} You can't set a static and an animated background at the same time. Choose one."
 GIF_REFUSED = f"{NO} You haven't unlocked a **custom animated GIF background** on the Elite Track yet."
@@ -99,8 +90,8 @@ EMPTY_TITLE = f"{NO} A custom title can't be empty."
 TITLE_GONE = f"{NO} You no longer own that title. Pick one from the list."
 FRAME_GONE = f"{NO} The **{{}}** profile frame isn't available right now."
 NOT_OWNED_ITEM = f"{NO} **{{}}** isn't in your inventory. Pick an item from the list."
-UPLOAD_LOST = f"{NO} I couldn't find your upload. Run {OPEN} and attach it again."
-NOT_SAVED = f"{NO} I couldn't save your background. Run {OPEN} and attach it again."
+UPLOAD_LOST = f"{NO} I couldn't find your upload. {ATTACH}"
+NOT_SAVED = f"{NO} I couldn't save your background. {ATTACH}"
 
 
 def resolve_animated_background_path(animated_background: str | None) -> str | None:
@@ -242,15 +233,15 @@ def read_hex(typed: str) -> str:
 
 
 class CustomizePanel(panels.Panel):
-    """The /customize panel: the card as it would look, one control per part, Save and Cancel."""
+    """The changes to a member's look waiting on the Customize page: what the card is drawn with, one control per part, Save and Cancel. It is never sent itself; `host` is the pages it sits in."""
 
-    title = "Customize Your Profile"
-    intro = "Change a part below and the preview follows. Nothing is saved until you press **Save**."
+    intro = "Change a part below and the card follows. Nothing is saved until you press **Save**."
     apology = WENT_WRONG
     status = False
 
-    def __init__(self, interaction: discord.Interaction, open_panels: dict):
+    def __init__(self, interaction: discord.Interaction, open_panels: dict, host):
         super().__init__(interaction)
+        self.host = host
         self.member = interaction.user
         self.channel_id = interaction.channel_id
         self.client = interaction.client
@@ -260,14 +251,9 @@ class CustomizePanel(panels.Panel):
         self.draft = {}
         # The page each long menu is on, by part.
         self.menu_pages = {}
-        # The look the attached card was drawn with, and that card's file name.
-        self.drawn = None
-        self.card_name = None
-        # What the panel says once it has ended, and whether the card stays under it.
+        # What to tell the member once a press ended the changes, and whether they were stored.
         self.ending = None
-        self.keep_card = False
-        # Set once the panel timed out: it stays as it was, with every control turned off.
-        self.timed_out = False
+        self.stored_now = False
         # The columns of an upload already moved into place whose save failed, stored by the next Save.
         self.owed = {}
         # Set once this panel has closed the one before it, so that a newer panel closes them in order.
@@ -353,16 +339,24 @@ class CustomizePanel(panels.Panel):
             return resolve_animated_background_path(animated) or DEFAULT_BG_PATH
         return self.static if self.has_static else DEFAULT_BG_PATH
 
-    def look(self) -> dict:
-        """Gives what the card is drawn with: the changes waiting over what is saved."""
-        font = self.draft.get("font")
+    async def look(self) -> dict:
+        """Gives what the card is drawn with: the saved look, or the changes waiting over it."""
+        if not self.draft:
+            return self.host.look
+        font = self.draft.get("font") or (
+            self.cosmetics.get("selected_font") if self.elite else None
+        )
+        accent = self.now("accent") if self.elite else None
+        background, frame = self.background(), self.now("frame")
         return {
-            "bg": self.background(),
-            "profile_frame": self.now("frame"),
-            "accent_color_hex": self.now("accent") if self.elite else None,
-            "font_name": font
-            or (self.cosmetics.get("selected_font") if self.elite else None),
+            **self.host.look,
+            "bg": background,
+            "frame": frame,
+            "accent": accent_of(accent),
+            "font": resolve_font_path(font),
+            "color": discord.Color(int(accent, 16)) if accent else None,
             "title": self.title_text(),
+            "moving": await asyncio.to_thread(moves, background, frame),
         }
 
     def title_text(self) -> str | None:
@@ -372,16 +366,6 @@ class CustomizePanel(panels.Panel):
             return None
         kind, value = title
         return value if kind == "custom" else self.owned_titles().get(value)
-
-    async def card(self):
-        """Draws the card again when its look changed and gives it as a file, else None."""
-        look = self.look()
-        key = tuple(look.values())
-        if key == self.drawn:
-            return None
-        image = (await profile_card(self.member, SAMPLE, **look))[0]
-        self.drawn, self.card_name = key, image.name
-        return discord.File(image)
 
     def frame_choices(self) -> list:
         """Lists the frames as (file, label, note): the owned ones first, then the rest to preview."""
@@ -422,8 +406,10 @@ class CustomizePanel(panels.Panel):
             (name, label, None) for name, label in found.items()
         ]
 
-    def menu(self, part: str, choices: list, placeholder: str) -> Select:
-        """Gives the menu of a part; over 25 choices are shown a page at a time, with More Choices as the last one."""
+    def menu(self, part: str, choices: list, placeholder: str):
+        """Gives the menu of a part, each choice with the part's emoji, or None when the only choice is to have nothing; over 25 choices are shown a page at a time, with More Choices as the last one."""
+        if not choices[1:] and choices[0][0] in (None, "Default"):
+            return None
         pages = -(-len(choices) // MENU) if len(choices) > OPTIONS else 1
         page = self.menu_pages.get(part, 0) % pages
         first = page * MENU if pages > 1 else 0
@@ -435,6 +421,7 @@ class CustomizePanel(panels.Panel):
                 value=f"{first + place}",
                 description=note,
                 default=value == current,
+                emoji=ICONS[MENU_ICONS[part]],
             )
             for place, (value, label, note) in enumerate(shown)
         ]
@@ -459,7 +446,7 @@ class CustomizePanel(panels.Panel):
             self.change(part, choices[int(value)][0])
 
     def background_line(self) -> str:
-        """Says which background the card has and how to change it."""
+        """Says which background the card has."""
         kind = self.draft.get("background", (None,))[0]
         stored = self.elite and self.cosmetics.get("selected_animated_background")
         if kind:
@@ -469,8 +456,7 @@ class CustomizePanel(panels.Panel):
             shown = "Your GIF" if found else ANIMATED_LOST
         else:
             shown = "Your picture" if self.has_static else "Default"
-        gif = self.unlocked("selected_animated_background_unlocked")
-        return f"{shown}\n{UPLOAD_GIF if gif else UPLOAD}"
+        return shown
 
     def frame_line(self) -> str:
         """Names the frame shown, and says so when it is only a preview."""
@@ -493,6 +479,51 @@ class CustomizePanel(panels.Panel):
         return short(
             value if kind == "custom" else self.owned_titles().get(value, "None"), SHOWN
         )
+
+    def upload_button(self):
+        """Gives the button that asks for a background file: a picture, and a GIF too once the Elite Track unlocked it."""
+        fields = [PICTURE]
+        if self.unlocked("selected_animated_background_unlocked"):
+            fields.append(GIF)
+        fields = [panels.file(name, hint, required) for name, hint, required in fields]
+        return self.form(UPLOAD_LABEL, "Background", fields, self.set_background)
+
+    async def set_background(self, interaction, picture, gif=None) -> None:
+        """Keeps an uploaded picture or GIF as the waiting background, checked against what the member owns now, or says why it cannot be used."""
+        if picture and gif:
+            return await say(interaction, BOTH)
+        await self.load()
+        if not (picture or gif):
+            return await say(interaction, NO_FILE)
+        if gif and not self.unlocked("selected_animated_background_unlocked"):
+            return await say(interaction, GIF_REFUSED)
+        if gif and not gif.filename.lower().endswith(".gif"):
+            return await say(interaction, NOT_A_GIF)
+        await self.stage(interaction, picture, gif)
+
+    async def stage(self, interaction, background, animated_background) -> None:
+        """Cuts and dims an upload into a waiting file of this panel alone and puts it in the panel's changes; a file that cannot be read is refused."""
+        self.discard()
+        name = f"{self.owner_id}-temp-{interaction.id}"
+        await asyncio.to_thread(sweep, self.owner_id)
+        try:
+            if animated_background:
+                waiting = "animated", f"{ANIMATED_INVENTORY_BG_PATH}/{name}.gif"
+                await process_animated_background_upload(
+                    animated_background, waiting[1]
+                )
+            else:
+                waiting = "static", f"{INVENTORY_BG_PATH}/{name}.png"
+                await background.save(waiting[1])
+                async with DRAW_LOCK:
+                    await asyncio.to_thread(save_static_background, waiting[1])
+        except Exception:
+            logging.exception("Processing a background failed")
+            remove(waiting[1])
+            return await say(interaction, BAD_GIF if animated_background else BAD_IMAGE)
+        if self.expired:  # the member opened Customize somewhere else meanwhile
+            return remove(waiting[1])
+        self.draft["background"] = waiting
 
     def lines(self) -> list:
         """Gives the panel's lines as (name, value, button or None, menu or None)."""
@@ -520,7 +551,7 @@ class CustomizePanel(panels.Panel):
         if color and not self.elite:
             shade += f"\n{ACCENT_PAUSED}"
         return [
-            ("Background", self.background_line(), None, None),
+            ("Background", self.background_line(), self.upload_button(), None),
             (
                 "Profile Frame",
                 self.frame_line(),
@@ -552,82 +583,41 @@ class CustomizePanel(panels.Panel):
             ),
         ]
 
-    def tint(self) -> discord.Color:
-        """Gives the panel's color: the member's accent color when the card shows it, else gold."""
-        accent = self.look()["accent_color_hex"]
-        if accent and HEX.fullmatch(accent):
-            return discord.Color(int(accent, 16))
-        return discord.Color.gold()
-
-    def picture(self) -> MediaGallery:
-        """Gives the attached card as a picture."""
-        return MediaGallery(discord.MediaGalleryItem(f"attachment://{self.card_name}"))
-
-    def draw(self) -> None:
-        """Builds the panel: the card, a line and a control per part, Save and Cancel; only its last words once it ended."""
-        self.clear_items()
-        if self.ending:
-            frame = Container(TextDisplay(self.ending))
-            if self.keep_card and self.card_name:
-                frame.add_item(self.picture())
-            return self.add_item(frame)
-        frame = Container(accent_color=self.tint())
-        frame.add_item(TextDisplay(f"## {self.title}\n{self.intro}"))
-        if self.card_name:
-            frame.add_item(self.picture())
-            frame.add_item(TextDisplay(PLACEHOLDERS))
-        frame.add_item(Separator())
-        for name, value, button, menu in self.lines():
-            frame.add_item(TextDisplay(f"**{name}:** {value}"))
+    def parts(self) -> list:
+        """Gives what the page shows under the menus: a line and a menu per part, then Save, Cancel and the buttons that ask for a color or a title."""
+        made, asks = [Separator()], []
+        lines = self.lines()
+        for spot, (name, value, button, menu) in enumerate(lines):
+            lead = f"{self.intro}\n{PLACEHOLDERS}\n" if not spot else ""
+            made.append(TextDisplay(f"{lead}**{name}:** {value}"))
             if button:
-                frame.add_item(ActionRow(button))
+                asks.append(button)
             if menu:
-                frame.add_item(ActionRow(menu))
-        frame.add_item(Separator(spacing=panels.LARGE))
+                made.append(ActionRow(menu))
         save = self.button("Save", self.save, discord.ButtonStyle.success)
         save.disabled = not (self.savable() or self.owed)
-        frame.add_item(ActionRow(save, self.button("Cancel", self.cancel)))
-        self.add_item(frame)
-        self.measure()
-        if self.timed_out:
-            panels.switch_off(self)
+        made.append(ActionRow(save, self.button("Cancel", self.cancel), *asks))
+        return made
 
-    async def show(self, interaction: discord.Interaction) -> None:
-        """Sends the panel as a message only the member sees."""
-        file = await self.card()
-        if self.expired:
-            return await say(interaction, REPLACED)
-        self.draw()
-        sent = await interaction.followup.send(
-            view=self, file=file, ephemeral=True, wait=True
-        )
-        if self.expired:
-            self.draw()
-            with contextlib.suppress(discord.HTTPException):
-                await sent.edit(view=self, attachments=[])
-            return
-        self.keep(sent.edit)
+    def keep(self, edit) -> None:
+        """Hands how to edit the message to the pages, which restart the time they stay usable."""
+        self.host.keep(edit)
 
     async def refresh(self, interaction: discord.Interaction = None) -> None:
-        """Reads the member's cosmetics again and redraws the panel, the card only when its look changed; ends the panel when a handler said so."""
+        """Shows the Customize page again with what the member owns now; after Save or Cancel the changes are let go first and the member is told."""
         if self.expired:
             return
-        await self.load()
-        changes = {}
-        if not self.ending or self.keep_card:
-            file = await self.card()
-            changes = {"attachments": [file]} if file else {}
-        else:
-            changes = {"attachments": []}
-        self.draw()
-        try:
-            await self._edit(view=self, **changes)
-        except discord.HTTPException as error:
-            if error.status == 400:
-                raise
-            self.ending = self.ending or CLOSED
-        if self.ending:
-            self.finish()
+        said = self.ending
+        if said:
+            self.ending = None
+            self.discard()
+            self.draft = {}
+            if self.stored_now:
+                await self.host.reload()
+            self.stored_now = False
+        await self.host.show(interaction, "look")
+        if said:
+            await say(interaction, said)
 
     def finish(self) -> None:
         """Ends the panel for good: deletes the uploads still waiting and lets go of the member."""
@@ -642,28 +632,12 @@ class CustomizePanel(panels.Panel):
         if "background" in self.draft:
             remove(self.draft.pop("background")[1])
 
-    async def close(self, text: str) -> None:
-        """Ends the panel from outside a press: its controls go and it says `text`."""
+    async def close(self) -> None:
+        """Ends the changes from outside a press, when the member opened Customize somewhere else: the pages go back to Settings."""
         if self.expired:
             return
-        self.ending = text
         self.finish()
-        self.draw()
-        if self._edit:
-            with contextlib.suppress(discord.HTTPException):
-                await self._edit(view=self, attachments=[])
-
-    async def expire_later(self) -> None:
-        """Waits out the panel's lifetime, then turns its controls off where they are and says how to open it again."""
-        await asyncio.sleep(panels.LIFETIME)
-        if self.expired:
-            return
-        self.timed_out = True
-        self.draw()
-        self.finish()
-        if self._edit:
-            with contextlib.suppress(discord.HTTPException):
-                await self._edit(view=self)
+        await self.host.dropped()
 
     async def act(self, handler, interaction: discord.Interaction, *values) -> None:
         """Runs a press or a sent form and redraws, holding every other press until the card is drawn; a panel that ended says so."""
@@ -733,14 +707,12 @@ class CustomizePanel(panels.Panel):
         return found
 
     def keep_upload(self, kind: str, upload: str) -> dict:
-        """Moves a waiting upload to the member's own background file and gives the column that changes; the card drawn on the upload counts as drawn on that file."""
+        """Moves a waiting upload to the member's own background file and gives the column that changes."""
         gif = kind == "animated"
         kept = (
             f"{ANIMATED_INVENTORY_BG_PATH}/{self.owner_id}.gif" if gif else self.static
         )
         os.replace(upload, kept)
-        if self.drawn:
-            self.drawn = tuple(kept if one == upload else one for one in self.drawn)
         return {"selected_animated_background": f"{self.owner_id}.gif" if gif else None}
 
     async def save(self, interaction) -> None:
@@ -784,7 +756,7 @@ class CustomizePanel(panels.Panel):
             else:
                 await unpin_all_items(pool, uid, gid)
         self.ending = f"{YES} Your profile is saved.\n{self.summary(changes)}"
-        self.keep_card = True
+        self.stored_now = True
         self.draft = {}
         try:
             await update_quest(
@@ -824,54 +796,27 @@ class CustomizePanel(panels.Panel):
 
 
 class Customize(commands.Cog):
-    """The /customize command."""
+    """Keeps each member's open Customize page, reached from the balance command's Settings."""
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         # Each member's open panel, by member ID.
         self.panels = {}
 
-    @app_commands.command(
-        name="customize", description="Customize your inventory and profile"
-    )
-    @app_commands.guild_only()
-    @app_commands.describe(
-        background="A picture for your inventory background (cropped and scaled to 720x256px)",
-        animated_background="Elite Track only: a GIF for your animated inventory background",
-    )
-    async def customize(
-        self,
-        interaction: discord.Interaction,
-        background: discord.Attachment = None,
-        animated_background: discord.Attachment = None,
-    ) -> None:
-        await interaction.response.defer(ephemeral=True)
-        if background and animated_background:
-            return await say(interaction, BOTH)
-        panel = CustomizePanel(interaction, self.panels)
+    async def begin(self, host, interaction: discord.Interaction) -> CustomizePanel:
+        """Gives the pages of the balance command the changes their Customize page keeps, closing the member's older ones."""
+        panel = CustomizePanel(interaction, self.panels, host)
         await panel.load()
-        if animated_background:
-            if not panel.unlocked("selected_animated_background_unlocked"):
-                return await say(interaction, GIF_REFUSED)
-            if not animated_background.filename.lower().endswith(".gif"):
-                return await say(interaction, NOT_A_GIF)
+        await self.register(panel)
+        return panel
+
+    async def register(self, panel: CustomizePanel) -> None:
+        """Makes a panel the member's open one and closes the one before it."""
         older, self.panels[panel.owner_id] = self.panels.get(panel.owner_id), panel
         try:
             await self.take_over(older, panel)
         finally:
             panel.settled.set()
-        if not panel.expired and (background or animated_background):
-            await self.stage(interaction, panel, background, animated_background)
-        if panel.expired:
-            panel.discard()
-            return await say(interaction, REPLACED)
-        try:
-            await panel.show(interaction)
-        except BaseException:
-            panel.discard()
-            if self.panels.get(panel.owner_id) is panel:
-                del self.panels[panel.owner_id]
-            raise
 
     async def take_over(self, old: CustomizePanel, panel: CustomizePanel) -> None:
         """Closes the member's older panel once it closed its own older one and is idle; its waiting changes move to the new one when both are in the same server."""
@@ -882,32 +827,9 @@ class Customize(commands.Cog):
             await asyncio.sleep(0.1)
         if old.expired or old.ending:
             return
-        same = old.guild.id == panel.guild.id
-        if same:
+        if old.guild.id == panel.guild.id:
             panel.draft, old.draft = old.draft, {}
-        await old.close(MOVED if same else REPLACED)
-
-    async def stage(self, interaction, panel, background, animated_background) -> None:
-        """Cuts and dims an upload into a waiting file of this panel alone and puts it in the panel's changes; a file that cannot be read is refused."""
-        panel.discard()
-        name = f"{panel.owner_id}-temp-{interaction.id}"
-        await asyncio.to_thread(sweep, panel.owner_id)
-        try:
-            if animated_background:
-                waiting = "animated", f"{ANIMATED_INVENTORY_BG_PATH}/{name}.gif"
-                await process_animated_background_upload(
-                    animated_background, waiting[1]
-                )
-            else:
-                waiting = "static", f"{INVENTORY_BG_PATH}/{name}.png"
-                await background.save(waiting[1])
-                async with DRAW_LOCK:
-                    await asyncio.to_thread(save_static_background, waiting[1])
-        except Exception:
-            logging.exception("Processing a background failed")
-            remove(waiting[1])
-            return await say(interaction, BAD_GIF if animated_background else BAD_IMAGE)
-        panel.draft["background"] = waiting
+        await old.close()
 
 
 async def setup(bot: commands.Bot) -> None:

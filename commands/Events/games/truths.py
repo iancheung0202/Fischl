@@ -18,6 +18,7 @@ from commands.Events.games.common import (
 )
 from commands.Events.games.guess import GuessView
 from shared.Utility.replies import switch_off
+from utils.replies import failed
 
 TITLE = "Two Truths, One Lie"
 
@@ -100,6 +101,10 @@ class TwoTruthAndALieModal(discord.ui.Modal, title=TITLE):
             barred_text=f"{NO_EMOTE} You can't guess on your own statements.",
         )
         view.message = await seat.channel.send(embed=embed, view=view)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception):
+        """Tells the member the form failed and keeps the details in the log."""
+        await failed(interaction, error)
 
 
 class HotSeatView(discord.ui.View):

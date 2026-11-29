@@ -1,4 +1,4 @@
-"""The drawn cards of /mora and /customize, and the base they are all built from."""
+"""The drawn cards of /mora, and the base they are all built from."""
 
 import asyncio
 import io
@@ -43,12 +43,14 @@ def art(tmp_path, monkeypatch):
     for module in (base, cards):
         monkeypatch.setattr(module, "DEFAULT_BG_PATH", str(tmp_path / "default.png"))
     monkeypatch.setattr(base, "FONT_PATH", FONT)
-    monkeypatch.setattr(cards, "FRAMES_DIRECTORY", str(tmp_path))
-    monkeypatch.setattr(cards, "DEFAULT_AVATAR", str(tmp_path / "DefaultIcon.png"))
-    for cached in (base.font, base.icon, base.tile_face, base.glyphs, base.pieces):
+    for module in (base, cards):
+        monkeypatch.setattr(module, "FRAMES_DIRECTORY", str(tmp_path))
+    monkeypatch.setattr(base, "DEFAULT_AVATAR", str(tmp_path / "DefaultIcon.png"))
+    kept = (base.font, base.icon, base.tile_face, base.glyphs, base.pieces, cards.moved)
+    for cached in kept:
         cached.cache_clear()
     yield tmp_path
-    for cached in (base.font, base.icon, base.tile_face, base.glyphs, base.pieces):
+    for cached in kept:
         cached.cache_clear()
 
 
@@ -59,6 +61,9 @@ def look(art, **changed):
         "accent": None,
         "font": None,
         "frame": None,
+        "avatar": None,
+        "decoration": None,
+        "moving": False,
         **changed,
     }
 
@@ -81,32 +86,15 @@ def pages(art, name=WHO, text="Sword", big=1):
     cycle = {"xp": 250, "reset": "5h 12m", "bonus": 500, "bonus_claimed": False}
     wallet = [(icon, f"{1_234 * big:,}", 3 * big), (None, f"{big:,}", "N/A")]
     return {
-        "profile": {
-            "name": name[0],
-            "username": text,
-            "avatar": None,
-            "title": text,
+        "balance": {
+            "name": "Balance",
+            "who": name,
+            "wears": text,
             "wallets": [("This Server", wallet), ("All Servers", wallet)],
-            "more": {
-                "kingdom_name": "Kingdom",
-                "sigil_name": "Sigils",
-                "items": [(text, 2 * big, True), ("Shield", 1, False)] * 4,
-                "owned": 12 * big,
-                "milestones": {
-                    "earned": 1,
-                    "total": 3,
-                    "next": (text, 600 * big, 1_000 * big),
-                },
-                "kingdom": {
-                    "rank": "Marquess",
-                    "level": 87 * big,
-                    "part": 0.5,
-                    "next": "Duke at Lv. 100",
-                },
-                "sigils": {"today": 140 * big, "cap": 200 * big, "reset": "5h 12m"},
-            },
         },
         "stats": {
+            "name": "Statistics",
+            "tone": base.HYDRO,
             "who": name,
             "currency": "Mora",
             "history": [(1_700_000_000 + n * 9_000, 500 * big) for n in range(900)],
@@ -127,6 +115,7 @@ def pages(art, name=WHO, text="Sword", big=1):
             },
         },
         "track": {
+            "name": "Track",
             "who": name,
             "season": f"Season 4: {text}",
             "elite": True,
@@ -143,6 +132,7 @@ def pages(art, name=WHO, text="Sword", big=1):
             + [("Gift tax", "Not unlocked")],
         },
         "quests": {
+            "name": "Quests",
             "who": name,
             "empty": "No active quests.",
             "cycles": [
@@ -174,6 +164,7 @@ def pages(art, name=WHO, text="Sword", big=1):
             ],
         },
         "settings": {
+            "name": "Settings",
             "who": name,
             "you": name[0],
             "channel": f"#{text}",
@@ -197,6 +188,7 @@ def pages(art, name=WHO, text="Sword", big=1):
 
 
 DRAWINGS = {
+    "balance": cards.draw_balance,
     "stats": cards.draw_stats,
     "track": cards.draw_track,
     "quests": cards.draw_quests,
@@ -205,7 +197,9 @@ DRAWINGS = {
     "list": cards.draw_list,
 }
 EMPTY = {
+    "balance": {"name": "Balance", "who": WHO, "wears": None, "wallets": []},
     "stats": {
+        "name": "Statistics",
         "who": WHO,
         "currency": "Mora",
         "history": [],
@@ -215,8 +209,19 @@ EMPTY = {
         "chest_total": 0,
         "streak": {"current": 0, "longest": 0, "restorable": 0, "price": 10_000},
     },
-    "track": {"who": WHO, "season": None, "rewards": [], "perks": []},
-    "quests": {"who": WHO, "empty": "No active quests. " * 9, "cycles": []},
+    "track": {
+        "name": "Track",
+        "who": WHO,
+        "season": None,
+        "rewards": [],
+        "perks": [],
+    },
+    "quests": {
+        "name": "Quests",
+        "who": WHO,
+        "empty": "No active quests. " * 9,
+        "cycles": [],
+    },
     "kingdom": {
         "who": WHO,
         "name": "Kingdom",
@@ -227,7 +232,13 @@ EMPTY = {
         "coin": None,
         "buildings": [],
     },
-    "settings": {"who": WHO, "you": "Fischl", "channel": "This channel", "rows": []},
+    "settings": {
+        "name": "Settings",
+        "who": WHO,
+        "you": "Fischl",
+        "channel": "This channel",
+        "rows": [],
+    },
     "list": {"who": WHO, "title": "Items", "rows": [], "empty": "None", "hint": LONG},
 }
 
@@ -295,32 +306,63 @@ def test_a_page_grows_with_what_it_shows(art):
     )
 
 
-@pytest.mark.parametrize(
-    "who, text, big",
-    [(WHO, "Sword", 1), ((LONG, LONG), LONG, 10**12)],
-    ids=["usual", "long and huge"],
-)
-def test_the_profile_card_is_one_picture_of_banner_and_page(art, who, text, big):
-    data = pages(art, who, text, big)["profile"]
-    (card,) = cards.draw_profile(look(art, frame="ring.png"), data)
-    image = opened(card, "profile")
-    assert image.height == (cards.PROFILE_BANNER + cards.profile_height(data)) * 2
-    r, g, b = image.getpixel((1300, 60))
-    assert b > 150 and r < 60  # the member's background, not dimmed further up top
-    assert paper(image, 3, cards.PROFILE_BANNER + 40)
-    # Without the rest of the profile, as /customize previews it, the page is only the wallets.
-    (preview,) = cards.draw_profile(look(art), {**data, "more": None})
-    assert opened(preview).height < image.height
-    assert cards.profile_height({**data, "more": None}) == 162
+def test_the_balance_card_is_the_title_over_the_two_wallets_and_nothing_else(art):
+    data = pages(art)["balance"]
+    titled = opened(cards.draw_balance(look(art), data), "balance")
+    plain = opened(cards.draw_balance(look(art), {**data, "wears": None}))
+    assert titled.height == plain.height + (cards.TITLE + 6) * base.SCALE
+    # A title no font can draw is left out with its line.
+    emoji = opened(cards.draw_balance(look(art), {**data, "wears": "🌙✨"}))
+    assert emoji.height == plain.height
+    assert plain.height == (base.BANNER + 190) * base.SCALE
+    # The card on Customize adds one bar in the member's accent colour.
+    sample = opened(cards.draw_balance(look(art), {**data, "sample": True}))
+    assert sample.height > titled.height
 
 
-def test_a_profile_of_a_new_member_says_what_is_empty(art):
-    data = pages(art)["profile"]
-    data["title"] = None
-    data["more"]["items"] = []
-    data["more"]["milestones"] = {"earned": 0, "total": 0, "next": None}
-    (card,) = cards.draw_profile(look(art, bg=None), data)
-    assert opened(card).getpixel((1300, 60))[0] > 140  # the default background
+def test_an_amount_on_the_balance_is_written_in_full_while_it_fits(art, monkeypatch):
+    written = []
+    text = base.Card.text
+
+    def spy(card, x, y, words, *more, **how):
+        written.append(words)
+        return text(card, x, y, words, *more, **how)
+
+    monkeypatch.setattr(base.Card, "text", spy)
+    rows = [(None, "1,284,650", 3), (None, f"{987_654_321_012_345:,}", 104_233)]
+    data = {"name": "Balance", "who": WHO, "wallets": [("This Server", rows)]}
+    cards.draw_balance(look(art), data)
+    assert "1,284,650" in written and "988T" in written
+    assert not any("..." in words for words in written)
+
+
+def colour(width, height, fill):
+    """Gives a picture of one colour as PNG bytes."""
+    data = io.BytesIO()
+    Image.new("RGBA", (width, height), fill).save(data, "PNG")
+    return data.getvalue()
+
+
+def test_the_strip_shows_the_avatar_and_what_the_member_wears_around_it(art):
+    data = pages(art)["stats"]
+    green, pink = (0, 255, 0, 255), (255, 0, 255, 255)
+    middle = (base.BANNER - 4) / 2
+    centre = (int((base.EDGE + base.AVATAR / 2) * 2), int(middle * 2))
+    rim = (int((base.EDGE + base.AVATAR / 2) * 2), int((middle - 35) * 2))
+    bare = opened(cards.draw_stats(look(art), data))
+    assert bare.getpixel(centre) == (90, 90, 90)  # the default icon
+    faced = look(art, avatar=colour(64, 64, green))
+    assert opened(cards.draw_stats(faced, data)).getpixel(centre) == green[:3]
+    assert opened(cards.draw_stats(faced, data)).getpixel(rim) != pink[:3]
+    worn = look(art, avatar=colour(64, 64, green), decoration=colour(96, 96, pink))
+    image = opened(cards.draw_stats(worn, data))
+    assert image.getpixel(rim) == pink[:3]  # drawn wider than the avatar, over it
+    # A profile frame is worn in place of the avatar decoration.
+    framed = opened(cards.draw_stats({**worn, "frame": "spin.gif"}, data))
+    assert framed.getpixel(rim) == (0, 215, 0)
+    # A decoration that cannot be read is left out.
+    broken = opened(cards.draw_stats({**faced, "decoration": b"nope"}, data))
+    assert broken.getpixel(centre) == green[:3]
 
 
 @pytest.mark.parametrize(
@@ -328,76 +370,33 @@ def test_a_profile_of_a_new_member_says_what_is_empty(art):
     [({"bg": "waves.gif"}, 3, 80), ({"frame": "spin.gif"}, 2, 70)],
     ids=["moving background", "moving frame"],
 )
-def test_a_moving_background_or_frame_gives_a_gif_banner_over_the_page(
+def test_a_moving_background_or_frame_gives_a_gif_strip_over_a_page_without_one(
     art, changed, frames, lasts
 ):
-    changed = {key: value for key, value in changed.items()}
+    changed = dict(changed)
     if "bg" in changed:
         changed["bg"] = str(art / changed["bg"])
-    data = pages(art)["profile"]
-    banner, page = cards.draw_profile(look(art, **changed), data)
-    assert banner.name == "profile.gif" and page.name == "page.png"
-    moving = Image.open(banner)
-    assert moving.size == (base.WIDTH, cards.PROFILE_BANNER)
-    assert moving.n_frames == frames and moving.info["duration"] == lasts
-    assert opened(page).height == cards.profile_height(data) * base.SCALE
+    assert cards.moves(changed.get("bg"), changed.get("frame"))
+    moving = look(art, **changed, moving=True)
+    data = pages(art)["stats"]
+    strip = cards.draw_strip(moving, {"title": "Statistics", "who": WHO})
+    assert strip.name == "strip.gif"
+    shown = Image.open(strip)
+    assert shown.size == (base.WIDTH * 3 // 2, base.BANNER * 3 // 2)
+    assert shown.n_frames == frames and shown.info["duration"] == lasts
+    whole = opened(cards.draw_stats(look(art), data))
+    page = opened(cards.draw_stats(moving, data))
+    assert page.height == whole.height - base.BANNER * base.SCALE
+    assert paper(page, 3, 30)  # it starts with parchment, not with a strip
 
 
-def test_a_gif_whose_frames_are_all_the_same_is_drawn_still(art):
+def test_a_gif_whose_frames_are_all_the_same_does_not_move(art):
     same = [Image.new("RGB", (720, 256), BLUE)] * 3
     same[0].save(art / "still.gif", save_all=True, append_images=same[1:])
-    (card,) = cards.draw_profile(
-        look(art, bg=str(art / "still.gif")), pages(art)["profile"]
-    )
-    opened(card, "profile")
-
-
-async def test_profile_card_reads_the_avatar_and_draws_off_the_loop(art, monkeypatch):
-    seen = {}
-
-    async def no_download(emote, name):
-        return None
-
-    async def render(draw, look, data):
-        seen.update(draw=draw, look=look, data=data)
-        return ["drawn"]
-
-    monkeypatch.setattr(cards, "ensure_emote_asset", no_download)
-    monkeypatch.setattr(cards, "render", render)
-    sized = SimpleNamespace(read=lambda: asyncio.sleep(0, b"face"))
-    asked = []
-    avatar = SimpleNamespace(
-        with_static_format=lambda kind: SimpleNamespace(
-            with_size=lambda size: asked.append((kind, size)) or sized
-        )
-    )
-    user = SimpleNamespace(avatar=avatar, display_name="Fischl", name="fischl")
-    numbers = ("5", 1, "6", 2, "7", 3, "8", "N/A")
-    made = await cards.profile_card(
-        user, numbers, accent_color_hex="ff0000", font_name="Nope", title="Hero"
-    )
-    assert made == ["drawn"] and asked == [("png", 256)]
-    assert seen["draw"] is cards.draw_profile
-    assert seen["look"] == {
-        "bg": None,
-        "frame": None,
-        "accent": (255, 0, 0),
-        "font": base.FONT_PATH,
-    }
-    assert seen["data"] == {
-        "name": "Fischl",
-        "username": "fischl",
-        "avatar": b"face",
-        "title": "Hero",
-        "wallets": [
-            ("This Server", [(None, "5", 1), (None, "6", 2)]),
-            ("All Servers", [(None, "7", 3), (None, "8", "N/A")]),
-        ],
-        "more": None,
-    }
-    user.avatar = None
-    await cards.profile_card(user, numbers)
-    assert seen["data"]["avatar"] is None and seen["look"]["accent"] is None
+    assert not cards.moves(str(art / "still.gif"), "ring.png")
+    assert not cards.moves(None, None) and not cards.moves("gone.gif", "gone.png")
+    (art / "broken.gif").write_bytes(b"not a picture")
+    assert not cards.moves(str(art / "broken.gif"), None)
 
 
 def test_a_text_is_cut_shrunk_or_wrapped_to_its_room(art):
@@ -545,10 +544,9 @@ def test_no_card_or_control_joins_things_with_a_dot_or_uses_a_plain_circle():
             assert mark not in source, (name, mark)
         assert "matplotlib" not in source and "pandas" not in source
     drawing = (ROOT / "commands/Events/moraCards.py").read_text()
-    assert (
-        "rounded_rectangle" not in drawing and "ellipse(" in drawing
-    )  # only the avatar is round
-    assert drawing.count("ellipse(") == 1
+    assert "rounded_rectangle" not in drawing and "ellipse(" not in drawing
+    # Only the avatar, the ring it sits in, the curved corner of a tile and the coin sign are round.
+    assert (ROOT / "commands/Events/cardBase.py").read_text().count("ellipse(") == 4
 
 
 @pytest.mark.parametrize(
@@ -591,15 +589,79 @@ def test_a_number_is_written_one_way_and_never_cut(art):
     assert words.endswith("...") and card.width(words, size) <= 90
 
 
-def test_graph_labels_never_say_the_same_thing_twice():
-    assert cards.ticks(["0", "833", "1.7K", "2.5K"]) == ["0", "833", "1.7K", "2.5K"]
-    assert cards.ticks(["0", "2K", "2K", "2.5K"]) == ["0", None, None, "2.5K"]
-    assert cards.ticks(["Oct 9"] * 4) == ["Oct 9", None, None, None]
+def test_graph_dates_never_say_the_same_thing_twice():
+    day = 86400
+    assert cards.dates(1_700_000_000, 1_700_000_000 + 9 * day) == [
+        "Nov 14",
+        "Nov 17",
+        "Nov 20",
+        "Nov 23",
+    ]
+    assert cards.dates(1_700_000_000, 1_700_000_900) == ["Nov 14", None, None, None]
+    assert cards.dates(1_700_000_000, 1_700_000_000 + 400 * day)[0] == "Nov 2023"
 
 
-@pytest.mark.parametrize("history", [[(1_700_000_000, 2_500)], [(1_700_000_000, 5), (1_700_000_900, 9)]])  # fmt: skip
-def test_a_graph_of_one_day_draws(art, history):
+@pytest.mark.parametrize(
+    "low, high, marks",
+    [
+        (0, 2_500, [0, 1_000, 2_000, 3_000]),
+        (0, 525_000, [0, 200_000, 400_000, 600_000]),
+        (0, 9, [0, 5, 10]),
+        (0, 1, [0, 1]),
+        (0, 3, [0, 1, 2, 3]),
+        (0, 0, [0, 1]),
+        (0, 1_284_650, [0, 500_000, 1_000_000, 1_500_000]),
+        (-300, 900, [-500, 0, 500, 1_000]),
+        (-5_000, -100, [-6_000, -4_000, -2_000, 0]),
+        (0, 7 * 10**17, [0, 2 * 10**17, 4 * 10**17, 6 * 10**17, 8 * 10**17]),
+    ],
+)
+def test_a_graph_axis_is_round_holds_zero_and_ends_over_the_most(low, high, marks):
+    made = cards.scale(low, high)
+    assert made == marks
+    assert 0 in made and made[0] <= low and made[-1] >= high and len(made) <= 5
+    written = [base.short(mark) for mark in made]
+    assert len(set(written)) == len(written)
+
+
+def test_a_history_that_went_under_zero_draws(art):
+    history = [(1_700_000_000 + at * 86400, amount) for at, amount in enumerate((50, -300, -120, 900))]  # fmt: skip
     opened(cards.draw_stats(look(art), {**pages(art)["stats"], "history": history}))
+
+
+def bar_pixels(part: float, w: int = 300) -> tuple:
+    """Gives a drawn bar's row of pixels through its middle and the card it is on."""
+    card = base.Card(60, {})
+    card.bar(20, 20, w, part, h=10)
+    y = 25 * base.SCALE
+    return [
+        card.image.getpixel((x * base.SCALE, y))[:3] for x in range(20, 20 + w)
+    ], card
+
+
+def test_an_empty_bar_is_an_open_slot_and_a_started_one_shows_its_fill():
+    empty, card = bar_pixels(0)
+    assert empty[5] == empty[150] == empty[290] == base.BAR_SLOT
+    low, _ = bar_pixels(0.01)
+    assert low[5] == card.fill and low[30] == base.BAR_SLOT
+    full, _ = bar_pixels(1)
+    assert full[5] == full[150] == full[294] == card.fill
+    # the slot is nothing like the fill, so an empty bar never reads as a full one
+    assert abs(base.light(base.BAR_SLOT) - base.light(base.NAVY)) > 120
+
+
+@pytest.mark.parametrize("part", [0.02, 0.15, 0.5, 0.97, 0.999])
+def test_a_bars_fill_and_diamond_stay_inside_it(part):
+    from PIL import ImageChops
+
+    card, blank = base.Card(60, {}), base.Card(60, {})
+    card.bar(300, 20, 96, part, h=10)
+    left, top, right, bottom = ImageChops.difference(
+        card.image.convert("RGB"), blank.image.convert("RGB")
+    ).getbbox()
+    unit = base.SCALE
+    assert left >= 300 * unit - 4 and right <= 396 * unit + 4
+    assert top >= 20 * unit - 6 and bottom <= 30 * unit + 6
 
 
 @pytest.mark.parametrize(
@@ -612,26 +674,27 @@ def test_an_extreme_accent_stays_readable_everywhere(art, accent):
     fill = base.bar_fill(accent)
     assert abs(base.light(fill) - base.light(base.NAVY)) >= 90
     assert abs(base.light(fill) - base.light(base.PAPER)) >= 25
-    # the name on a profile is never the raw accent on the member's picture
-    data = pages(art)["profile"]
-    (card,) = cards.draw_profile(
-        look(art, accent=accent, bg=str(art / "white.png")), data
-    )
-    image = opened(card, "profile")
-    strip = image.crop((300, 40, 1400, 240)).convert("L")
+    # the name on a strip is never the raw accent on the member's picture
+    data = pages(art)["balance"]
+    card = cards.draw_balance(look(art, accent=accent, bg=str(art / "white.png")), data)
+    image = opened(card, "balance")
+    strip = image.crop((1000, 20, 1400, 80)).convert("L")
     assert strip.getextrema()[1] - strip.getextrema()[0] > 110
-    # the kingdom's rank is the navy heading of every other section, whatever the accent
+    # the kingdom's rank band is coloured by its level, never by the accent
     kingdom = opened(
         cards.draw_kingdom(look(art, accent=accent), pages(art)["kingdom"])
     )
     at = ((base.EDGE + 60) * base.SCALE, (base.BANNER + 18 + 4) * base.SCALE)
-    assert kingdom.getpixel(at) == base.NAVY
+    stars = cards.rank_stars(pages(art)["kingdom"]["level"])
+    assert kingdom.getpixel(at)[:3] == base.blend(
+        base.RARITY[stars][1], base.NIGHT, base.BAND
+    )
 
 
 def test_a_bright_picture_is_shaded_behind_the_name(art):
-    data = pages(art)["profile"]
-    (card,) = cards.draw_profile(look(art, bg=str(art / "white.png")), data)
-    r, g, b = opened(card, "profile").getpixel((1300, 60))
+    data = pages(art)["balance"]
+    card = cards.draw_balance(look(art, bg=str(art / "white.png")), data)
+    r, g, b = opened(card, "balance").getpixel((700, 20))
     assert max(r, g, b) < 190
 
 
@@ -660,7 +723,7 @@ def test_a_font_without_a_character_borrows_it_from_the_cards_own(art):
     assert inked[0] < 100
 
 
-def test_every_list_is_sections_with_the_navy_heading(art):
+def test_every_list_is_sections_with_a_band_of_the_pages_tone(art):
     rows = [
         {"head": "Today", "note": "Resets in 5h"},
         {"name": "Earned", "note": "1 / 2", "part": 0.5},
@@ -668,18 +731,27 @@ def test_every_list_is_sections_with_the_navy_heading(art):
         {"name": "@Role", "note": "+40", "done": True},
     ]
     image = opened(cards.draw_list(look(art), {**EMPTY["list"], "rows": rows}))
-    x, top = (base.EDGE + 80) * base.SCALE, base.BANNER + 18
+    x, top = (base.EDGE + 200) * base.SCALE, base.BANNER + 18
     second = top + base.HEAD + base.ROW + 6 + base.GAP
+    band = base.blend(base.GOLD, base.NIGHT, base.BAND)
+    paper = base.blend(base.GOLD, base.PAPER, base.TINT)
     for y in (top, second):
-        assert image.getpixel((x, (y + 3) * base.SCALE)) == base.NAVY
-        assert image.getpixel((x, (y + base.HEAD + 6) * base.SCALE)) == base.PAPER
+        assert image.getpixel((x, (y + 3) * base.SCALE))[:3] == band
+        assert image.getpixel((x, (y + base.HEAD + 6) * base.SCALE))[:3] == paper
+    # cream reads on every tab's band
+    for tone in cards.TONES.values():
+        dark = base.blend(tone, base.NIGHT, base.BAND)
+        assert base.light(base.CREAM) - base.light(dark) >= 100
     assert image.getpixel((x, (second - 5) * base.SCALE)) == base.PARCHMENT
     assert cards.grouped([{"name": "Sword"}], "Items")[0][0] == {"head": "Items"}
 
 
 def test_quest_counts_are_written_one_way_and_bars_share_a_column():
     assert cards.tally(3, 5) == "3 / 5"
-    assert cards.tally(25_000, 25_000) == "25,000 / 25,000"
+    assert cards.tally(9_999, 9_999) == "9,999 / 9,999"
+    assert cards.tally(25_000, 25_000) == "25K / 25K"
+    assert cards.tally(19_999, 20_000) == "19.9K / 20K"
+    assert cards.tally(274_999, 275_000) == "274K / 275K"
     assert cards.tally(100_000, 250_000) == "100K / 250K"
     assert cards.tally(5, 12 * 10**9) == "5 / 12B"
 
@@ -825,3 +897,166 @@ def test_no_spare_font_leaves_names_as_the_cards_own_font_draws_them(art, monkey
 
 def test_a_letter_keeps_its_place_when_its_accent_cannot_be_drawn(art):
     assert base.named("\u0141uk\u0301asz Fisch\u0308l").endswith("ukasz Fischl")
+
+
+def test_names_on_a_strip_run_up_to_the_name_of_the_page(art, monkeypatch):
+    """A long name is cut only where it would reach the page's name, and a short page name leaves it more room."""
+    seen = []
+    text = base.Card.text
+
+    def spy(self, x, y, words, *rest, **more):
+        seen.append(words)
+        return text(self, x, y, words, *rest, **more)
+
+    monkeypatch.setattr(base.Card, "text", spy)
+    long = "Prinzessin der Verurteilung Fischl von Luftschloss Narfidort"
+    base.Card.page(40, {}, "XP", (long, "Mondstadt"))
+    short_page = next(one for one in seen if one.startswith("Prinzessin"))
+    seen.clear()
+    card = base.Card.page(40, {}, "Statistics", (long, "Mondstadt"))
+    long_page = next(one for one in seen if one.startswith("Prinzessin"))
+    assert len(short_page) > len(long_page) > len("Prinzessin der Verurteil...")
+    assert long_page.endswith("...") and "Statistics" in seen
+    left = base.EDGE + base.AVATAR + 18 + 32 + card.width("Statistics", 30)
+    right = base.WIDTH - base.EDGE - card.width(long_page, 17)
+    assert right - left >= base.STRIP_GAP - 1
+    seen.clear()
+    base.Card.page(40, {}, "Statistics", ("Amy", "Mondstadt"))
+    assert "Amy" in seen and "Mondstadt" in seen
+
+
+def test_a_name_in_any_accent_is_light_on_its_strip():
+    import colorsys
+
+    for accent in [(0, 0, 0), (20, 24, 60), (255, 0, 80), (255, 255, 255)]:
+        ink = base.readable(accent, (0, 0, 0), base.NAME_LIGHT)
+        assert base.light(ink) >= base.NAME_LIGHT
+    pink = base.readable((255, 0, 80), (0, 0, 0), base.NAME_LIGHT)
+    assert colorsys.rgb_to_hls(*(part / 255 for part in pink))[2] > 0.9
+
+
+def test_every_quest_setting_and_rank_has_a_tile_of_its_own_colour():
+    assert cards.quest_sign("gift_mora") == ("pack", 4)
+    assert cards.quest_sign("open_chests") == ("chest", 2)
+    assert cards.quest_sign("something_new") == (None, 3)
+    assert [cards.rank_stars(level) for level in (0, 10, 50, 100, 150, 900)] == [1, 2, 3, 4, 5, 5]  # fmt: skip
+    assert len({sign for _, sign in cards.SETTING_SIGNS}) == len(cards.SETTING_SIGNS)
+    # the three cycles and the five tabs each have a colour no other has
+    assert len(set(cards.CYCLES.values())) == 3 and len(set(cards.TONES.values())) == 5
+
+
+def test_a_roles_colour_on_a_list_row_stays_readable(art):
+    rows = [{"name": "@Pale", "color": (255, 255, 240), "sign": ("title", 4)}]
+    image = opened(cards.draw_list(look(art), {**EMPTY["list"], "rows": rows}))
+    paper = base.blend(base.GOLD, base.PAPER, base.TINT)
+    darkest = min(image.crop((80, 190, 400, 260)).getdata(), key=base.light)
+    assert base.light(paper) - base.light(darkest[:3]) >= 90
+
+
+def written(monkeypatch, draw, look, data) -> list:
+    """Gives every text a card writes, with the colour it is written in."""
+    seen, text = [], base.Card.text
+
+    def note(self, x, y, words, size=16, ink=None, *more, **named):
+        seen.append((words, ink))
+        return text(self, x, y, words, size, ink, *more, **named)
+
+    monkeypatch.setattr(base.Card, "text", note)
+    draw(look, data)
+    return seen
+
+
+def test_an_amount_past_quadrillions_has_a_unit_of_its_own():
+    assert base.short(10**18) == "1Qi" and base.short(25 * 10**20) == "2.5Sx"
+    assert base.short(999 * 10**15) == "999Q"
+
+
+def test_a_bars_fill_grows_with_its_part():
+    def filled(part):
+        row, card = bar_pixels(part)
+        return sum(pixel == card.fill for pixel in row)
+
+    lengths = [filled(part) for part in (0.01, 0.1, 0.3, 0.6, 0.99)]
+    assert lengths == sorted(set(lengths)) and lengths[0] >= 10
+    assert lengths[-1] < filled(1)
+
+
+def test_a_lost_streak_is_never_rounded_over_the_best_one(art, monkeypatch):
+    data = pages(art)["stats"]
+    data["streak"] = {**data["streak"], "longest": 99_999, "restorable": 99_999}
+    seen = [
+        words for words, _ in written(monkeypatch, cards.draw_stats, look(art), data)
+    ]
+    assert "99,999 lost" in seen and "100K lost" not in seen
+
+
+def test_a_chest_kind_without_a_name_is_numbered(art, monkeypatch):
+    data = pages(art)["stats"]
+    seen = [
+        words for words, _ in written(monkeypatch, cards.draw_stats, look(art), data)
+    ]
+    assert "Chest 2" in seen and "Chest 4" in seen and "Sword" in seen
+
+
+def test_a_day_of_history_is_a_line_up_from_zero(art):
+    one = {**pages(art)["stats"], "history": [(1_700_000_000, 500)], "total": "500"}
+    two = {**one, "history": [(1_700_000_000, 500), (1_700_090_000, 0)]}
+    drawn, flat = (opened(cards.draw_stats(look(art), each)) for each in (one, two))
+    assert drawn.size == flat.size and drawn.tobytes() != flat.tobytes()
+
+
+def test_perks_are_written_in_the_pages_tone_and_only_an_unset_one_in_grey(
+    art, monkeypatch
+):
+    data = pages(art)["track"]
+    data["perks"] = [("Mora boost", "+35%"), ("Gift tax", "15%"), ("Summons", "0")]
+    seen = dict(written(monkeypatch, cards.draw_track, look(art), data))
+    assert seen["+35%"] == seen["15%"] != base.SOFT == seen["0"]
+    assert base.light(seen["+35%"]) < base.light(base.PAPER) - 100
+
+
+def test_a_quests_reward_plate_takes_its_cycles_tone(art, monkeypatch):
+    tones = []
+    tag = base.Card.tag
+
+    def note(self, x, y, text, right=False, size=14, fill=base.NAVY):
+        tones.append((text, fill))
+        return tag(self, x, y, text, right, size, fill)
+
+    monkeypatch.setattr(base.Card, "tag", note)
+    cards.draw_quests(look(art), pages(art)["quests"])
+    open_ = {fill for text, fill in tones if text == "+250 XP" and fill != base.GREEN}
+    assert len(open_) == 3 and True not in open_  # one for each of the three cycles
+
+
+def test_a_new_kingdom_takes_the_pages_colour_not_grey(art):
+    data = {**EMPTY["kingdom"], "tone": cards.TONES["domain"]}
+    new = opened(cards.draw_kingdom(look(art), data))
+    x, y = (base.EDGE + 200) * base.SCALE, (base.BANNER + 18 + 3) * base.SCALE
+    band = new.getpixel((x, y))[:3]
+    assert band == base.blend(cards.TONES["domain"], base.NIGHT, base.BAND)
+
+
+def test_the_last_tiers_keep_their_names_whole(art, monkeypatch):
+    long = "Kingdom Discount +10%"
+    rows = [
+        {"name": "Tier 31+", "middle": "Every 2,500 XP", "note": "2,500 XP"},
+        {"name": long, "note": "Elite"},
+    ]
+    data = {**EMPTY["list"], "rows": [{"head": "Elite"}] + rows}
+    seen = [
+        words for words, _ in written(monkeypatch, cards.draw_list, look(art), data)
+    ]
+    assert long in seen
+
+
+def test_a_name_without_a_server_sits_in_the_middle_of_the_strip(art, monkeypatch):
+    spots = {}
+    monkeypatch.setattr(
+        base.Card,
+        "text",
+        lambda self, x, y, text, *a, **k: spots.setdefault(text, y),
+    )
+    base.Card.page(40, {}, "Statistics", ("Amy", ""))
+    base.Card.page(40, {}, "Statistics", ("Bea", "Mondstadt"))
+    assert spots["Amy"] - spots["Bea"] == 10

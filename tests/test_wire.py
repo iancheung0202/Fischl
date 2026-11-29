@@ -738,3 +738,27 @@ async def test_the_wire_refuses_what_discord_refuses(wire):
     wire.dead.add(it.token)
     with pytest.raises(discord.NotFound):
         await it.followup.send("x")
+
+
+async def test_a_stopped_kept_view_leaves_nothing_in_the_table_of_views():
+    from discord.ui import ActionRow, Button
+    from discord.ui.view import ViewStore
+
+    class Redrawn(panels.Kept, discord.ui.LayoutView):
+        def draw(self):
+            self.clear_items()
+            self.add_item(ActionRow(Button(label="one"), Button(label="two")))
+
+    store, views = ViewStore(None), []
+    for message in range(20):
+        view = Redrawn(timeout=None)
+        for _ in range(5):
+            view.draw()
+            store.add_view(view, message)
+        assert len(store._views[message]) == 10  # every drawing is still answered
+        view.stop()
+        views.append(weakref.ref(view))
+        del view
+    gc.collect()
+    assert store._views == {} and store._synced_message_views == {}
+    assert not any(view() for view in views)

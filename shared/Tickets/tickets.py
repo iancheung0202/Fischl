@@ -1069,6 +1069,10 @@ class ClosingMessageModal(Modal):
         await interaction.response.edit_message(embed=confirmed(), view=None)
         await perform_ticket_close(interaction, self.children[0].value)
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception):
+        """Tells the member the form failed and keeps the details in the log."""
+        await failed(interaction, error)
+
 
 class SetClosingMessageButton(Button):
     """Lets staff close the ticket with a message of their own."""

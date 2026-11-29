@@ -202,11 +202,14 @@ class MoraChestView(discord.ui.View):
         return True
 
     def update_buttons(self) -> None:
-        self.clear_items()
-        if self.clicks_remaining > 0:
-            self.add_item(UpgradeButton())
-        self.add_item(ClaimButton())
-        self.add_item(WhatIsItButton())
+        """Puts the buttons on the chest once, then only takes Upgrade away when no upgrade is left, so a press during an edit is still answered."""
+        if not self.children:
+            for button in (UpgradeButton(), ClaimButton(), WhatIsItButton()):
+                self.add_item(button)
+        if self.clicks_remaining <= 0:
+            for button in self.children:
+                if isinstance(button, UpgradeButton):
+                    self.remove_item(button)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id == self.user_id:

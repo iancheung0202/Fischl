@@ -19,6 +19,7 @@ from commands.Events.games.common import (
 )
 from commands.Events.helperFunctions import get_channel_mora_multiplier, get_guild_mora
 from shared.Utility.replies import switch_off
+from utils.replies import failed
 
 SECONDS = 90
 TITLE = "Grand Auction House"
@@ -71,6 +72,10 @@ class BidModal(discord.ui.Modal):
             ephemeral=True,
         )
         await self.auction.redraw()
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception):
+        """Tells the member the form failed and keeps the details in the log."""
+        await failed(interaction, error)
 
 
 class AuctionView(discord.ui.View):

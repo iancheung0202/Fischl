@@ -60,12 +60,15 @@ NOTHING_SENT = "New members get nothing until the channel and the message are se
 CHANNEL_GONE = "The channel set before no longer exists. Pick a new one."
 NO_MESSAGE = "Not written yet"
 CARD_WITHOUT_BACKGROUND = "No card is drawn until a background is uploaded."
-BACKGROUND_SET = "Uploaded, replace it with `/welcome upload`"
-NO_BACKGROUND = "Not uploaded, add one with `/welcome upload`"
+BACKGROUND_SET = "Uploaded"
+NO_BACKGROUND = "Not uploaded"
 CARD_NEEDS_BACKGROUND = (
-    f"{NO} This server has no background image yet. Add one with `/welcome upload`"
+    f"{NO} This server has no background image yet. Press **Upload Background**"
     " first."
 )
+BACKGROUND_HINT = "A PNG or JPG, cropped to 1024x576"
+NOT_AN_IMAGE = f"{NO} That file isn't an image. Upload a PNG or JPG."
+BACKGROUND_SAVED = f"{YES} Your background image is saved."
 SAMPLE_UNFINISHED = (
     f"{NO} The welcome message isn't finished yet. Pick a channel and write the"
     " message first."
@@ -624,6 +627,16 @@ class WelcomePanel(panels.Panel):
             panels.Setting(
                 "Background",
                 BACKGROUND_SET if self.has_background else NO_BACKGROUND,
+                self.form(
+                    (
+                        "Replace Background"
+                        if self.has_background
+                        else "Upload Background"
+                    ),
+                    "Card Background",
+                    [panels.file("Background Image", BACKGROUND_HINT)],
+                    self.set_background,
+                ),
             ),
             *([panels.Note(CARD_WITHOUT_BACKGROUND)] if undrawn else []),
         ]
@@ -664,6 +677,20 @@ class WelcomePanel(panels.Panel):
             return await say(interaction, CARD_NEEDS_BACKGROUND)
         editor.welcome_image_enabled = turning_on
         await editor.save()
+
+    async def set_background(self, interaction, image):
+        """Saves the server's card background and turns the card on."""
+        if not (image.content_type or "").startswith("image/"):
+            return await say(interaction, NOT_AN_IMAGE)
+        guild_id = self.guild.id
+        await asyncio.to_thread(
+            save_background, await image.read(), background(guild_id)
+        )
+        async with saving[guild_id]:
+            data = await read(f"/WelcomeV2/{guild_id}")
+            if data and not data.get("welcome_image_enabled"):
+                await write(f"/WelcomeV2/{guild_id}/welcome_image_enabled", True)
+        await say(interaction, BACKGROUND_SAVED)
 
     async def send_sample(self, interaction):
         """Welcomes the member who pressed, the way a new member would be."""
@@ -720,41 +747,6 @@ class Welcome(commands.GroupCog, name="welcome"):
     async def welcome_settings(self, interaction: discord.Interaction) -> None:
         """Opens the settings panel."""
         await WelcomePanel.open(interaction)
-
-    @app_commands.command(
-        name="upload",
-        description="Upload a custom background image for welcome messages",
-    )
-    @app_commands.describe(
-        background_image="The background image, which is cropped to 1024x576"
-    )
-    @app_commands.checks.has_permissions(manage_guild=True)
-    async def welcome_upload(
-        self, interaction: discord.Interaction, background_image: discord.Attachment
-    ) -> None:
-        """Saves the server's card background and turns the card on."""
-        if not (background_image.content_type or "").startswith("image/"):
-            return await interaction.response.send_message(
-                f"{NO} That file isn't an image. Upload a PNG or JPG.", ephemeral=True
-            )
-        await interaction.response.defer(ephemeral=True)
-        guild_id = interaction.guild_id
-        image = await background_image.read()
-        await asyncio.to_thread(save_background, image, background(guild_id))
-        async with saving[guild_id]:
-            data = await read(f"/WelcomeV2/{guild_id}")
-            if data and not data.get("welcome_image_enabled"):
-                await write(f"/WelcomeV2/{guild_id}/welcome_image_enabled", True)
-        embed = discord.Embed(
-            title=f"{YES} Background Uploaded",
-            description=(
-                "Your background image is saved. Turn the welcome card on or off"
-                " in `/welcome settings`."
-            ),
-            color=discord.Color.green(),
-            timestamp=now(),
-        )
-        await interaction.followup.send(embed=embed)
 
 
 class OnWelcomeMemberJoin(commands.Cog):

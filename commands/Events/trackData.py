@@ -9,6 +9,7 @@ import discord
 
 from commands.Events.config import (
     CURRENCY_NAME,
+    CUSTOMIZE,
     MORA_CHEST_UPGRADE_TIMES,
     MORA_EMOTE,
     PRESTIGE_EMOTE,
@@ -110,7 +111,7 @@ async def animated_background(grant):
     await add_background_to_cosmetics(*member(grant), name)
     return (
         f"{head(grant)} Animated Inventory Background Unlocked 🖼️",
-        f"**Tier `{grant.tier}`:** You have unlocked **{name}**! Use {SlashCommand('customize')} to equip it in this server!",
+        f"**Tier `{grant.tier}`:** You have unlocked **{name}**! Open {CUSTOMIZE} to equip it in this server!",
     )
 
 
@@ -124,7 +125,7 @@ async def custom_gif_background(grant):
     )
     return (
         f"{head(grant)} Custom GIF Background Unlocked 🖼️",
-        f"**Tier `{grant.tier}`:** You can now upload and use a custom animated GIF background with {SlashCommand('customize')}!",
+        f"**Tier `{grant.tier}`:** You can now upload and use a custom animated GIF background in {CUSTOMIZE}!",
     )
 
 
@@ -133,7 +134,7 @@ async def font_unlock(grant):
     await upsert_cosmetics(*member(grant), selected_font_unlocked=True)
     return (
         f"{head(grant)} Custom Card Font Unlocked 🔤",
-        f"**Tier `{grant.tier}`:** You can now select an Elite Track font preset with {SlashCommand('customize')}!",
+        f"**Tier `{grant.tier}`:** You can now select an Elite Track font preset in {CUSTOMIZE}!",
     )
 
 
@@ -145,7 +146,7 @@ async def server_title(grant):
     await add_title_to_cosmetics(*member(grant), stamp, name)
     return (
         f"{head(grant)} Server Title Unlocked 📍",
-        f"**Tier `{grant.tier}`:** You have unlocked **{name}**! Use {SlashCommand('customize')} to equip it in this server!",
+        f"**Tier `{grant.tier}`:** You have unlocked **{name}**! Open {CUSTOMIZE} to equip it in this server!",
     )
 
 
@@ -155,7 +156,7 @@ async def frame(grant):
     await add_frame_to_cosmetics(*member(grant), name)
     return (
         f"{head(grant)} {'Static' if 'static' in grant.kind else '**Animated**'} Profile Frame Unlocked 👤",
-        f"**Tier `{grant.tier}`:** You have unlocked **{name.split('.')[0]}**! Use {SlashCommand('customize')} to equip it in this server!",
+        f"**Tier `{grant.tier}`:** You have unlocked **{name.split('.')[0]}**! Open {CUSTOMIZE} to equip it in this server!",
     )
 
 
@@ -164,7 +165,7 @@ async def accent_color(grant):
     await upsert_cosmetics(*member(grant), embed_color=True)
     return (
         f"{head(grant)} Custom Accent Color Unlocked 🎨",
-        f"**Tier `{grant.tier}`:** You can have a custom accent color on your inventory and profile card! Use {SlashCommand('customize')} to edit your favorite color!",
+        f"**Tier `{grant.tier}`:** You can have a custom accent color on your inventory and profile card! Open {CUSTOMIZE} to edit your favorite color!",
     )
 
 
@@ -173,7 +174,7 @@ async def custom_title(grant):
     await upsert_cosmetics(*member(grant), selected_custom_title_unlocked=True)
     return (
         f"{head(grant)} Custom Title Unlocked 📍",
-        f"**Tier `{grant.tier}`:** You can now set a custom text title with {SlashCommand('customize')}!",
+        f"**Tier `{grant.tier}`:** You can now set a custom text title in {CUSTOMIZE}!",
     )
 
 

@@ -131,24 +131,61 @@ def check(payload) -> None:
         assert all(row["type"] == 1 for row in rows), "a control is outside a row"
 
 
+# The parts a modal can hold besides text: what Discord calls each, and the most options it takes.
+MENU, BOX, UPLOAD, RADIO, CHECKS, CHECK = 3, 4, 19, 21, 22, 23
+OPTIONS = {MENU: (1, 25), RADIO: (2, 10), CHECKS: (1, 10)}
+
+
 def check_modal(data) -> None:
     """Refuses a modal Discord refuses."""
-    boxes = [one for one in flat(data["components"]) if one["type"] == 4]
-    assert 1 <= len(boxes) <= 5, "a modal holds 1 to 5 boxes"
+    rows = data["components"]
+    assert 1 <= len(rows) <= 5, "a modal holds 1 to 5 parts"
     assert 1 <= len(data["title"]) <= 45, "a modal title is 1 to 45 characters"
-    labels = {
-        one["component"]["custom_id"]: one
-        for one in data["components"]
-        if one["type"] == 18
-    }
-    for one in boxes:
-        named = labels.get(one["custom_id"], one)
-        assert 1 <= len(named["label"]) <= 45, "a box label is 1 to 45 characters"
+    for row in rows:
+        one = row["component"] if row["type"] == 18 else row["components"][0]
+        named = row if row["type"] == 18 else one
+        assert one["type"] == BOX or row["type"] == 18, "only a box may sit in a row"
+        assert 1 <= len(named["label"]) <= 45, "a label is 1 to 45 characters"
         assert len(named.get("description") or "") <= 100, "a description is over 100"
-        assert len(one.get("value") or "") <= one.get(
-            "max_length", 4000
-        ), "long default"
-        assert len(one.get("placeholder") or "") <= 100, "a placeholder is over 100"
+        if one["type"] == BOX:
+            assert len(one.get("value") or "") <= one.get(
+                "max_length", 4000
+            ), "long default"
+            assert len(one.get("placeholder") or "") <= 100, "a placeholder is over 100"
+        if one["type"] == UPLOAD:
+            low, high = one.get("min_values", 0), one.get("max_values", 1)
+            assert 0 <= low <= high <= 10 and high >= 1, "a field takes 1 to 10 files"
+            assert low or not one.get("required", True), "a required field needs a file"
+        if one["type"] in OPTIONS:
+            least, most = OPTIONS[one["type"]]
+            options = one["options"]
+            assert least <= len(options) <= most, "a wrong number of options"
+            values = [option["value"] for option in options]
+            assert len(values) == len(set(values)), "two options share a value"
+            for option in options:
+                assert 1 <= len(option["label"]) <= 100, "an option label is 1 to 100"
+                assert 1 <= len(option["value"]) <= 100, "an option value is 1 to 100"
+            picked = sum(bool(option.get("default")) for option in options)
+            many = one.get("max_values", 1) if one["type"] != RADIO else 1
+            assert picked <= many, "more options are picked than may be"
+
+
+def sent_part(one: dict, value) -> dict:
+    """Gives what Discord sends back for one part of a modal: text, the picked option or options, or a tick."""
+    sent = {"type": one["type"], "custom_id": one["custom_id"]}
+    if one["type"] == UPLOAD:
+        return {**sent, "values": value}
+    if one["type"] in (MENU, CHECKS):
+        values = [value] if isinstance(value, str) else list(value)
+        offered = {option["value"] for option in one["options"]}
+        assert set(values) <= offered, f"{values} is not offered"
+        return {**sent, "values": values}
+    if one["type"] == RADIO:
+        offered = {option["value"] for option in one["options"]}
+        assert value is None or value in offered, f"{value} is not offered"
+    if one["type"] == CHECK:
+        assert isinstance(value, bool), "a checkbox sends true or false"
+    return {**sent, "value": value}
 
 
 def mark(one: dict) -> str:
@@ -362,18 +399,41 @@ class Wire:
         """Gives the token of the interaction a message was first sent through."""
         return next(token for token, sent in self.originals.items() if sent == key)
 
-    async def submit(self, message, *values, who=AMY):
-        """Sends the modal that was opened last with these values typed in."""
+    def filled(self, *values) -> dict:
+        """Gives the data of the modal that was opened last with these values typed in, picked or ticked; a file is given as its name and content type, or None."""
         modal = self.modal()
-        rows = []
+        rows, files = [], {}
         for row, value in zip(modal["components"], values):
             box = row["component"] if row["type"] == 18 else row["components"][0]
-            sent = {"type": 4, "custom_id": box["custom_id"], "value": value}
+            if box["type"] == UPLOAD:
+                value = self.uploaded(value, files)
+            sent = sent_part(box, value)
             if row["type"] == 18:
                 rows.append({"type": 18, "component": sent})
             else:
                 rows.append({"type": 1, "components": [sent]})
         data = {"custom_id": modal["custom_id"], "components": rows}
+        return {**data, "resolved": {"attachments": files}} if files else data
+
+    def uploaded(self, file, files: dict) -> list:
+        """Gives the IDs a file field sends for a file, given as its name and content type, or for none, and keeps what Discord sends about the file."""
+        if not file:
+            return []
+        number = str(next(self.ids))
+        link = f"https://cdn/{number}"
+        files[number] = {
+            "id": number,
+            "filename": file[0],
+            "content_type": file[1],
+            "size": 4,
+            "url": link,
+            "proxy_url": link,
+        }
+        return [number]
+
+    async def submit(self, message, *values, who=AMY):
+        """Sends the modal that was opened last with these values."""
+        data = self.filled(*values)
         token = self.interaction(5, data, who, message)
         await self.settle()
         return token

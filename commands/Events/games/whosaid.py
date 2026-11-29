@@ -19,6 +19,7 @@ from commands.Events.games.common import (
 )
 from commands.Events.games.guess import GuessView
 from shared.Utility.replies import switch_off
+from utils.replies import failed
 
 MAX_SUBMISSIONS = 5
 SUBMISSION_WINDOW = 60
@@ -70,6 +71,10 @@ class WhoSaidThatModal(discord.ui.Modal, title=TITLE):
             return
         if full:
             await game.reveal()
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception):
+        """Tells the member the form failed and keeps the details in the log."""
+        await failed(interaction, error)
 
 
 class WhoSaidItView(discord.ui.View):

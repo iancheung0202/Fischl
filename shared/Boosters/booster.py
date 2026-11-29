@@ -293,6 +293,10 @@ class AutoResponseSetupModal(Modal, title="Auto Response Setup"):
         await interaction.response.defer(ephemeral=True)
         await self.panel.submit(interaction, self.response.value)
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception):
+        """Tells the member the form failed and keeps the details in the log."""
+        await failed(interaction, error)
+
 
 class AutoResponseApprovalView(View):
     """The staff buttons under an auto response request."""

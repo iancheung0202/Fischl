@@ -1136,7 +1136,7 @@ async def test_the_fields_screen_adds_a_field_and_goes_back(modals):
 
     async def typed_in(form):
         sent = press()
-        await typed(form, "Name", "Value", "n").on_submit(sent)
+        await typed(form, "Name", "Value", False).on_submit(sent)
         typed_in.sent = sent
 
     it = press()

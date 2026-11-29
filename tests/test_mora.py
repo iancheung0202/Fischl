@@ -3,7 +3,7 @@ import datetime
 import io
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 import pytest
@@ -28,11 +28,32 @@ class Role:
         self.id, self.mention, self.name = id, f"<@&{id}>", f"role{id}"
 
 
+class Picture:
+    """A member's avatar or avatar decoration on Discord."""
+
+    def __init__(self, url, data=b"picture"):
+        self.url, self.data, self.reads = url, data, 0
+
+    def with_size(self, size):
+        return self
+
+    def with_static_format(self, kind):
+        return self
+
+    async def read(self):
+        self.reads += 1
+        if self.data is None:
+            raise discord.NotFound(MagicMock(status=404), "gone")
+        return self.data
+
+
 class Member:
     def __init__(self, guild, id, roles=(), bot=False):
         self.guild, self.id, self.bot = guild, id, bot
         self.display_name, self.mention = f"Name{id}", f"<@{id}>"
         self.roles = list(roles)
+        self.display_avatar = Picture(f"avatar/{id}")
+        self.avatar_decoration = None
 
     def __eq__(self, other):
         return self.id == other.id
@@ -111,15 +132,6 @@ async def game(pool, monkeypatch, tmp_path):
 
     bot.get_channel = lambda id: SimpleNamespace(send=send)
     bot.get_cog = lambda name: None
-    bot.cards = []
-
-    async def draw(user, numbers, **look):
-        bot.cards.append((tuple(numbers), look))
-        card = io.BytesIO(b"card")
-        card.name = "profile.png"
-        return [card]
-
-    monkeypatch.setattr(mora, "profile_card", draw)
     bot.drawn = []
 
     async def render(draw, look, data):
@@ -131,6 +143,8 @@ async def game(pool, monkeypatch, tmp_path):
 
     monkeypatch.setattr(mora, "render", render)
     monkeypatch.setattr(mora, "icon_paths", no_icons)
+    monkeypatch.setattr(mora, "ensure_emote_asset", AsyncMock(return_value=None))
+    mora.DECORATIONS.clear()
     mora.PAYING.clear()
     bot.cog = mora.Mora(bot)
     return bot
@@ -243,7 +257,7 @@ def rows(game):
     ]
 
 
-TABS = ["Profile", "Stats", "Track", config.KINGDOM_NAME, "Settings"]
+TABS = ["Profile", "Stats", "XP", config.KINGDOM_NAME, "Settings"]
 LINKS = ["Earn Daily Rewards", "Elite Track"]
 
 
@@ -934,44 +948,55 @@ async def test_two_members_gifting_each_other_at_once_both_send(pool, monkeypatc
         assert sent == [True, True]
 
 
-async def test_mora_of_a_new_member_opens_on_the_profile_card(game):
+async def test_mora_of_a_new_member_opens_on_the_balance_card(game):
     sent, view = await open_mora(game)
     assert sent.deferred == {"thinking": True}  # acknowledged before anything is drawn
-    assert sent.followups[0][1]["files"] == []
-    assert pictures(view) == ["link/profile.png"]
+    assert [file.filename for file in sent.followups[0][1]["files"]] == ["home1.png"]
+    assert pictures(view) == ["attachment://home1.png"]
     assert notice(view) == []  # the picture carries everything
     assert labels(view) == [
-        ["Profile*", "Stats", "Track", config.KINGDOM_NAME, "Settings"],
+        ["Profile*", "Stats", "XP", config.KINGDOM_NAME, "Settings"],
         LINKS,
     ]
     menu = find(view, "mora:sub")
     assert [(o.label, o.value, o.default) for o in menu.options] == [
-        ("Overview", "home", True),
+        ("Balance", "home", True),
         ("Items", "items", False),
         ("Milestones", "milestones", False),
         (config.SIGIL_CURRENCY_NAME, "sigils", False),
     ]
-    numbers, look = game.cards[0]
-    assert numbers == ("0", "N/A", "0", "N/A", "0", "N/A", "0", "N/A")
-    more = look.pop("more")
-    assert look == {
-        "bg": None,
-        "profile_frame": None,
-        "accent_color_hex": None,
-        "font_name": None,
-        "title": None,
+    nothing = [(None, "0", "N/A"), (None, "0", "N/A")]
+    assert drawn(game, "draw_balance") == {
+        "name": "Balance",
+        "tone": mora.TONES["home"],
+        "who": ("Name20", "Server"),
+        "wears": None,
+        "wallets": [("This Server", nothing), ("All Servers", nothing)],
     }
-    assert more["items"] == [] and more["owned"] == 0
-    assert more["milestones"] == {"earned": 0, "total": 0, "next": None}
-    assert more["kingdom"] == {
-        "rank": "Subject",
-        "level": 0,
-        "part": 0,
-        "next": "Baron at Lv. 10",
-    }
-    assert more["sigils"]["today"] == 0 and more["sigils"]["cap"] == 60
+    look = game.drawn[-1][1]
+    assert look["avatar"] == b"picture" and look["decoration"] is None
+    assert look["moving"] is False and look["bg"] is None and look["frame"] is None
     tip = sent.followups[1]
     assert tip[0].startswith("💡 Tip:") and tip[1] == {"ephemeral": True}
+    assert "**Settings**, then **Customize**" in tip[0]
+
+
+async def test_the_strip_gets_the_avatar_and_what_the_member_wears_around_it(game):
+    worn = Picture("decoration/stars")
+    game.me.avatar_decoration = game.friend.avatar_decoration = worn
+    game.friend.display_avatar = Picture("avatar/gone", None)
+    _, view = await open_mora(game)
+    assert view.look["avatar"] == b"picture"
+    assert view.look["decoration"] == b"picture"
+    _, other = await open_mora(game, game.friend)
+    # An avatar that cannot be read is left out, and a decoration two members wear is read once.
+    assert other.look["avatar"] is None and other.look["decoration"] == b"picture"
+    assert worn.reads == 1 and list(mora.DECORATIONS) == ["decoration/stars"]
+    for spot in range(mora.DECORATIONS_KEPT):
+        game.me.avatar_decoration = Picture(f"decoration/{spot}")
+        await mora.decoration_of(game.me)
+    assert len(mora.DECORATIONS) == mora.DECORATIONS_KEPT
+    assert "decoration/stars" not in mora.DECORATIONS
 
 
 def test_rank_progress_runs_from_one_rank_to_the_next():
@@ -981,18 +1006,29 @@ def test_rank_progress_runs_from_one_rank_to_the_next():
     assert mora.rank_progress(300) == (1, "") and mora.rank_progress(9999) == (1, "")
 
 
-async def test_a_moving_profile_is_sent_as_its_banner_over_its_page(game, monkeypatch):
-    async def moving(user, numbers, **look):
-        pictures = [io.BytesIO(b"gif"), io.BytesIO(b"png")]
-        pictures[0].name, pictures[1].name = "profile.gif", "page.png"
-        return pictures
+async def test_a_look_that_moves_sends_the_strip_as_its_own_picture_on_every_page(
+    game, monkeypatch
+):
+    monkeypatch.setattr(mora, "moves", lambda background, frame: True)
+    sent, view = await open_mora(game)
+    files = [file.filename for file in sent.followups[0][1]["files"]]
+    assert files == ["strip.gif", "home1.png"]
+    assert pictures(view) == ["attachment://strip.gif", "attachment://home1.png"]
+    strip = drawn(game, "draw_strip")
+    assert (strip["title"], strip["who"]) == ("Balance", ("Name20", "Server"))
+    assert strip["tone"] == mora.TONES["home"]
+    sent = await press(game, view, "mora:graph")
+    files = [file.filename for file in sent.edits[0]["attachments"]]
+    assert files == ["strip.gif", "graph1.png"]
+    assert drawn(game, "draw_strip")["title"] == "Stats"
+    assert drawn(game, "draw_strip")["tone"] == mora.TONES["graph"]
+    await press(game, view, "mora:home")
+    await press(game, view, "mora:graph")
+    # The strip of a page is drawn once while the pages are open.
+    assert [draw for draw, _, _ in game.drawn].count("draw_strip") == 2
 
-    monkeypatch.setattr(mora, "profile_card", moving)
-    _, view = await open_mora(game)
-    assert pictures(view) == ["link/profile.gif", "link/page.png"]
 
-
-async def test_profile_shows_totals_items_milestones_title_and_kingdom(game):
+async def test_balance_shows_only_the_title_and_the_totals_and_the_lists_the_rest(game):
     pool = game.pool
     await earn(pool, USER, 5_000)
     await earn(pool, USER, 2_000, guild=11)
@@ -1016,20 +1052,20 @@ async def test_profile_shows_totals_items_milestones_title_and_kingdom(game):
     )
     await progress(pool, kingdom_schloss=3, kingdom_garten=2)
     _, view = await open_mora(game)
-    assert game.cards[0][0] == ("5,000", 2, "0", "N/A", "7,000", 2, "0", "N/A")
-    assert game.cards[0][1]["title"] == "The Brave"
-    more = game.cards[0][1]["more"]
-    assert more["items"] == [("@role501", 1, True), ("Sword", 2, False)]
-    assert more["owned"] == 3
-    assert more["milestones"]["earned"] == 1 and more["milestones"]["total"] == 2
-    assert (more["kingdom"]["rank"], more["kingdom"]["level"]) == ("Subject", 5)
-    assert more["kingdom"]["part"] == 0.5
+    shown = drawn(game, "draw_balance")
+    assert shown["wallets"] == [
+        ("This Server", [(None, "5,000", 2), (None, "0", "N/A")]),
+        ("All Servers", [(None, "7,000", 2), (None, "0", "N/A")]),
+    ]
+    assert shown["wears"] == "The Brave"
+    # Nothing else is under the balance: no items, milestone, rank or sigils of today.
+    assert set(shown) == {"name", "tone", "who", "wears", "wallets"}
 
     sent = await press(game, view, "mora:sub", choice="items")
     assert sent.deferred == {}  # acknowledged before the page is drawn
     assert view.state == "items" and pictures(view) == ["attachment://items1.png"]
     assert labels(view) == [
-        ["Profile*", "Stats", "Track", config.KINGDOM_NAME, "Settings"],
+        ["Profile*", "Stats", "XP", config.KINGDOM_NAME, "Settings"],
         LINKS,  # one page, so nothing to leaf through
     ]
     assert [o.default for o in find(view, "mora:sub").options] == [
@@ -1054,7 +1090,7 @@ async def test_profile_shows_totals_items_milestones_title_and_kingdom(game):
     assert rows(game) == [
         ("Rewards", "1 / 2 earned"),
         ("First Steps", "1,000"),
-        ("Big Spender", "10,000"),
+        ("Big Spender", "10K"),
     ]
     earned, ahead = drawn(game, "draw_list")["rows"][1:]
     assert earned["done"] is True and "part" not in earned
@@ -1064,14 +1100,14 @@ async def test_profile_shows_totals_items_milestones_title_and_kingdom(game):
     await press(game, view, "mora:sub", choice="sigils")
     listed = rows(game)
     assert listed[:3] == [
-        (mora.SIGIL_CURRENCY_NAME, None),
+        ("Wallet", None),
         ("Balance", "0"),
         ("Messages per Payout", "15-20"),
     ]
     assert listed[3][0] == "Today" and listed[3][1].startswith("Resets in ")
     assert listed[4] == ("Earned from chat", "0 / 60")
     await press(game, view, "mora:sub", choice="home")
-    assert view.state == "home" and pictures(view) == ["link/profile.png"]
+    assert view.state == "home" and pictures(view) == ["attachment://home1.png"]
 
 
 async def test_the_lists_of_a_member_with_nothing_say_so(game):
@@ -1101,14 +1137,7 @@ async def test_an_elite_members_cards_use_their_colour_font_and_background(
     assert look["bg"] == f"{tmp_path}/waves.gif" and look["frame"] == "gold"
     assert look["accent"] == mora.accent_of("ff0000")
     assert look["font"] == mora.resolve_font_path("Serif")
-    assert {**game.cards[0][1], "more": None} == {
-        "accent_color_hex": "ff0000",
-        "font_name": "Serif",
-        "bg": f"{tmp_path}/waves.gif",
-        "profile_frame": "gold",
-        "title": None,
-        "more": None,
-    }
+    assert look["avatar"] == b"picture" and look["moving"] is False
     assert view.to_components()[0]["accent_color"] == 0xFF0000
     assert find(view, "Elite Patron") and not find(view, "Elite Track")
     assert len(sent.followups) == 1  # no tip for a member who customized
@@ -1125,13 +1154,9 @@ async def test_the_five_pages_sit_in_one_row_and_the_open_one_is_blurple(game):
         assert labels(view)[0] == [name + "*" * (name == label) for name in TABS]
         assert not any(find(view, name).disabled for name in TABS)
         files = [file.filename for file in sent.edits[0]["attachments"]]
-        assert pictures(view) == (
-            ["link/profile.png"]
-            if state == "home"
-            else [f"attachment://{name}" for name in files]
-        )
+        assert files and pictures(view) == [f"attachment://{name}" for name in files]
         assert notice(view) == []
-    assert len(game.cards) == 1  # the profile card is drawn once and kept
+        assert view.state == mora.FIRST[state]
 
 
 async def test_someone_elses_press_on_a_page_gives_them_a_private_copy(game):
@@ -1141,8 +1166,8 @@ async def test_someone_elses_press_on_a_page_gives_them_a_private_copy(game):
     assert sent.edits == [] and view.state == "home"
     copy = sent.followups[0][1]
     assert copy["ephemeral"] and copy["view"] is not view
-    assert copy["view"].state == "track" and not copy["view"].own
-    assert [file.filename for file in copy["files"]] == ["track1.png", "track2.png"]
+    assert copy["view"].state == "quests" and not copy["view"].own
+    assert [file.filename for file in copy["files"]] == ["quests1.png"]
     await press(game, view, "mora:domain")
     refused = await press(
         game, view, "mora:upgrade", user=game.friend, choice="upgrade_schloss"
@@ -1194,8 +1219,10 @@ async def test_the_streak_is_on_stats_and_not_with_the_quests(game):
     _, view = await open_mora(game)
     await press(game, view, "mora:track")
     assert not find(view, "mora:restore")
-    assert "streak" not in drawn(game, "draw_track")
     assert "streak" not in drawn(game, "draw_quests")
+    await press(game, view, "mora:sub", choice="tiers")
+    assert not find(view, "mora:restore")
+    assert "streak" not in drawn(game, "draw_track")
     await press(game, view, "mora:graph")
     assert drawn(game, "draw_stats")["streak"]["restorable"] == 8
     assert labels(view)[1] == LINKS and find(view, "mora:restore")
@@ -1250,9 +1277,9 @@ async def test_a_broken_streak_is_restored_for_mora_from_stats(game):
     streak = drawn(game, "draw_stats")["streak"]
     assert (streak["current"], streak["longest"], streak["restorable"]) == (2, 8, 0)
     assert await balance(game.pool, USER) == 5_000
-    # The Profile page is drawn again after a payment, so it shows what is left.
+    # The Balance page is drawn again after a payment, so it shows what is left.
     await press(game, view, "mora:home")
-    assert len(game.cards) == 2 and game.cards[1][0][0] == "5,000"
+    assert drawn(game, "draw_balance")["wallets"][0][1][0][1] == "5,000"
     saved = await helperFunctions.get_chest_streaks(game.pool, GUILD, USER)
     assert saved == {"streak": 2, "max_streak": 8, "last_claimed": TODAY.isoformat()}
     await earn(game.pool, USER, 10_000, when=7)
@@ -1262,16 +1289,26 @@ async def test_a_broken_streak_is_restored_for_mora_from_stats(game):
     assert await balance(game.pool, USER) == 15_000
 
 
-async def test_track_page_has_the_tier_card_the_quests_card_and_every_tier(game):
+async def test_xp_has_quests_and_track_as_two_pages_and_every_tier_behind_track(game):
     await progress(game.pool, xp=1_500, prestige=2)
     _, view = await open_mora(game)
     await press(game, view, "mora:track")
-    assert pictures(view) == ["attachment://track1.png", "attachment://track2.png"]
+    assert view.state == "quests" and labels(view)[0][2] == "XP*"
+    assert pictures(view) == ["attachment://quests1.png"]
     assert labels(view)[1] == LINKS
-    assert [(o.label, o.value) for o in find(view, "mora:sub").options] == [
-        ("Track and Quests", "track"),
-        ("Every Tier", "tiers"),
+    assert [(o.label, o.value, o.default) for o in find(view, "mora:sub").options] == [
+        ("Quests", "quests", True),
+        ("Track", "tiers", False),
     ]
+    cycles = drawn(game, "draw_quests")["cycles"]
+    assert [cycle["name"] for cycle in cycles] == ["Daily", "Weekly", "Monthly"]
+    assert all(cycle["quests"] and cycle["reset"] for cycle in cycles)
+    assert "draw_track" not in [draw for draw, _, _ in game.drawn]
+
+    await press(game, view, "mora:sub", choice="tiers")
+    assert view.state == "tiers" and labels(view)[0][2] == "XP*"
+    assert pictures(view) == ["attachment://tiers1.png"]
+    assert game.drawn[-1][0] == "draw_track" and view.page == 0 and view.pages == 4
     track, real = drawn(game, "draw_track"), mora.get_current_track()
     reached = mora.tier_reached(real, 1_500)
     assert track["tier"] == f"Tier {reached}" and track["xp"] == 1_500
@@ -1290,20 +1327,16 @@ async def test_track_page_has_the_tier_card_the_quests_card_and_every_tier(game)
         "Accent color",
         "Prestige",
     ]
-    cycles = drawn(game, "draw_quests")["cycles"]
-    assert [cycle["name"] for cycle in cycles] == ["Daily", "Weekly", "Monthly"]
-    assert all(cycle["quests"] and cycle["reset"] for cycle in cycles)
-
     assert set(track["icons"]) == {"mora", "prestige", "chest"}
+    assert track["name"] == "Track"
 
-    await press(game, view, "mora:sub", choice="tiers")
-    assert view.state == "tiers" and labels(view)[0][2] == "Track*"
-    assert drawn(game, "draw_list")["title"] == "Every Tier"
-    # It opens on the page of the member's tier, between a first and a last page.
-    assert view.page == (reached - 1) // (mora.LIST_ROWS - 1) and view.pages == 3
-    assert labels(view)[1:] == [
-        [*LINKS, "mora:prev", f"{view.page + 1} / 3", "mora:next"],
-    ]
+    # Every tier is behind the Track card, on the pages the arrows turn.
+    assert labels(view)[1:] == [[*LINKS, "mora:prev", "1 / 4", "mora:next"]]
+    assert find(view, "mora:prev").disabled
+    await press(game, view, "mora:next")
+    assert view.page == 1 and game.drawn[-1][0] == "draw_list"
+    assert drawn(game, "draw_list")["title"] == "Track"
+    assert pictures(view) == ["attachment://tiers1.png"]
     pager = view.children[0].children[-2]
     assert isinstance(view.children[0].children[-1].children[0], discord.ui.Select)
     assert [(str(one.emoji), one.style) for one in pager.children[2:]] == [
@@ -1311,16 +1344,16 @@ async def test_track_page_has_the_tier_card_the_quests_card_and_every_tier(game)
         for mark in (panels.PREVIOUS_EMOJI, "None", panels.NEXT_EMOJI)
     ]
     assert not find(view, "mora:page").disabled
-    for answer, page in (("3", 2), ("9", 2), ("x", 2), ("1", 0)):
+    for answer, page in (("4", 3), ("9", 3), ("x", 3), ("1", 0)):
         asked = await press(game, view, "mora:page")
         assert asked.modals[0].title == "Jump to Page"
         assert asked.modals[0].box.default == f"{view.page + 1}"
         asked.modals[0].box._value = answer
         await asked.modals[0].on_submit(Sent(game, game.me, "mora:page"))
         assert view.page == page
-        assert find(view, "mora:next").disabled is (page == 2)
+        assert find(view, "mora:next").disabled is (page == 3)
         assert find(view, "mora:prev").disabled is (page == 0)
-    form, view.closed = panels.Jump(0, 3, view.land), True
+    form, view.closed = panels.Jump(0, 4, view.land), True
     form.box._value = "3"
     await form.on_submit(late := Sent(game, game.me, "mora:page"))
     assert view.page == 0 and late.edits == []
@@ -1329,11 +1362,12 @@ async def test_track_page_has_the_tier_card_the_quests_card_and_every_tier(game)
     while not find(view, "mora:prev").disabled:
         sent = await press(game, view, "mora:prev")
         assert sent.deferred == {} and sent.edits[0]["view"] is view
-    assert view.page == 0 and labels(view)[1][3] == "1 / 3"
+    assert view.page == 0 and labels(view)[1][3] == "1 / 4"
+    await press(game, view, "mora:next")
     assert rows(game)[0] == ("Free", None)
     assert drawn(game, "draw_list")["rows"][0]["middle"] == "Elite"
     seen = []
-    for page in range(view.pages):
+    for page in range(1, view.pages):
         listed = drawn(game, "draw_list")["rows"]
         assert listed[0] == {"head": "Free", "middle": "Elite", "repeat": True}
         seen += [row["lead"] for row in listed if row.get("lead")]
@@ -1431,7 +1465,7 @@ async def test_an_upgrade_is_paid_and_drawn(game, monkeypatch):
     again = await press(game, view, "mora:upgrade", choice="upgrade_schloss")
     assert again.said[0].startswith(NO) and await balance(game.pool, USER) == 100
     await press(game, view, "mora:home")
-    assert len(game.cards) == 2 and game.cards[1][0][0] == "100"
+    assert drawn(game, "draw_balance")["wallets"][0][1][0][1] == "100"
 
 
 async def test_settings_card_shows_each_choice_and_the_menu_turns_it(game):
@@ -1512,12 +1546,13 @@ async def test_every_page_fits_one_message_with_the_longest_real_data(
     game.me = await worst_case(game, monkeypatch)
     _, view = await open_mora(game)
     seen = []
-    for state in [*mora.TABS, *mora.LISTS]:
+    for state in ["graph", "domain", *(s for s in mora.PARENTS if s != "look")]:
         if state in mora.TABS:
             await press(game, view, f"mora:{state}")
         else:
             await press(game, view, f"mora:{mora.PARENTS[state]}")
             await press(game, view, "mora:sub", choice=state)
+        assert view.state == state
         while find(view, "mora:prev") and not find(view, "mora:prev").disabled:
             await press(game, view, "mora:prev")
         for _ in range(view.pages):
@@ -1528,15 +1563,24 @@ async def test_every_page_fits_one_message_with_the_longest_real_data(
             parts = sent["components"][0]["components"]
             for part in parts:
                 assert len(part.get("components", part.get("items"))) <= 5
-            # Always the page buttons, then the links with the arrows, then at most one menu.
-            kinds = [[one["type"] for one in part["components"]] for part in parts[-3:]]
-            assert [2] * 5 in kinds and kinds.index([2] * 5) + 1 < len(kinds)
-            assert kinds[-1] == [3] or len(kinds[-1]) in (2, 5)
+            # Always the page buttons, then the links with the arrows, then the pages inside the page and what it does, each a menu.
+            kinds = [
+                [one["type"] for one in part["components"]]
+                for part in parts
+                if "components" in part
+            ]
+            assert kinds[0] == [2] * 5 and kinds[1] in ([2] * 2, [2] * 5)
+            assert kinds[2:] in ([], [[3]], [[3], [3]])
+            assert all(
+                str(one["emoji"]["name"]) for one in parts[-len(kinds)]["components"]
+            )
             for menu in view.walk_children():
                 if isinstance(menu, Select):
                     assert len(menu.options) <= 25
                     assert all(len(o.label) <= 100 for o in menu.options)
                     assert all(len(o.description or "") <= 100 for o in menu.options)
+                    if menu.custom_id in ("mora:sub", "mora:restore", "mora:toggle"):
+                        assert all(o.emoji for o in menu.options)
             seen.append(
                 (state, view.page, [r.get("name") for r in rows_of(game, state)])
             )
@@ -1565,3 +1609,154 @@ async def test_pages_that_close_while_a_page_is_drawn_stay_closed(game, monkeypa
     monkeypatch.setattr(mora, "render", slow)
     late = await press(game, view, "mora:graph")
     assert late.edits == []
+
+
+def test_every_icon_is_set_in_one_place_and_falls_back_until_it_is_uploaded():
+    """Every tab, page and switch has an emoji; one without an id shows its plain one, one with an id shows the uploaded one."""
+    needed = set(mora.TABS) | {"balance", "restore", "another"}
+    needed |= {state for states in mora.SUBS.values() for state in states} - {"home"}
+    assert needed <= set(mora.EMOJIS) == set(mora.ICONS)
+    names = [name for name, _, _ in mora.EMOJIS.values()]
+    assert len(set(names)) == len(names)
+    for name, uid, plain in mora.EMOJIS.values():
+        assert 2 <= len(name) <= 32 and name.replace("_", "").isalnum()
+        assert plain and (uid == 0 or uid > 10**17)
+    for key, (name, uid, plain) in mora.EMOJIS.items():
+        shown = mora.ICONS[key]
+        assert shown == (discord.PartialEmoji(name=name, id=uid) if uid else plain)
+
+
+def test_the_kingdom_page_is_named_as_its_tab():
+    assert (
+        mora.TABS["domain"] == mora.NAMES["domain"] == config.KINGDOM_NAME == "Kingdom"
+    )
+
+
+async def test_a_place_everywhere_comes_from_one_count_kept_for_a_while(game):
+    await earn(game.pool, USER, 100)
+    await earn(game.pool, 5, 300)
+    assert await mora.standing(game.pool, "minigame_mora", "count", USER) == (100, 2)
+    await earn(game.pool, USER, 500, when=1_700_000_001)
+    with patch.object(mora, "count_everyone", wraps=mora.count_everyone) as count:
+        again = await mora.standing(game.pool, "minigame_mora", "count", USER)
+    assert again == (600, 1)  # the total is read now; the place needs no new count
+    assert not count.called
+
+
+async def test_an_old_count_is_given_at_once_and_made_again_behind(game):
+    await earn(game.pool, USER, 100)
+    await mora.standing(game.pool, "minigame_mora", "count", USER)
+    await earn(game.pool, 5, 300)
+    when, totals = mora.TOTALS["minigame_mora"]
+    mora.TOTALS["minigame_mora"] = (when - mora.TOTALS_LAST - 1, totals)
+    assert await mora.standing(game.pool, "minigame_mora", "count", USER) == (100, 1)
+    await mora.COUNTING["minigame_mora"]
+    assert await mora.standing(game.pool, "minigame_mora", "count", USER) == (100, 2)
+    assert mora.COUNTING == {}
+
+
+async def test_the_first_balance_uses_the_totals_read_with_the_look(game):
+    await earn(game.pool, USER, 100)
+    with patch.object(mora, "standings", wraps=mora.standings) as read:
+        sent, view = await open_mora(game)
+        assert read.call_count == 1
+        await view.lay("home")
+    assert read.call_count == 2  # a later Balance reads them again
+
+
+def test_every_emoji_has_a_fallback_no_other_shares():
+    shown = [fallback for _, _, fallback in mora.EMOJIS.values()]
+    assert len(set(shown)) == len(shown)
+    assert mora.NAMES["graph"] == "Stats" and mora.NAMES["switches"] == "Preferences"
+
+
+async def test_two_presses_at_once_draw_one_page_after_the_other(game, monkeypatch):
+    _, view = await open_mora(game)
+    controls, inside, most = mora.MoraView.controls, [], []
+
+    async def slow(self, pool):
+        inside.append(1)
+        most.append(len(inside))
+        await asyncio.sleep(0.02)
+        made = await controls(self, pool)
+        inside.pop()
+        return made
+
+    monkeypatch.setattr(mora.MoraView, "controls", slow)
+    first, second = await asyncio.gather(
+        press(game, view, "mora:graph"), press(game, view, "mora:domain")
+    )
+    assert max(most) == 1
+    assert len(first.edits) == len(second.edits) == 1
+    assert len(view.children) == 1 and view.state == "domain"
+    assert pictures(view) == ["attachment://domain1.png"]
+
+
+async def test_a_total_of_any_number_kind_or_none_is_counted(game):
+    from decimal import Decimal
+
+    pool = MagicMock()
+    pool.fetchval = AsyncMock(return_value=[None, Decimal(5), 7])
+    assert list(await mora.count_everyone(pool, "minigame_mora", "count")) == [0, 5, 7]
+    pool.fetchval = AsyncMock(return_value=None)  # nobody has an entry
+    assert list(await mora.count_everyone(pool, "minigame_mora", "count")) == []
+    statement = pool.fetchval.call_args.args[0]
+    assert "COALESCE(count, 0)" in statement and "::bigint" in statement
+    assert await mora.standing(game.pool, "minigame_mora", "count", USER) == (0, "N/A")
+
+
+async def test_a_count_that_fails_is_logged_once_and_the_old_one_stays(game, caplog):
+    await earn(game.pool, USER, 100)
+    await mora.standing(game.pool, "minigame_mora", "count", USER)
+    when, totals = mora.TOTALS["minigame_mora"]
+    mora.TOTALS["minigame_mora"] = (when - mora.TOTALS_LAST - 1, totals)
+    broken = MagicMock()
+    broken.fetchrow = game.pool.fetchrow
+    broken.fetchval = AsyncMock(side_effect=RuntimeError("down"))
+    with caplog.at_level("ERROR"):
+        assert await mora.standing(broken, "minigame_mora", "count", USER) == (100, 1)
+        await asyncio.sleep(0.05)
+    failed = [one for one in caplog.records if "Counting every" in one.getMessage()]
+    assert len(failed) == 1 and failed[0].exc_info[0] is RuntimeError
+    assert mora.COUNTING == {}
+
+
+async def test_opening_the_pages_reads_two_things_at_a_time_at_most(game, monkeypatch):
+    await earn(game.pool, USER, 100)
+    reading, most = [], []
+
+    def counted(read):
+        async def one(*given, **named):
+            reading.append(1)
+            most.append(len(reading))
+            try:
+                await asyncio.sleep(0.01)
+                return await read(*given, **named)
+            finally:
+                reading.pop()
+
+        return one
+
+    for name in ("get_cosmetics", "is_elite_active", "standing"):
+        monkeypatch.setattr(mora, name, counted(getattr(mora, name)))
+    await open_mora(game)
+    assert len(most) == 6 and max(most) == mora.OPEN_READS == 2
+
+
+async def test_a_members_entries_are_found_through_an_index_on_the_member(game):
+    found = await game.pool.fetchval(
+        "SELECT indexdef FROM pg_indexes WHERE indexname = 'idx_minigame_mora_uid'"
+    )
+    assert found.endswith("ON public.minigame_mora USING btree (uid)")
+
+
+def test_a_group_cut_by_a_page_goes_on_under_its_own_heading():
+    rows = [{"head": "Today"}, {"name": "a"}, {"head": "Roles"}]
+    rows += [{"name": str(spot)} for spot in range(5)]
+    first, second, third = mora.paged(rows, 4)
+    assert first == rows[:3] + rows[3:4]
+    assert second[0] == {"head": "Roles"} and len(second) == 4
+    assert third == [{"head": "Roles"}, {"name": "4"}]
+    # a page that starts on a heading gets no other one before it
+    split = [{"head": "A"}, {"name": "a"}, {"head": "B"}, {"name": "b"}]
+    assert mora.paged(split, 2) == [split[:2], split[2:]]

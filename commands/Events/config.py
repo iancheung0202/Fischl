@@ -15,6 +15,9 @@ except ImportError:
             return f"`/{self.name}`"
 
 
+# Where a member changes how their cards look.
+CUSTOMIZE = f"{SlashCommand('mora')}, **Settings**, then **Customize**"
+
 CURRENCY_NAME = "Mora"
 MORA_EMOTE = "<:MORA:1364030973611610205>"
 
@@ -209,7 +212,7 @@ VIEW_FULL_TRACK = f"| **[View Full Track](https://fischl.app/profile)**"
 TIPS = [
     "Send effortful messages to earn daily Mora chests 📦",
     f"Reach {SlashCommand('milestones')} to earn titles and roles 💎",
-    f"Use {SlashCommand('customize')} to add a custom inventory background and pin titles 🌆",
+    f"Open {CUSTOMIZE} to add a custom inventory background and pin titles 🌆",
     f"Hug your favorite people with {SlashCommand('hug')} 🫂",
     f"Check your inventory and all your stats with {SlashCommand('mora')} 🎉",
     f"Use {SlashCommand('gift')} to send Mora to your friends or even strangers! 🎁",
@@ -407,7 +410,7 @@ QUEST_DESCRIPTIONS = {
     "earn_big_mora": "Earn 10k+ Mora in one go",
     "gift_mora_unique": f"{SlashCommand('gift')} Mora to different members",
     "summon_minigame": f"{SlashCommand('summon')} a minigame",
-    "customize_profile": f"{SlashCommand('customize')} your profile",
+    "customize_profile": f"Customize your profile in {SlashCommand('mora')}",
     "purchase_items": f"Buy {SlashCommand('shop')} items with {SlashCommand('buy')}",
     "unlock_drop_packs": "Unlock Mora Drop packs",
     "upgrade_buildings": "Upgrade your Kingdom buildings 🏰",

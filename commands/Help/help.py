@@ -33,7 +33,6 @@ LINKS = (
     ("Website", "https://fischl.app/", "<a:globe:1366940841829994557>"),
 )
 PLAIN_MINIGAMES = (
-    "customize",
     "mora",
     "buy",
     "shop",

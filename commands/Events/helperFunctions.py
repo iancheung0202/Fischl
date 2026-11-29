@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS minigame_mora (
     count INTEGER DEFAULT 0,
     PRIMARY KEY (gid, uid, cid, timestamp)
 );
+CREATE INDEX IF NOT EXISTS idx_minigame_mora_uid ON minigame_mora (uid);
 CREATE TABLE IF NOT EXISTS minigame_inventory (
     uid BIGINT NOT NULL,
     gid BIGINT NOT NULL,

@@ -1470,3 +1470,50 @@ async def test_a_second_press_on_back_does_nothing_more(monkeypatch):
     assert loads == [panel] and not child.busy
     assert edits(first) == 1 and edits(second) == edits(third) == 0
     assert not panel.expired and not panel._timer.done()
+
+
+async def test_an_upload_form_hands_each_field_its_file_or_none_to_the_handler():
+    panel, _ = await opened()
+    got = []
+
+    async def keep(interaction, *files):
+        got.append(files)
+
+    fields = [panels.file("Picture", "A PNG"), panels.file("GIF", required=False)]
+    button = panel.form("Upload", "Files", fields, keep)
+    it = press()
+    await button.callback(it)
+    it.response.defer.assert_not_awaited()
+    form = it.response.send_modal.await_args.args[0]
+    parts = form.to_components()
+    assert form.title == "Files" and len(parts) == 2 <= 5
+    assert [(one["type"], one["label"], one.get("description")) for one in parts] == [
+        (18, "Picture", "A PNG"),
+        (18, "GIF", None),
+    ]
+    assert [
+        (f["type"], f["required"], f["min_values"], f["max_values"])
+        for f in (one["component"] for one in parts)
+    ] == [(19, True, 1, 1), (19, False, 0, 1)]
+    fields[0].component._values = ["a.png"]
+    sent = press()
+    await form.on_submit(sent)
+    sent.response.defer.assert_awaited_once()
+    assert got == [("a.png", None)] and edits(sent) == 1
+
+
+async def test_an_upload_form_that_fails_apologizes():
+    panel, _ = await opened()
+
+    async def broken(interaction, *files):
+        raise RuntimeError("no")
+
+    it = press()
+    await panel.form("Upload", "Files", [panels.file("File")], broken).callback(it)
+    form = it.response.send_modal.await_args.args[0]
+    sent = press()
+    try:
+        await form.on_submit(sent)
+    except RuntimeError as error:
+        await form.on_error(sent, error)
+    sent.followup.send.assert_awaited_once_with(panel.apology, ephemeral=True)

@@ -13,7 +13,7 @@ from discord.ext import commands
 from discord.ui import Button, ChannelSelect, Modal, Select, TextInput, View
 from firebase_admin import db
 
-from .panels import BACK, LIFETIME
+from .panels import BACK, LIFETIME, Form, answer, tick
 from .replies import NO, WENT_WRONG, YES, confirm, failed, switch_off, trouble
 
 SERVER_TEMPLATE_LIMIT = 25
@@ -225,7 +225,15 @@ class EmbedEditor:
         return editor
 
 
-class EmbedModal(Modal):
+class Asked(Modal):
+    """A form of the embed editor: a failure in it is told to the member and logged."""
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception):
+        """Tells the member the form failed and keeps the details in the log."""
+        await failed(interaction, error)
+
+
+class EmbedModal(Asked):
     """Asks for the embed's title, description, colour, footer text and author name."""
 
     def __init__(self, editor: EmbedEditor, title="Edit Embed"):
@@ -272,7 +280,7 @@ class EmbedModal(Modal):
         await interaction.response.defer()
 
 
-class MediaModal(Modal):
+class MediaModal(Asked):
     """Asks for the image, thumbnail, author icon and footer icon links."""
 
     def __init__(self, editor: EmbedEditor):
@@ -300,7 +308,7 @@ class MediaModal(Modal):
         await interaction.response.defer()
 
 
-class FieldModal(Modal):
+class FieldModal(Asked):
     """Asks for a field's name, value and whether it is inline; adds a field when no index is given."""
 
     def __init__(self, editor: EmbedEditor, field_index=None):
@@ -312,39 +320,27 @@ class FieldModal(Modal):
             if field_index is None
             else self.fields[field_index]
         )
-        self.add_item(
-            text_input(
-                "Field Name",
-                "Field title",
-                field["name"],
-                max_length=256,
-                required=True,
-            )
+        name = text_input(
+            "Field Name", "Field title", field["name"], max_length=256, required=True
         )
-        self.add_item(
-            text_input(
-                "Field Value",
-                "Field content",
-                field["value"],
-                max_length=1024,
-                required=True,
-                style=discord.TextStyle.paragraph,
-            )
+        value = text_input(
+            "Field Value",
+            "Field content",
+            field["value"],
+            max_length=1024,
+            required=True,
+            style=discord.TextStyle.paragraph,
         )
+        self.add_item(Form.explained(name, ""))
+        self.add_item(Form.explained(value, ""))
         self.add_item(
-            text_input(
-                "Inline (Y/N)",
-                "Y for inline, N for not inline",
-                "Y" if field["inline"] else "N",
-                max_length=1,
-                required=True,
-            )
+            tick("Inline", field["inline"], "Sits beside the fields next to it")
         )
 
     async def on_submit(self, interaction: discord.Interaction):
         """Adds the field or replaces the one being edited."""
-        name, value, inline = (c.value for c in self.children)
-        field = {"name": name, "value": value, "inline": inline.upper() == "Y"}
+        name, value, inline = (answer(one) for one in self.children)
+        field = {"name": name, "value": value, "inline": inline}
         if self.field_index is None:
             self.fields.append(field)
         else:
@@ -352,7 +348,7 @@ class FieldModal(Modal):
         await interaction.response.defer()
 
 
-class ButtonLinkModal(Modal):
+class ButtonLinkModal(Asked):
     """Asks for a link button's label, link and emoji; adds a link when no index is given."""
 
     def __init__(self, editor: EmbedEditor, link_index=None):
@@ -393,7 +389,7 @@ class ButtonLinkModal(Modal):
         await interaction.response.defer()
 
 
-class SaveModal(Modal):
+class SaveModal(Asked):
     """Asks for a name and saves the editor as a new template of the server."""
 
     def __init__(self, editor: EmbedEditor, is_save_as=False):
@@ -433,7 +429,7 @@ class SaveModal(Modal):
         )
 
 
-class WebhookModal(Modal):
+class WebhookModal(Asked):
     """Asks for the name and avatar a webhook post should carry."""
 
     def __init__(self):

@@ -390,35 +390,62 @@ def test_editor_merges_an_older_record_with_the_defaults():
     assert made.embed_data["fields"] == [] and made.button_links == []
 
 
-async def test_upload_refuses_a_file_that_is_not_an_image(firebase):
-    it = press()
-    await Welcome.welcome_upload.callback(
-        Welcome(client()), it, SimpleNamespace(content_type=None)
+def image_file(size=(64, 64), color=(0, 0, 0)):
+    """Stands in for an uploaded PNG of one color."""
+    raw = io.BytesIO()
+    Image.new("RGB", size, color).save(raw, "PNG")
+    return SimpleNamespace(
+        content_type="image/png", read=AsyncMock(return_value=raw.getvalue())
     )
-    assert it.response.send_message.call_args.args[0] == (
-        f"{module.NO} That file isn't an image. Upload a PNG or JPG."
+
+
+async def upload(file, panel=None):
+    """Turns the panel on if it is off, presses the background button and sends its form with `file`; gives the panel, the form and the interaction that sent it."""
+    if panel is None:
+        panel, _ = await opened()
+        if not panel.on:
+            await use(panel, control(panel, "Turn On"), tap())
+    label = "Replace Background" if panel.has_background else "Upload Background"
+    asked = tap()
+    await use(panel, control(panel, label), asked)
+    form = asked.response.send_modal.await_args.args[0]
+    form.boxes[0].component._values = [file]
+    sent = tap()
+    await form.on_submit(sent)
+    return panel, form, sent
+
+
+async def test_the_background_form_has_one_required_file_field(firebase):
+    _, form, _ = await upload(image_file())
+    (label,) = form.to_components()
+    assert form.title == "Card Background" and callable(form.on_error)
+    assert (label["type"], label["label"]) == (18, "Background Image")
+    assert label["description"] == "A PNG or JPG, cropped to 1024x576"
+    field = label["component"]
+    assert (field["type"], field["required"]) == (19, True)
+    assert (field["min_values"], field["max_values"]) == (1, 1)
+
+
+async def test_upload_refuses_a_file_that_is_not_an_image(firebase, fresh):
+    _, _, sent = await upload(SimpleNamespace(content_type=None))
+    sent.followup.send.assert_awaited_once_with(
+        f"{NO} That file isn't an image. Upload a PNG or JPG.", ephemeral=True
     )
+    assert not os.path.exists(f"{fresh}/{GUILD}.png")
 
 
 async def test_upload_crops_dims_and_turns_the_card_on(firebase, fresh):
     db.reference(f"/WelcomeV2/{GUILD}").set(modern())
-    raw = io.BytesIO()
-    Image.new("RGB", (2000, 500), (200, 100, 50)).save(raw, "PNG")
-    upload = SimpleNamespace(
-        content_type="image/png", read=AsyncMock(return_value=raw.getvalue())
-    )
-    it = press()
-    await Welcome.welcome_upload.callback(Welcome(client()), it, upload)
+    panel, _, sent = await upload(image_file((2000, 500), (200, 100, 50)))
     saved = Image.open(f"{fresh}/{GUILD}.png")
     assert saved.size == module.CARD_SIZE
     assert saved.convert("RGB").getpixel((5, 5)) == (120, 60, 30)
     assert db.reference(f"/WelcomeV2/{GUILD}/welcome_image_enabled").get() is True
-    done = it.followup.send.call_args.kwargs["embed"]
-    assert done.title == f"{module.YES} Background Uploaded"
-    assert done.description == (
-        "Your background image is saved. Turn the welcome card on or off in"
-        " `/welcome settings`."
+    sent.followup.send.assert_awaited_once_with(
+        f"{YES} Your background image is saved.", ephemeral=True
     )
+    assert texts(panel)[4:6] == [f"**Card:** {YES} On", "**Background:** Uploaded"]
+    assert "Replace Background" in labels(panel)
 
 
 async def test_upload_changes_only_the_flag(firebase, fresh):
@@ -426,12 +453,7 @@ async def test_upload_changes_only_the_flag(firebase, fresh):
     db.reference(f"/WelcomeV2/{GUILD}").set(dict(odd))
     old_records()
     before = (db.reference("/Welcome").get(), db.reference("/Welcome Content").get())
-    raw = io.BytesIO()
-    Image.new("RGB", (64, 64)).save(raw, "PNG")
-    upload = SimpleNamespace(
-        content_type="image/png", read=AsyncMock(return_value=raw.getvalue())
-    )
-    await Welcome.welcome_upload.callback(Welcome(client()), press(), upload)
+    await upload(image_file())
     saved = db.reference(f"/WelcomeV2/{GUILD}").get()
     assert saved == odd | {"welcome_image_enabled": True}
     after = (db.reference("/Welcome").get(), db.reference("/Welcome Content").get())
@@ -439,14 +461,18 @@ async def test_upload_changes_only_the_flag(firebase, fresh):
     assert not [name for name in os.listdir(fresh) if name.endswith(".tmp")]
 
 
-async def test_upload_without_a_message_creates_no_record(firebase):
-    raw = io.BytesIO()
-    Image.new("RGB", (64, 64)).save(raw, "PNG")
-    upload = SimpleNamespace(
-        content_type="image/png", read=AsyncMock(return_value=raw.getvalue())
-    )
-    await Welcome.welcome_upload.callback(Welcome(client()), press(), upload)
+async def test_upload_without_a_message_creates_no_record(firebase, fresh):
+    await upload(image_file())
     assert db.reference("/WelcomeV2").get() is None
+    assert os.path.exists(f"{fresh}/{GUILD}.png")
+
+
+async def test_a_background_is_replaced_from_the_panel(firebase, fresh):
+    db.reference(f"/WelcomeV2/{GUILD}").set(modern())
+    panel, _, _ = await upload(image_file(color=(200, 100, 50)))
+    await upload(image_file(color=(100, 200, 50)), panel)
+    saved = Image.open(f"{fresh}/{GUILD}.png").convert("RGB")
+    assert saved.getpixel((5, 5)) == (60, 120, 30)
 
 
 async def test_two_first_saves_at_once_leave_one_record_per_list(firebase):
@@ -594,11 +620,10 @@ async def test_settings_command_opens_the_panel_turned_off(firebase):
     assert labels(sent["view"]) == ["Turn On"]
 
 
-def test_the_commands_are_settings_and_upload_for_manage_server():
+def test_the_only_command_is_settings():
     commands = {one.name: one for one in Welcome.__cog_app_commands__}
-    assert sorted(commands) == ["settings", "upload"]
+    assert sorted(commands) == ["settings"]
     assert [one.name for one in commands["settings"].parameters] == []
-    assert [one.name for one in commands["upload"].parameters] == ["background_image"]
 
 
 async def test_turn_on_shows_empty_settings_and_saves_nothing(firebase):
@@ -611,7 +636,7 @@ async def test_turn_on_shows_empty_settings_and_saves_nothing(firebase):
         "**Channel:** Not set",
         "**Message:** Not written yet",
         f"**Card:** {NO} Off",
-        "**Background:** Not uploaded, add one with `/welcome upload`",
+        "**Background:** Not uploaded",
     ]
     assert notes(panel) == [NOTHING_SENT]
     assert labels(panel) == [
@@ -620,6 +645,7 @@ async def test_turn_on_shows_empty_settings_and_saves_nothing(firebase):
         "Edit Message",
         "Send Sample",
         "Turn On Card",
+        "Upload Background",
     ]
     assert db.reference("/").get() is None
     again, _ = await opened()
@@ -637,7 +663,7 @@ async def test_a_saved_server_shows_every_value(firebase, fresh):
         "**Channel:** <#50>",
         "**Message:** Hi {mention}",
         f"**Card:** {YES} On",
-        "**Background:** Uploaded, replace it with `/welcome upload`",
+        "**Background:** Uploaded",
     ]
     assert "Turn Off Card" in labels(panel)
     select = control(panel, "Select the welcome channel")
@@ -772,8 +798,8 @@ async def test_the_card_needs_a_background_to_turn_on(firebase, fresh):
     it = tap()
     await use(panel, control(panel, "Turn On Card"), it)
     it.followup.send.assert_awaited_once_with(
-        f"{NO} This server has no background image yet. Add one with"
-        " `/welcome upload` first.",
+        f"{NO} This server has no background image yet. Press **Upload Background**"
+        " first.",
         ephemeral=True,
     )
     assert saved() == modern()
@@ -782,7 +808,7 @@ async def test_the_card_needs_a_background_to_turn_on(firebase, fresh):
     assert saved() == modern() | {"welcome_image_enabled": True}
     assert texts(panel)[4:6] == [
         f"**Card:** {YES} On",
-        "**Background:** Uploaded, replace it with `/welcome upload`",
+        "**Background:** Uploaded",
     ]
     mirrored = list(db.reference("/Welcome").get().values())
     assert mirrored[0]["Welcome Image Enabled"] is True
@@ -798,22 +824,6 @@ async def test_a_card_left_on_without_a_background_can_be_turned_off(firebase):
     await use(panel, control(panel, "Turn Off Card"), it)
     it.followup.send.assert_not_awaited()
     assert saved() == modern()
-
-
-async def test_an_upload_shows_in_the_panel_after_the_next_press(firebase, fresh):
-    db.reference(f"/WelcomeV2/{GUILD}").set(modern())
-    panel, _ = await opened()
-    raw = io.BytesIO()
-    Image.new("RGB", (64, 64)).save(raw, "PNG")
-    upload = SimpleNamespace(
-        content_type="image/png", read=AsyncMock(return_value=raw.getvalue())
-    )
-    await Welcome.welcome_upload.callback(Welcome(client()), press(), upload)
-    await panel.refresh()
-    assert texts(panel)[4:6] == [
-        f"**Card:** {YES} On",
-        "**Background:** Uploaded, replace it with `/welcome upload`",
-    ]
 
 
 async def test_send_sample_reports_each_outcome(firebase):

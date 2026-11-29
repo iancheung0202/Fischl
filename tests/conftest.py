@@ -202,3 +202,13 @@ def timed_out_views_keep_their_controls(monkeypatch):
             continue
         if "on_timeout" in vars(view) and view.__module__.split(".")[0] != "discord":
             monkeypatch.setattr(view, "on_timeout", checked(view.on_timeout))
+
+
+@pytest.fixture(autouse=True)
+def no_kept_totals():
+    """Forgets everyone's counted totals, so one test's ranking never reaches the next."""
+    module = sys.modules.get("commands.Events.mora")
+    if module:
+        module.TOTALS.clear()
+        module.COUNTING.clear()
+    yield

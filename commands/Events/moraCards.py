@@ -1,39 +1,54 @@
-"""The drawn cards of the balance command and of /customize: the profile card and each page, all built from the base in cardBase."""
+"""The drawn cards of the balance command: each page and the moving strip over it, all built from the base in cardBase."""
 
+import functools
 import io
 import os
 
 from commands.Events.cardBase import (
+    AMBER,
+    ANEMO,
+    AVATAR,
     BANNER,
     BROWN,
     CREAM,
+    CRYO,
+    DENDRO,
     EDGE,
+    ELECTRO,
+    FIRST_PLACE,
+    FRAME_FOR,
     GAP,
+    GEO,
     GOLD,
     GREEN,
     HEAD,
+    HYDRO,
     INK,
-    NIGHT,
+    NAVY,
     PAPER,
+    PYRO,
+    RARITY,
     RED,
     ROW,
     RULE,
     SCALE,
+    SECOND_PLACE,
     SOFT,
+    THIRD_PLACE,
+    TINT,
     WIDTH,
     Card,
     accent_of,
     blend,
+    box,
     compact,
-    ensure_emote_asset,
-    light,
+    named,
     number,
     plain,
     px,
     readable,
-    render,
-    resolve_font_path,
     short,
+    worn,
 )
 from commands.Events.config import (
     DEFAULT_BG_PATH,
@@ -52,14 +67,58 @@ CURRENCY_EMOTE_ASSETS = {
     "global_sigils": GLOBAL_SIGIL_EMOTE,
 }
 INNER = WIDTH - EDGE * 2
-PROFILE_BANNER = 256  # the height a member's background is made for
-DEFAULT_AVATAR = "assets/DefaultIcon.png"
-AVATAR_AT = (40, 30)
-AVATAR_SIZE = 128
+# The plate of a place: the first three have their own colour.
+PLACES = {1: FIRST_PLACE, 2: SECOND_PLACE, 3: THIRD_PLACE}
+# The colour of each tab's pages, by the state its button opens.
+TONES = {
+    "home": GEO,
+    "graph": HYDRO,
+    "track": ELECTRO,
+    "domain": ANEMO,
+    "settings": CRYO,
+}
+BAR = 96  # the bar of a quest
+COUNT = 100  # the column of a quest's count
+# The colour of each cycle of quests, by its name.
+CYCLES = {"Daily": DENDRO, "Weekly": HYDRO, "Monthly": ELECTRO}
+# The tile of a quest by a word of its key: the sign drawn on it and the stars that colour it.
+QUEST_SIGNS = (
+    ("gift", ("pack", 4)),
+    ("hug", ("heart", 4)),
+    ("chest", ("chest", 2)),
+    ("mora", ("coin", 5)),
+    ("purchase", ("price", 5)),
+    ("pack", ("pack", 2)),
+    ("building", ("tower", 2)),
+    ("customize", ("colour", 4)),
+    ("summon", ("spark", 4)),
+    ("minigame", ("spark", 3)),
+)
+RANK_STEPS = (10, 50, 100, 150)  # the total levels a rank's band changes colour at
+# The tile of a setting by a word of its name: the sign drawn on it and the stars that colour it.
+SETTING_SIGNS = (
+    ("chest", ("chest", 5)),
+    ("minigame", ("spark", 4)),
+    ("sigil", ("coin", 4)),
+)
+TITLE = 34  # the line a member's title is written on
+WALLET = 58  # one currency of a wallet
 LIST_ROWS = 12
 GRAPH_POINTS = 400
+MOVING = 1.5  # how much larger than its layout a moving strip is drawn
+# The colour of each perk's number on Track, in the order they are drawn.
+GRAPH_FILL = 120  # how solid the fill under a graph's line is at its top, of 255
+# The tile of each record on Stats: the sign drawn on it and the stars that colour it.
+RECORD_SIGNS = {
+    "First played": ("title", 3),
+    "Active days": ("colour", 5),
+    "Minigame wins": ("spark", 4),
+    "Average daily": ("coin", 5),
+    "Largest day": ("coin", 4),
+    "Chests opened": ("chest", 2),
+}
+LOST = (255, 190, 176)  # a note of something broken, on a heading band
 FOOT = 22  # the room under the last section of a page
-ITEMS = 128  # the row of tiles of the profile's inventory
 # What a track reward is drawn as, by the words its name starts with or holds: the stars of its tile and the sign on it.
 REWARDS = (
     ("Prestige", 5, "prestige", ""),
@@ -107,57 +166,6 @@ def background_frames(path: str | None):
         return frames_of(DEFAULT_BG_PATH)
 
 
-def round_avatar(avatar: bytes | None):
-    """Gives the member's avatar cut to a circle at the size it is drawn, or the default icon for a member without one."""
-    from PIL import Image, ImageDraw
-
-    size = AVATAR_SIZE * SCALE
-    try:
-        picture = Image.open(io.BytesIO(avatar)).convert("RGBA")
-    except Exception:
-        picture = Image.open(DEFAULT_AVATAR).convert("RGBA")
-    picture = picture.resize((size, size), Image.LANCZOS)
-    mask = Image.new("L", (size * 2, size * 2), 0)
-    ImageDraw.Draw(mask).ellipse((0, 0, size * 2 - 1, size * 2 - 1), fill=255)
-    picture.putalpha(mask.resize((size, size), Image.LANCZOS))
-    return picture
-
-
-def draw_banner(card: Card, data: dict, art, avatar, ring, closed=True) -> None:
-    """Draws the top of the profile card on one frame of the member's background: avatar, frame, names and title."""
-    from PIL import Image
-
-    card.strip(art.convert("RGB"), PROFILE_BANNER)
-    title = card.named(data.get("title") or "")
-    x = AVATAR_AT[0] + AVATAR_SIZE + 32
-    behind = card.image.crop(px(x, 30, WIDTH, 130)).resize((1, 1), Image.BOX)
-    bright = light(behind.getpixel((0, 0)))
-    card.shade(0, 0, WIDTH, PROFILE_BANNER, (*NIGHT, min(190, 50 + int(bright * 0.55))))
-    card.fade(120, PROFILE_BANNER - 120, most=215 if title else 150)
-    card.image.paste(avatar, tuple(px(*AVATAR_AT)), avatar)
-    room = WIDTH - x - EDGE
-    name, size = card.shrink(card.named(data["name"]) or "Member", 45, room, 26)
-    color = readable(card.accent, NIGHT, 100) if card.accent else (255, 255, 255)
-    card.text(x, 82, name, size, color, "ls", True, NIGHT)
-    tint = blend(color, (232, 232, 232), 0.5)
-    username = card.fit(card.named(data["username"]), 24, room)
-    card.text(x, 118, username, 24, tint, "ls", True, NIGHT)
-    if title:
-        card.star(AVATAR_AT[0] + 10, 214, 9, GOLD)
-        text, size = card.shrink(title, 23, WIDTH - AVATAR_AT[0] - 30 - EDGE, 16)
-        card.text(
-            AVATAR_AT[0] + 30, 214, text, size, (247, 232, 196), "lm", True, NIGHT
-        )
-    card.trim(PROFILE_BANNER, closed)
-    if ring:
-        ring = ring.resize((ring.width * SCALE, ring.height * SCALE), Image.LANCZOS)
-        at = (
-            AVATAR_AT[0] * SCALE + (avatar.width - ring.width) // 2,
-            AVATAR_AT[1] * SCALE + (avatar.height - ring.height) // 2,
-        )
-        card.image.paste(ring, at, ring)
-
-
 def amount(value) -> str:
     """Gives a count as every card writes it; a value that is not a plain count is written as it came."""
     if isinstance(value, (int, float)):
@@ -166,167 +174,85 @@ def amount(value) -> str:
 
 
 def wallet(card: Card, x, y, w, name: str, rows: list):
-    """Draws one wallet: a heading over a row for each currency with its picture, amount and place."""
-    top = card.section(x, y, w, HEAD + len(rows) * 44 + 4, name)
+    """Draws one wallet: a heading over a row for each currency with its picture on a tile, the amount, in full while it fits at a smaller size, and the place."""
+    top = card.section(x, y, w, HEAD + len(rows) * WALLET + 4, name)
     for spot, (picture, have, place) in enumerate(rows):
-        middle = top + 24 + spot * 44
+        middle = top + 2 + WALLET / 2 + spot * WALLET
         if spot:
-            card.rule(x + 12, middle - 22, w - 24)
-        card.icon(picture, x + 14, middle - 15, 30)
-        place = f"#{amount(place)}" if place not in (None, "N/A", "") else ""
-        ranked = card.tag(x + w - 12, middle - 12, place, right=True) if place else 0
-        text, size = card.count(amount(have), 24, w - 70 - ranked, 17)
-        card.text(x + 54, middle, text, size, INK, "lm")
+            card.rule(x + 12, middle - WALLET / 2, w - 24)
+        card.tile(x + 12, middle - 22, 44, 5 if spot == 0 else 4, picture, bare=True)
+        ranked = 0
+        if place not in (None, "N/A", ""):
+            fill = PLACES.get(place, NAVY)
+            ranked = card.tag(
+                x + w - 12, middle - 12, f"#{amount(place)}", True, 14, fill
+            )
+        room = w - 90 - ranked
+        whole = f"{int(str(have).replace(',', '')):,}"
+        size = next((s for s in range(27, 18, -1) if card.width(whole, s) <= room), 0)
+        text, size = (whole, size) if size else card.count(amount(have), 27, room, 17)
+        card.text(x + 68, middle, text, size, INK, "lm")
 
 
-def progress(card: Card, x, y, w, h, name, big, small, part, note):
-    """Draws a small section with one number, what it counts, a bar and a note under it."""
-    top = card.section(x, y, w, h, name)
-    small, least = card.count(small, 14, w * 0.45)
-    room = w - 24 - card.width(small, least) - 8
-    text, size = card.count(big, 22, room, 14)
-    text = card.fit(text, size, room)
-    card.text(x + 12, top + 24, text, size, INK, "lm")
-    card.text(x + w - 12, top + 26, small, least, SOFT, "rm")
-    card.bar(x + 12, top + 46, w - 24, part or 0)
-    card.text(x + 12, top + 74, card.fit(note, 14, w - 24), 14, SOFT, "lm")
-
-
-def draw_items(card: Card, y, items: list, owned: int) -> None:
-    """Draws what the member bought as a row of tiles: pinned ones in gold, how many under each, and how many more there are on the last."""
-    note = f"{number(owned)} owned" if items else None
-    tall = HEAD + (ITEMS if items else 84)
-    top = card.section(EDGE, y, INNER, tall, "Inventory", note)
-    if not items:
-        return card.empty(EDGE, top, INNER, 84, "Nothing bought yet")
-    cell = (INNER - 16) / 6
-    for spot, (name, count, pinned) in enumerate(items[:6]):
-        left = EDGE + 8 + spot * cell
-        x, more = left + (cell - 56) / 2, len(items) - 5
-        if spot == 5 and len(items) > 6:
-            card.tile(x, top + 10, 56, 1, sign="blank")
-            card.text(x + 28, top + 38, f"+{number(more)}", 19, CREAM, "mm")
-            card.text(left + cell / 2, top + 88, "more", 13, SOFT, "ma")
-            continue
-        foot = f"x{number(count)}" if count > 1 else ""
-        card.tile(x, top + 10, 56, 5 if pinned else 3, None, foot)
-        if count <= 1:
-            card.diamond(x + 28, top + 10 + 56 + 8.5, 3, GOLD)
-        for row, line in enumerate(
-            card.wrap(card.named(name) or "Item", 13, cell - 8, 2)
-        ):
-            card.text(left + cell / 2, top + 88 + row * 16, line, 13, INK, "ma")
-
-
-def draw_more(card: Card, y, more: dict) -> None:
-    """Draws the lower half of the profile page: kingdom, milestones and sigils side by side, then what the member bought."""
-    wide = (INNER - GAP * 2) / 3
-    kingdom, goals, sigils = more["kingdom"], more["milestones"], more["sigils"]
-    progress(
-        card,
-        EDGE,
-        y,
-        wide,
-        122,
-        more["kingdom_name"],
-        kingdom["rank"],
-        f"Lv. {level_text(kingdom['level'])}",
-        kingdom.get("part", 1),
-        kingdom.get("next") or "Highest rank",
-    )
-    x = EDGE + wide + GAP
-    following = goals.get("next")
-    if following:
-        name, have, need = following
-        count = f"{number(have, have < need)} / {number(need)}"
-        note, part = card.named(name) or "Reward", have / need if need else 1
-    elif goals["total"]:
-        count, note, part = "", "Every one earned", 1
-    else:
-        count, note, part = "", "None in this server", 0
-    progress(
-        card,
-        x,
-        y,
-        wide,
-        122,
-        "Milestones",
-        f"{goals['earned']:,} / {goals['total']:,}",
-        count,
-        part,
-        note,
-    )
-    x += wide + GAP
-    progress(
-        card,
-        x,
-        y,
-        wide,
-        122,
-        f"{more['sigil_name']} Today",
-        number(sigils["today"], sigils["today"] < sigils["cap"]),
-        f"of {number(sigils['cap'])}",
-        sigils["today"] / sigils["cap"] if sigils["cap"] else 0,
-        f"Resets in {sigils['reset']}",
-    )
-    draw_items(card, y + 122 + GAP, more["items"], more["owned"])
-
-
-def profile_height(data: dict) -> int:
-    """Gives how tall the page under the profile's banner is."""
-    more = data.get("more")
-    tall = 16 + HEAD + 92 + FOOT
-    if more:
-        tall += GAP * 2 + 122 + HEAD + (ITEMS if more["items"] else 84)
-    return tall
-
-
-def draw_page(card: Card, y, data: dict) -> None:
-    """Draws the page under the profile's banner: the two wallets, and the rest of the profile when it is given."""
-    half = (INNER - GAP) / 2
-    for spot, (name, rows) in enumerate(data["wallets"]):
-        wallet(card, EDGE + spot * (half + GAP), y + 18, half, name, rows)
-    if data.get("more"):
-        draw_more(card, y + 18 + HEAD + 92 + GAP, data["more"])
-
-
-def draw_profile(look: dict, data: dict) -> list:
-    """Draws the profile card and gives its pictures: one PNG, or a moving banner as a GIF over the page as a PNG when the background or the frame moves."""
+def ring_frames(look: dict):
+    """Gives the frames of a member's profile frame at the size a strip draws it, with how long and how each is shown; one None without a frame."""
     from PIL import Image
 
-    avatar = round_avatar(data.get("avatar"))
+    path = f"{FRAMES_DIRECTORY}/{look['frame']}" if look.get("frame") else None
+    if not path or not os.path.exists(path):
+        return [worn(look)], [100], [2]
+    rings, durations, disposals = frames_of(path)
+    ratio = AVATAR * SCALE / FRAME_FOR
+    size = (round(rings[0].width * ratio), round(rings[0].height * ratio))
+    return [ring.resize(size, Image.LANCZOS) for ring in rings], durations, disposals
+
+
+@functools.lru_cache(maxsize=256)
+def moved(path: str, changed: float) -> bool:
+    """Says whether a picture file has frames that differ; `changed` is when the file was last written, so a new upload is read again."""
+    try:
+        frames = frames_of(path)[0]
+    except Exception:
+        return False
+    return any(frame.tobytes() != frames[0].tobytes() for frame in frames[1:])
+
+
+def moves(background: str | None, frame: str | None) -> bool:
+    """Says whether a member's strip moves: their background or their profile frame is a picture with frames that differ."""
+    paths = [background, f"{FRAMES_DIRECTORY}/{frame}" if frame else None]
+    return any(
+        moved(path, os.path.getmtime(path))
+        for path in paths
+        if path and os.path.exists(path)
+    )
+
+
+def draw_strip(look: dict, data: dict) -> io.BytesIO:
+    """Draws the strip over a page as a moving picture, for a member whose background or profile frame moves; the page is then sent without its own."""
+    from PIL import Image
+
     backgrounds, durations, disposals = background_frames(look.get("bg"))
-    ring_path = f"{FRAMES_DIRECTORY}/{look['frame']}" if look.get("frame") else None
-    rings, ring_durations, ring_disposals = [None], [100], [2]
-    if ring_path and os.path.exists(ring_path):
-        rings, ring_durations, ring_disposals = frames_of(ring_path)
+    rings, ring_durations, ring_disposals = ring_frames(look)
     if len(backgrounds) == 1:
         durations, disposals = ring_durations, ring_disposals
     total = len(backgrounds) if len(backgrounds) > 1 else len(rings)
-    moving = total > 1 and any(
-        frame.tobytes() != frames[0].tobytes()
-        for frames in (backgrounds, rings)
-        for frame in frames[1:]
-    )
-    tall = profile_height(data)
-    if not moving:
-        card = Card(PROFILE_BANNER + tall, look, PROFILE_BANNER)
-        draw_banner(card, data, backgrounds[0], avatar, rings[0])
-        draw_page(card, PROFILE_BANNER, data)
-        return [card.png("profile")]
 
-    def banners():
-        """Gives the banner of each frame at the size the background is stored in."""
+    def strips():
+        """Gives the strip of each frame, half again as large as it is laid out, in the 256 colours that keep its small bright parts."""
         for spot in range(total):
-            card = Card(PROFILE_BANNER, look, PROFILE_BANNER)
+            card = Card(BANNER, {**look, "tone": data.get("tone")}, BANNER)
             art, ring = backgrounds[spot % len(backgrounds)], rings[spot % len(rings)]
-            draw_banner(card, data, art, avatar, ring, closed=False)
-            yield card.image.resize((WIDTH, PROFILE_BANNER), Image.LANCZOS)
+            card.banner(art.convert("RGB"), data["title"], data["who"], ring, False)
+            size = (round(WIDTH * MOVING), round(BANNER * MOVING))
+            small = card.image.resize(size, Image.LANCZOS)
+            yield small.quantize(
+                256, Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE
+            )
 
-    banner, frames = io.BytesIO(), banners()
-    banner.name = "profile.gif"
+    strip, frames = io.BytesIO(), strips()
+    strip.name = "strip.gif"
     next(frames).save(
-        banner,
+        strip,
         format="GIF",
         save_all=True,
         append_images=frames,
@@ -335,10 +261,50 @@ def draw_profile(look: dict, data: dict) -> list:
         disposal=disposals,
         optimize=False,
     )
-    banner.seek(0)
-    page = Card(tall, look)
-    draw_page(page, 0, data)
-    return [banner, page.png("page")]
+    strip.seek(0)
+    return strip
+
+
+def draw_title(card: Card, y, title: str) -> None:
+    """Writes a member's title across the page between two gold lines, a star on either side of it."""
+    text, size = card.shrink(title, 21, INNER - 150, 15)
+    half = card.width(text, size) / 2
+    middle = y + TITLE / 2
+    card.text(WIDTH / 2, middle, text, size, BROWN, "mm")
+    for side in (-1, 1):
+        at = WIDTH / 2 + side * (half + 18)
+        card.star(at, middle, 7, GOLD)
+        end = WIDTH / 2 + side * (INNER / 2 - 6)
+        card.draw.line(px(at + side * 14, middle, end, middle), fill=GOLD, width=SCALE)
+        card.diamond(end, middle, 3, GOLD)
+
+
+def draw_balance(look: dict, data: dict) -> io.BytesIO:
+    """Draws the Balance page: the member's title when they wear one, then what they hold in this server and in every server; a sample bar under it when the page previews a look."""
+    title = named(data.get("wears") or "", look.get("font"))
+    lead = TITLE + 6 if title else 0
+    sample = (GAP + HEAD + 56) if data.get("sample") else 0
+    card = Card.page(
+        16 + lead + HEAD + 2 * WALLET + 4 + sample + FOOT,
+        look,
+        data["name"],
+        data["who"],
+        data.get("tone"),
+    )
+    y = BANNER + 18
+    if title:
+        draw_title(card, y, title)
+    y += lead
+    half = (INNER - GAP) / 2
+    for spot, (name, rows) in enumerate(data["wallets"]):
+        wallet(card, EDGE + spot * (half + GAP), y, half, name, rows)
+    if sample:
+        y += HEAD + 2 * WALLET + 4 + GAP
+        top = card.section(EDGE, y, INNER, HEAD + 56, "Preview")
+        card.text(EDGE + 16, top + 28, "Tier 12", 19, INK, "lm")
+        card.text(WIDTH - EDGE - 16, top + 28, "Tier 13", 19, SOFT, "rm")
+        card.bar(EDGE + 100, top + 21, INNER - 200, 0.62, h=14)
+    return card.png(data.get("file", "balance"))
 
 
 def grouped(rows: list, title: str) -> list:
@@ -355,7 +321,7 @@ def grouped(rows: list, title: str) -> list:
 
 
 def draw_row(card: Card, y, row: dict, wide: float, marked: bool) -> None:
-    """Draws one row of a list: a mark, a tier, a name, a middle column, then a date or a bar before the number on the right, which every row of its group keeps in one column."""
+    """Draws one row of a list: a mark, a small tile with the sign of what it is (gold with a star when pinned, grey when not earned), a tier, a name in its role's colour, a middle column, then a date or a bar before the number on the right, which every row of its group keeps in one column."""
     middle, x = y + ROW / 2, EDGE + 14
     color = SOFT if row.get("quiet") else INK
     if row.get("locked"):
@@ -364,18 +330,30 @@ def draw_row(card: Card, y, row: dict, wide: float, marked: bool) -> None:
     elif row.get("done") is not None:
         card.mark(x, middle - 9, 18, row["done"])
         x += 30
-    elif marked:
-        if row.get("pinned"):
-            card.star(x + 9, middle, 8, BROWN)
+    elif marked and not row.get("sign"):
         x += 30
+    if row.get("sign"):
+        sign, stars = row["sign"]
+        if row.get("pinned"):
+            sign, stars = None, 5
+        elif row.get("done") is False:
+            stars = 0
+        card.tile(x - 2, middle - 12, 24, stars, sign=sign, bare=True)
+        x += 32
     if row.get("lead"):
         card.text(x + 34, middle, row["lead"], 16, SOFT, "rm")
         x += 46
+    if row.get("tiles"):
+        stars, picture, sign = row["tiles"][0]
+        card.tile(x, middle - 11, 22, stars, picture, sign=sign, bare=True)
+        x += 30
     end = WIDTH - EDGE - 14
     if row.get("tag"):
         end -= card.tag(end, middle - 12, row["tag"], right=True) + 8
     note, size = card.count(plain(row.get("note", "")), 16, 230)
     card.text(end, middle, note, size, INK if row.get("strong") else SOFT, "rm")
+    if row.get("middle") is not None:
+        wide = card.width(note, size) if note else 0
     end -= wide + (14 if wide else 0)
     if "part" in row:
         card.bar(
@@ -388,15 +366,33 @@ def draw_row(card: Card, y, row: dict, wide: float, marked: bool) -> None:
         end -= card.width(aside, 15) + 14
     if row.get("middle") is not None:
         at = EDGE + INNER * 0.52
+        owned = row.get("elite", True)
+        if row.get("tiles"):
+            stars, picture, sign = row["tiles"][1]
+            card.tile(
+                at,
+                middle - 11,
+                22,
+                stars if owned else 0,
+                picture,
+                sign=sign,
+                bare=True,
+            )
+            at += 30
         text = card.fit(plain(row["middle"]), 16, end - at)
-        card.text(at, middle, text, 16, BROWN if row.get("elite", True) else SOFT, "lm")
+        card.text(at, middle, text, 16, BROWN if owned else SOFT, "lm")
+        at = EDGE + INNER * 0.52
         end = at - 12
     card.text(
         x,
         middle,
         card.fit(card.named(row["name"]) or "Unnamed", 17, end - x),
         17,
-        color,
+        (
+            readable(row["color"], PAPER, 110)
+            if row.get("color") and color == INK
+            else color
+        ),
         "lm",
     )
 
@@ -406,22 +402,25 @@ def draw_list(look: dict, data: dict) -> io.BytesIO:
     groups = grouped(data["rows"], data["title"])
     tall = sum(HEAD + len(rows) * ROW + 6 + GAP for _, rows in groups) - GAP
     card = Card.page(
-        16 + (tall if groups else HEAD + 84) + FOOT, look, data["title"], data["who"]
+        16 + (tall if groups else HEAD + 84) + FOOT,
+        look,
+        data["title"],
+        data["who"],
+        data.get("tone"),
     )
     y = BANNER + 18
     if not groups:
         top = card.section(EDGE, y, INNER, HEAD + 84, data.get("head", data["title"]))
         card.empty(EDGE, top, INNER, 84, data.get("empty", "Nothing here yet"))
     marked = any(
-        row.get("locked") or row.get("pinned") or row.get("done") is not None
-        for row in data["rows"]
+        row.get("locked") or row.get("done") is not None for row in data["rows"]
     )
     for head, rows in groups:
         top = card.section(
             EDGE, y, INNER, HEAD + len(rows) * ROW + 6, "", head.get("note")
         )
         leads = any(row.get("lead") for row in rows)
-        x = EDGE + (90 if leads else 44 if marked else 32)
+        x = EDGE + (90 if leads else 46)
         end = EDGE + INNER - 14
         if head.get("note"):
             end -= card.width(card.count(head["note"], 15, INNER * 0.55)[0], 15) + 16
@@ -441,6 +440,11 @@ def draw_list(look: dict, data: dict) -> io.BytesIO:
             ),
             default=0,
         )
+        if head.get("middle"):
+            card.draw.rectangle(
+                box(at - 10, top, EDGE + INNER - at + 9, len(rows) * ROW + 5),
+                fill=blend(GEO, PAPER, 0.8),
+            )
         for spot, row in enumerate(rows):
             if spot:
                 card.rule(EDGE + 12, top + 3 + spot * ROW, INNER - 24)
@@ -465,18 +469,51 @@ def smooth(history: list) -> list:
     return points[::step] + points[-1:] if step > 1 else points
 
 
-def ticks(labels: list) -> list:
-    """Gives the labels of an axis with the ones that would say the same thing twice left out: all of them, or only the first and the last, or only the first."""
-    if len(set(labels)) == len(labels):
-        return labels
-    if labels[0] != labels[-1]:
-        return [labels[0], *[None] * (len(labels) - 2), labels[-1]]
-    return [labels[0], *[None] * (len(labels) - 1)]
+def scale(low: float, high: float, most: int = 4) -> list:
+    """Gives the round amounts of an axis from the bottom up: steps of 1, 2, 2.5 or 5 times a power of ten, at most `most` of them, starting at or under `low`, zero included, and ending at or over `high`."""
+    import math
+
+    low, high = min(0, low), max(0, high)
+    if high == low:
+        high = low + 1
+    rough = (high - low) / most
+    power = 10 ** math.floor(math.log10(rough))
+    whole = float(high).is_integer() and float(low).is_integer()
+    for times in (1, 2, 2.5, 5, 10):
+        step = times * power
+        if whole and not float(step).is_integer():
+            continue
+        bottom, top = math.floor(low / step), math.ceil(high / step)
+        if top - bottom <= most:
+            break
+    step = int(step) if whole else step
+    return [
+        round(step * at, 9) if not whole else step * at for at in range(bottom, top + 1)
+    ]
+
+
+def dates(start: float, end: float) -> list:
+    """Gives the four dates under a graph, evenly spaced: the day, or the month and year over half a year; one that repeats the date before it is left out."""
+    import datetime
+
+    span = max(end - start, 1)
+    moments = [
+        datetime.datetime.fromtimestamp(start + span * step / 3, datetime.timezone.utc)
+        for step in range(4)
+    ]
+    if span > 180 * 86400:
+        names = [f"{mark:%b} {mark.year}" for mark in moments]
+    else:
+        names = [f"{mark:%b} {mark.day}" for mark in moments]
+    return [
+        name if not at or name != names[at - 1] else None
+        for at, name in enumerate(names)
+    ]
 
 
 def draw_graph(card: Card, x, y, w, h, history: list, currency: str, total, coin):
-    """Draws the line of a member's running total over time inside a section."""
-    import datetime
+    """Draws the line of a member's running total over time inside a section: round amounts up the side with a firmer line at zero, dates along the bottom, the line over a fill that fades down, and a diamond where it ends."""
+    from PIL import Image
 
     top = card.section(x, y, w, h, f"{currency} Earned", total)
     total = card.count(total, 15, w * 0.55)[0]
@@ -486,24 +523,17 @@ def draw_graph(card: Card, x, y, w, h, history: list, currency: str, total, coin
         return card.empty(x, top, w, h - HEAD, f"No {currency} earned yet")
     left, up, right, bottom = x + 74, top + 18, x + w - 22, y + h - 34
     start, end = points[0][0], points[-1][0]
-    low, high = min(0, min(v for _, v in points)), max(v for _, v in points)
-    span, tall = max(end - start, 1), max(high - low, 1)
-    moments = [
-        datetime.datetime.fromtimestamp(start + span * step / 3, datetime.timezone.utc)
-        for step in range(4)
-    ]
-    if span > 180 * 86400:
-        days = [f"{mark:%b} {mark.year}" for mark in moments]
-    else:
-        days = [f"{mark:%b} {mark.day}" for mark in moments]
-    amounts = ticks([short(low + tall * step / 3) for step in range(4)])
-    if end - start < 86400:
-        amounts = [amounts[0], None, None, amounts[-1]]
-    for step, (count, date) in enumerate(zip(amounts, ticks(days))):
-        level = bottom - (bottom - up) * step / 3
-        card.rule(left, level, right - left)
-        if count:
-            card.text(left - 10, level, count, 14, SOFT, "rm")
+    amounts = scale(min(v for _, v in points), max(v for _, v in points))
+    low, high = amounts[0], amounts[-1]
+    span, tall = max(end - start, 1), high - low
+    for amount in amounts:
+        level = bottom - (bottom - up) * (amount - low) / tall
+        if amount or not low:
+            card.rule(left, level, right - left)
+        else:
+            card.draw.line(px(left, level, right, level), fill=SOFT, width=SCALE)
+        card.text(left - 10, level, short(amount), 14, SOFT, "rm")
+    for step, date in enumerate(dates(start, end)):
         at = left + (right - left) * step / 3
         if date:
             card.text(at, bottom + 8, date, 14, SOFT, ("la", "ma", "ma", "ra")[step])
@@ -514,10 +544,28 @@ def draw_graph(card: Card, x, y, w, h, history: list, currency: str, total, coin
         )
         for moment, value in points
     ]
+    zero = bottom + (bottom - up) * low / tall
     if len(line) == 1:
-        line = [(left, line[0][1]), (right, line[0][1])]
-    ink = readable(card.accent, PAPER, 110) if card.accent else BROWN
-    card.shape([(line[0][0], bottom), *line, (line[-1][0], bottom)], (*ink, 46))
+        line = [(left, zero), (right, line[0][1])]
+    ink = readable(card.accent or card.tone, PAPER, 110)
+    shade = Image.new("L", card.image.size, 0)
+    from PIL import ImageDraw
+
+    ImageDraw.Draw(shade).polygon(
+        [
+            tuple(px(*point))
+            for point in [(line[0][0], zero), *line, (line[-1][0], zero)]
+        ],
+        fill=255,
+    )
+    fade = Image.linear_gradient("L").resize(
+        (card.image.width, round((bottom - up) * SCALE))
+    )
+    fade = fade.point(lambda value: round(GRAPH_FILL * (1 - value / 255 * 0.8)))
+    depth = Image.new("L", card.image.size, 0)
+    depth.paste(fade, (0, round(up * SCALE)))
+    shade = Image.composite(depth, Image.new("L", card.image.size, 0), shade)
+    card.image.paste(ink, (0, 0), shade)
     card.shape(line, None, ink, 3)
     card.diamond(*line[-1], 7, CREAM, ink, 2)
 
@@ -528,19 +576,22 @@ def chest_stars(spot: int, kinds: int) -> int:
 
 
 def draw_stats(look: dict, data: dict) -> io.BytesIO:
-    """Draws the Stats page: the earnings graph, six numbers, the chests opened by kind and the chest streak."""
+    """Draws the Stats page: the earnings graph, six numbers, the chests opened by kind, and the chest streak as tiles beside them: the days now, the best, and the price of a day when it is broken."""
     chests, streak = data["chests"], data["streak"]
     across = min(5, max(1, len(chests)))
     chest_rows = max(1, -(-len(chests) // across))
     named = any(len(chest) > 2 and chest[2] for chest in chests)
     step = 78 + (18 if named else 0)
-    low = HEAD + 14 + chest_rows * step + 4
-    low = max(low, HEAD + (148 if streak.get("restorable") else 104))
+    low = max(HEAD + 14 + chest_rows * step + 4, HEAD + 14 + 96 + 4)
     numbers = data["numbers"]
     grid = HEAD + -(-len(numbers) // 2) * ROW + 6
     graph = 236 if data["history"] else HEAD + 84
     card = Card.page(
-        16 + graph + GAP + grid + GAP + low + FOOT, look, "Statistics", data["who"]
+        16 + graph + GAP + grid + GAP + low + FOOT,
+        look,
+        data["name"],
+        data["who"],
+        data.get("tone"),
     )
     y, coin = BANNER + 18, streak.get("coin")
     draw_graph(
@@ -563,7 +614,14 @@ def draw_stats(look: dict, data: dict) -> io.BytesIO:
         if spot // 2:
             card.rule(x + 12, row, half - 24)
         card.stat(
-            x + 12, row, half - 24, name, value, note, coin if any(paid) else None
+            x + 12,
+            row,
+            half - 24,
+            name,
+            value,
+            note,
+            coin if any(paid) else None,
+            RECORD_SIGNS.get(name),
         )
 
     y += grid + GAP
@@ -582,40 +640,31 @@ def draw_stats(look: dict, data: dict) -> io.BytesIO:
             path,
             number(count),
         )
-        if name and name[0]:
-            text = card.fit(plain(name[0]), 13, cell - 6)
+        label = name[0] if name and name[0] else f"Chest {spot + 1}"
+        if named:
+            text = card.fit(plain(label), 13, cell - 6)
             card.text(left + cell / 2, at + 72, text, 13, SOFT, "ma")
     if not chests:
         card.empty(EDGE, top, wide, low - HEAD, "No chests here")
 
     x, w = EDGE + wide + GAP, INNER - wide - GAP
     broken = bool(streak.get("restorable"))
-    top = card.section(
-        x, y, w, low, "Chest Streak", "Broken" if broken else None, (240, 150, 130)
-    )
-    top += 0 if broken else (low - HEAD - 104) / 2
-    card.icon(streak.get("icon"), x + 14, top + 12, 36)
-    count, size = card.count(number(streak["current"]), 34, 110, 20)
-    card.text(x + 58, top + 31, count, size, RED if broken else INK, "lm")
-    unit = "day" if streak["current"] == 1 else "days"
-    card.text(x + 64 + card.width(count, size), top + 37, unit, 15, SOFT, "lm")
-    card.rule(x + 12, top + 58, w - 24)
-    card.icon(streak.get("best"), x + 14, top + 64, 30)
-    card.text(x + 54, top + 79, "Best", 15, SOFT, "lm")
-    best, size = card.count(number(streak["longest"]), 19, w - 110)
-    card.text(x + w - 14, top + 79, best, size, INK, "rm")
+    lost = f"{number(streak['restorable'], True)} lost" if broken else None
+    top = card.section(x, y, w, low, "Chest Streak", lost, LOST)
+    start = top + (low - HEAD - max(96, step)) / 2 + 3 if chest_rows == 1 else start
+    alive = streak["current"] > 0 and not broken
+    tiles = [
+        (streak.get("icon"), 5 if alive else 1, streak["current"], "Current"),
+        (streak.get("best"), 4, streak["longest"], "Best"),
+    ]
     if broken:
-        card.rule(x + 12, top + 100, w - 24)
-        card.text(x + 14, top + 122, "Restore", 15, SOFT, "lm")
-        days = f"x {number(streak['restorable'])}"
-        card.text(x + w - 14, top + 123, days, 15, SOFT, "rm")
-        card.price(
-            x + w - 22 - card.width(days, 15),
-            top + 122,
-            coin,
-            streak["price"],
-            room=w - 100 - card.width(days, 15),
-        )
+        tiles.append((coin, 2, streak["price"], "Per Day"))
+    cell = (w - 12) / len(tiles)
+    for spot, (picture, stars, count, name) in enumerate(tiles):
+        left = x + 6 + spot * cell
+        card.tile(left + (cell - 52) / 2, start, 52, stars, picture, number(count))
+        text, size = card.shrink(name, 13, cell - 2, 9)
+        card.text(left + cell / 2, start + 72, text, size, SOFT, "ma")
     return card.png("stats")
 
 
@@ -659,14 +708,20 @@ def draw_track(look: dict, data: dict) -> io.BytesIO:
     """Draws the season track: the season, tier and XP, the rewards ahead in a free and an elite lane, and the perks earned so far."""
     rows, perks = data["rewards"], data["perks"]
     if not data.get("season"):
-        card = Card.page(16 + HEAD + 84 + FOOT, look, "Season Track", data["who"])
+        card = Card.page(
+            16 + HEAD + 84 + FOOT, look, data["name"], data["who"], data.get("tone")
+        )
         top = card.section(EDGE, BANNER + 18, INNER, HEAD + 84, "Season")
         card.empty(EDGE, top, INNER, 84, "No season")
         return card.png("track")
     lanes = HEAD + 34 + 2 * 128 + 4
     grid = HEAD + -(-len(perks) // 4) * 62 + 4
     card = Card.page(
-        16 + 148 + GAP + lanes + GAP + grid + FOOT, look, "Season Track", data["who"]
+        16 + 148 + GAP + lanes + GAP + grid + FOOT,
+        look,
+        data["name"],
+        data["who"],
+        data.get("tone"),
     )
     y = BANNER + 18
     elite = data["elite"]
@@ -675,9 +730,9 @@ def draw_track(look: dict, data: dict) -> io.BytesIO:
         y,
         INNER,
         148,
-        card.named(data["season"]) or "Season",
-        "Elite" if elite else "Free",
+        card.fit(card.named(data["season"]) or "Season", 17, INNER - 120),
     )
+    card.tag(WIDTH - EDGE - 12, y + 5, "Elite" if elite else "Free", True, 13, elite)
     cells = (("Ends in", data["ends"]), ("XP", number(data["xp"])))
     part = INNER / len(cells)
     for spot, (name, value) in enumerate(cells):
@@ -697,7 +752,7 @@ def draw_track(look: dict, data: dict) -> io.BytesIO:
     card.text((left + right) / 2, middle + 20, words, 15, SOFT, "mm")
 
     y += 148 + GAP
-    top = card.section(EDGE, y, INNER, lanes, "Rewards Ahead")
+    top = card.section(EDGE, y, INNER, lanes, "Rewards")
     cell = (INNER - 70) / max(len(rows), 1)
     for spot, (tier, done, _, _) in enumerate(rows):
         middle = EDGE + 70 + spot * cell + cell / 2
@@ -715,7 +770,7 @@ def draw_track(look: dict, data: dict) -> io.BytesIO:
 
     y += lanes + GAP
     top = card.section(EDGE, y, INNER, grid, "Perks")
-    quarter = INNER / 4
+    quarter, tone = INNER / 4, readable(card.tone, PAPER, 105)
     for spot, (name, value) in enumerate(perks):
         x, row = EDGE + (spot % 4) * quarter, top + 6 + (spot // 4) * 62
         if spot % 4:
@@ -724,7 +779,18 @@ def draw_track(look: dict, data: dict) -> io.BytesIO:
             card.rule(EDGE + 12, row - 3, INNER - 24)
         locked = value == "Not unlocked"
         none = value.strip("+-%") == "0" or value == "Not set"
-        card.cell(x, row, quarter, name, "" if locked else value, SOFT if none else INK)
+        shade = accent_of(value) if len(value) == 6 and not none else None
+        card.cell(
+            x + (9 if shade else 0),
+            row,
+            quarter,
+            name,
+            "" if locked else value,
+            SOFT if none else tone,
+        )
+        if shade:
+            at = x + quarter / 2 - card.width(value, 21) / 2 - 6
+            card.diamond(at, row + 36, 8, shade, NAVY)
         if locked:
             card.lock(x + quarter / 2, row + 34, 22)
     return card.png("track")
@@ -732,56 +798,96 @@ def draw_track(look: dict, data: dict) -> io.BytesIO:
 
 def tally(have: int, goal: int) -> str:
     """Gives how far a quest is, both numbers written the same way: in full, or both short when either is large, an unfinished one rounded down so it never reads as done."""
-    if max(have, goal) < 100_000:
+    if max(have, goal) < 10_000:
         return f"{have:,} / {goal:,}"
     return f"{short(have, have < goal)} / {short(goal)}"
 
 
+def quest_sign(kind: str) -> tuple:
+    """Gives the sign and the stars of a quest's tile from its key; a star on blue for one it does not know."""
+    return next((look for word, look in QUEST_SIGNS if word in kind), (None, 3))
+
+
 def draw_quests(look: dict, data: dict) -> io.BytesIO:
-    """Draws the quests of the day, week and month, each a section of rows with a mark, a name, a bar and a count, the bars of the whole page in one column."""
+    """Draws the quests of the day, week and month, each a section: a row per quest with a mark, a name, a bar, a count and the XP it pays on a plate, then the bonus for finishing them all, with a diamond per quest. The bars, counts and plates of the whole page each share a column."""
     cycles = data["cycles"]
     tall = sum(HEAD + (len(cycle["quests"]) + 1) * ROW + 6 + GAP for cycle in cycles)
     card = Card.page(
-        16 + (tall - GAP if cycles else HEAD + 84) + FOOT, look, "Quests", data["who"]
+        16 + (tall - GAP if cycles else HEAD + 84) + FOOT,
+        look,
+        data["name"],
+        data["who"],
+        data.get("tone"),
     )
     y = BANNER + 18
     if not cycles:
-        top = card.section(EDGE, y, INNER, HEAD + 84, "Quests")
+        top = card.section(EDGE, y, INNER, HEAD + 84, "Season")
         card.empty(EDGE, top, INNER, 84, data["empty"], data.get("hint"))
-    end = WIDTH - EDGE - 14
-    counts = [
-        tally(have, goal) for cycle in cycles for _, have, goal, _ in cycle["quests"]
+    end = WIDTH - EDGE - 12
+    pays = [
+        f"+{number(cycle[kind])} XP" for cycle in cycles for kind in ("xp", "bonus")
     ]
-    bar = end - max([96, *(card.width(count, 16) + 16 for count in counts)]) - 150
+    plate = max([88, *(card.width(pay, 13) + 20 for pay in pays)])
+    count = end - plate - 14
+    bar = count - COUNT - BAR
     for cycle in cycles:
         quests = cycle["quests"]
-        note = f"+{number(cycle['xp'])} XP, {cycle['reset']}"
         top = card.section(
-            EDGE, y, INNER, HEAD + (len(quests) + 1) * ROW + 6, cycle["name"], note
+            EDGE,
+            y,
+            INNER,
+            HEAD + (len(quests) + 1) * ROW + 6,
+            cycle["name"],
+            cycle["reset"],
+            tone=CYCLES.get(cycle["name"]),
         )
-        for row, (name, have, goal, done) in enumerate(quests):
+        each = f"+{number(cycle['xp'])} XP"
+        open_ = card.band(CYCLES.get(cycle["name"]))
+        for row, (name, have, goal, done, *kind) in enumerate(quests):
             line = top + 3 + row * ROW
             if row:
                 card.rule(EDGE + 12, line, INNER - 24)
             middle = line + ROW / 2
-            card.mark(EDGE + 14, middle - 9, 18, done)
-            card.text(end, middle, tally(have, goal), 16, GREEN if done else INK, "rm")
-            card.bar(
-                bar,
-                middle - 5,
-                150,
-                have / goal if goal else 1,
-                GREEN if done else None,
-            )
-            text = card.fit(plain(name), 17, bar - 14 - (EDGE + 44))
-            card.text(EDGE + 44, middle, text, 17, SOFT if done else INK, "lm")
+            if done:
+                card.mark(EDGE + 12, middle - 11, 22, done)
+            else:
+                sign, stars = quest_sign(kind[0] if kind else "")
+                card.tile(EDGE + 11, middle - 12, 24, stars, sign=sign, bare=True)
+            card.tag(end, middle - 11.5, each, True, 13, GREEN if done else open_)
+            text, size = card.count(tally(have, goal), 16, COUNT - 6)
+            card.text(count, middle, text, size, GREEN if done else INK, "rm")
+            part = have / goal if goal else 1
+            card.bar(bar, middle - 5, BAR, part, GREEN if done else None)
+            text, size = card.shrink(plain(name), 17, bar - 10 - (EDGE + 44), 13)
+            card.text(EDGE + 44, middle, text, size, SOFT if done else INK, "lm")
         line = top + 3 + len(quests) * ROW
-        card.rule(EDGE + 12, line, INNER - 24)
+        middle = line + ROW / 2
         claimed = cycle["bonus_claimed"]
-        card.star(EDGE + 23, line + ROW / 2, 8, GREEN if claimed else GOLD)
-        card.text(EDGE + 44, line + ROW / 2, "All done", 16, SOFT, "lm")
+        finished = sum(bool(quest[3]) for quest in quests)
+        card.draw.rectangle(
+            [*px(EDGE + 1, line), *px(EDGE + INNER - 1, line + ROW + 2)],
+            fill=blend(GREEN if claimed else GOLD, PAPER, 0.78),
+        )
+        card.rule(EDGE + 12, line, INNER - 24)
+        card.star(EDGE + 23, middle, 8, GREEN if claimed else BROWN)
+        card.text(EDGE + 44, middle, "Bonus", 17, SOFT if claimed else INK, "lm")
+        step = min(26, BAR / max(len(quests), 1))
+        for spot in range(len(quests)):
+            at = bar + BAR / 2 + (spot - (len(quests) - 1) / 2) * step
+            if spot < finished:
+                card.diamond(at, middle, 7, GREEN)
+            else:
+                card.diamond(at, middle, 6, None, SOFT)
+        card.text(
+            count,
+            middle,
+            f"{finished} / {len(quests)}",
+            16,
+            GREEN if claimed else INK,
+            "rm",
+        )
         bonus = f"+{number(cycle['bonus'])} XP"
-        card.text(end, line + ROW / 2, bonus, 17, GREEN if claimed else BROWN, "rm")
+        card.tag(end, middle - 11.5, bonus, True, 13, GREEN if claimed else AMBER)
         y += HEAD + (len(quests) + 1) * ROW + 6 + GAP
     return card.png("quests")
 
@@ -796,6 +902,11 @@ def level_text(level: int) -> str:
     return f"{level:,}" if level < 100_000 else short(level)
 
 
+def rank_stars(level: int) -> int:
+    """Gives the stars that colour a kingdom's rank band by its total level: the lowest takes the page's own colour, gold from 150."""
+    return 1 + sum(level >= step for step in RANK_STEPS)
+
+
 def draw_kingdom(look: dict, data: dict) -> io.BytesIO:
     """Draws the kingdom: rank, total level and the way to the next rank, then each building with its level, perk, progress to the cap and next price."""
     buildings = data["buildings"]
@@ -805,28 +916,38 @@ def draw_kingdom(look: dict, data: dict) -> io.BytesIO:
         look,
         data["name"],
         data["who"],
+        data.get("tone"),
     )
-    y = BANNER + 18
+    y, stars = BANNER + 18, rank_stars(data["level"])
+    ramp = RARITY[stars][1] if stars > 1 else card.tone
     top = card.section(
-        EDGE, y, INNER, HEAD + 46, data["rank"], f"Lv. {level_text(data['level'])}"
+        EDGE,
+        y,
+        INNER,
+        HEAD + 46,
+        data["rank"],
+        f"Lv. {level_text(data['level'])}",
+        tone=ramp,
     )
     following = data.get("next") or "Highest rank"
     following = card.fit(following, 15, 260)
     card.text(WIDTH - EDGE - 14, top + 23, following, 15, SOFT, "rm")
     room = INNER - 28 - card.width(following, 15) - 14
-    card.bar(EDGE + 14, top + 17, room, data.get("part", 1), h=12)
+    card.bar(EDGE + 14, top + 17, room, data.get("part", 1), ramp, h=12)
     y += HEAD + 46 + GAP
     for building in buildings:
+        level = building["level"]
+        shade = RARITY[level_stars(level)][1] if level else card.tone
         card.draw.rectangle(
-            [*px(EDGE, y), *px(EDGE + INNER, y + tall)],
-            fill=PAPER,
-            outline=RULE,
+            box(EDGE, y, INNER, tall),
+            fill=blend(shade, PAPER, TINT),
+            outline=blend(shade, RULE, 0.55),
             width=SCALE,
         )
-        level = building["level"]
+        card.draw.rectangle(box(EDGE, y, 5, tall), fill=shade)
         foot = f"Lv. {level_text(level)}"
-        card.tile(EDGE + 10, y + 9, 60, level_stars(level), building["icon"], foot)
-        x, end = EDGE + 86, WIDTH - EDGE - 14
+        card.tile(EDGE + 14, y + 9, 60, level_stars(level), building["icon"], foot)
+        x, end = EDGE + 90, WIDTH - EDGE - 14
         capped, cap = building.get("capped"), building.get("cap")
         down = 0 if cap else 11
         priced = card.price(
@@ -851,82 +972,70 @@ def draw_kingdom(look: dict, data: dict) -> io.BytesIO:
             words = card.fit(building["perk"], 15, room)
             card.text(at, y + 54 + down, words, 15, BROWN, "lm")
         if cap:
-            card.bar(x, y + 72, INNER - 86 - 14 - 76, min(level, cap) / cap)
+            card.bar(x, y + 72, INNER - 90 - 14 - 76, min(level, cap) / cap, shade)
             card.text(end, y + 77, f"{min(level, cap)} / {cap}", 14, SOFT, "rm")
         y += tall + GAP
     return card.png("kingdom")
+
+
+def switch(card: Card, x, middle, on: bool) -> None:
+    """Draws whether something is on around a point: a green plate with a tick and On, or a pale plate edged in red with a cross and Off."""
+    left = x - 30
+    if on:
+        card.plate(left, middle - 12, 60, 24, GREEN, 5)
+        card.shape(
+            [(left + 10, middle), (left + 15, middle + 5), (left + 23, middle - 5)],
+            None,
+            CREAM,
+            2.5,
+        )
+        return card.text(left + 40, middle, "On", 15, CREAM, "mm")
+    card.plate(left, middle - 12, 60, 24, blend(RED, PAPER, 0.82), 5, RED)
+    for way in (1, -1):
+        card.shape(
+            [(left + 11, middle - 5 * way), (left + 21, middle + 5 * way)],
+            None,
+            RED,
+            2.5,
+        )
+    card.text(left + 40, middle, "Off", 15, RED, "mm")
 
 
 def draw_settings(look: dict, data: dict) -> io.BytesIO:
     """Draws the settings as a table: each switch for the member, for this channel, and whether it is active here."""
     rows = data["rows"]
     card = Card.page(
-        16 + HEAD + len(rows) * ROW + 6 + FOOT, look, "Settings", data["who"]
+        16 + HEAD + len(rows) * ROW + 6 + FOOT,
+        look,
+        data["name"],
+        data["who"],
+        data.get("tone"),
     )
     y = BANNER + 18
     card.section(EDGE, y, INNER, HEAD + len(rows) * ROW + 6, "Setting")
-    columns = [WIDTH - EDGE - 280, WIDTH - EDGE - 165, WIDTH - EDGE - 55]
+    columns = [WIDTH - EDGE - 300, WIDTH - EDGE - 168, WIDTH - EDGE - 50]
     heads = (
-        card.fit(card.named(data["you"]) or "You", 15, 104),
-        card.fit(data["channel"], 15, 104),
-        "Active",
+        card.shrink(card.named(data["you"]) or "You", 15, 126, 12),
+        card.shrink(data["channel"], 15, 126, 12),
+        ("Active", 15),
     )
-    for x, name in zip(columns, heads):
-        card.text(x, y + HEAD / 2, name, 15, CREAM, "mm")
+    for x, (name, size) in zip(columns, heads):
+        card.text(x, y + HEAD / 2, name, size, CREAM, "mm")
     y += HEAD + 3
     for spot, (name, *_, mine, channel) in enumerate(rows):
         top = y + spot * ROW
+        middle = top + ROW / 2
         if spot:
             card.rule(EDGE + 12, top, INNER - 24)
-        room = columns[0] - 62 - EDGE - 14
-        card.text(EDGE + 14, top + ROW / 2, card.fit(name, 17, room), 17, INK, "lm")
+        sign, stars = next(
+            (look for word, look in SETTING_SIGNS if word in name.lower()), (None, 3)
+        )
+        card.tile(EDGE + 12, middle - 12, 24, stars, sign=sign, bare=True)
+        room = columns[0] - 70 - EDGE - 46
+        card.text(EDGE + 46, middle, card.fit(name, 17, room), 17, INK, "lm")
         for x, on in zip(columns, (mine, channel, mine and channel)):
-            card.mark(x - 30, top + ROW / 2 - 10, 20, on)
-            card.text(
-                x + 2,
-                top + ROW / 2,
-                "On" if on else "Off",
-                16,
-                INK if on else SOFT,
-                "lm",
-            )
+            switch(card, x, middle, on)
     return card.png("settings")
-
-
-async def profile_card(
-    user,
-    numbers,
-    bg=None,
-    profile_frame=None,
-    accent_color_hex=None,
-    font_name=None,
-    title=None,
-    more=None,
-) -> list:
-    """Gives a member's profile card as named in-memory pictures, drawn off the event loop; `numbers` are the amount and place in the server's Mora and Sigils, then in the global ones."""
-    avatar = None
-    if user.avatar is not None:
-        avatar = await user.avatar.with_static_format("png").with_size(256).read()
-    paths = [
-        await ensure_emote_asset(emote, name)
-        for name, emote in CURRENCY_EMOTE_ASSETS.items()
-    ]
-    rows = list(zip(paths, numbers[::2], numbers[1::2]))
-    look = {
-        "bg": bg,
-        "frame": profile_frame,
-        "accent": accent_of(accent_color_hex),
-        "font": resolve_font_path(font_name),
-    }
-    data = {
-        "name": user.display_name,
-        "username": user.name,
-        "avatar": avatar,
-        "title": title,
-        "wallets": [("This Server", rows[:2]), ("All Servers", rows[2:])],
-        "more": more,
-    }
-    return await render(draw_profile, look, data)
 
 
 async def setup(bot):

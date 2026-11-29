@@ -300,7 +300,6 @@ async def test_utility_list_names_each_command():
 
 async def test_minigame_list():
     plain = [
-        "customize",
         "mora",
         "buy",
         "shop",

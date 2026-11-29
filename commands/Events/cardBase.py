@@ -11,7 +11,12 @@ import unicodedata
 
 import aiohttp
 
-from commands.Events.config import DEFAULT_BG_PATH, FONT_PATH, FONT_PRESETS
+from commands.Events.config import (
+    DEFAULT_BG_PATH,
+    FONT_PATH,
+    FONT_PRESETS,
+    FRAMES_DIRECTORY,
+)
 
 SCALE = 2  # cards are drawn at twice the size they are laid out in, so they stay sharp
 SMOOTH = (
@@ -20,13 +25,19 @@ SMOOTH = (
 WIDTH = 720  # the width of a member's background
 EDGE = 24
 GAP = 12
-BANNER = 88  # the strip of the member's background over a page
+BANNER = 96  # the strip of the member's background over a page
+AVATAR = 64  # the member's picture on the strip
+WORN = 1.2  # how much wider than the avatar an avatar decoration is
+FRAME_FOR = 128  # the avatar size a profile frame is made for
+DEFAULT_AVATAR = "assets/DefaultIcon.png"
 HEAD = 32  # a section's heading band
+MARKED = 0.15  # the part of a bar from which a diamond marks where it stands
 ROW = 38  # one row of a list
 
 PARCHMENT = (236, 229, 216)
 PAPER = (244, 239, 229)  # the lighter inside of a section
 RULE = (214, 203, 182)
+BAR_SLOT = (226, 217, 199)  # the unfilled part of a bar
 INK = (59, 66, 85)
 SOFT = (131, 122, 105)  # quiet text on parchment
 NAVY = (59, 66, 85)
@@ -39,6 +50,27 @@ BROWN = (156, 107, 50)  # gold as text on parchment
 GREEN = (118, 160, 52)
 RED = (204, 82, 68)
 # The top and bottom colour of an item tile, by its stars; 0 is a locked tile.
+# The seven elements, each the colour of one tab's pages: the star and the edge of its headings.
+PYRO = (239, 122, 53)
+HYDRO = (76, 194, 241)
+ANEMO = (116, 194, 168)
+ELECTRO = (198, 149, 235)
+DENDRO = (165, 200, 59)
+CRYO = (159, 214, 227)
+GEO = (250, 182, 50)
+BAND = 0.5  # how far a heading band is darkened from its tone
+TINT = 0.86  # how far a section's paper is from its tone
+# The plates of the first three places.
+# How hard a card is squeezed as a PNG, 0 to 9: 2 takes half the time of 6 for a file about a sixth larger.
+PNG_EFFORT = 2
+NAME_ROOM = (
+    240  # the width a long name keeps on a strip before the page's name is made smaller
+)
+STRIP_GAP = 28  # the least space between the page's name and the names on its right
+NAME_LIGHT = 175  # the least light a name in the accent has on a strip; its hue stays
+FIRST_PLACE = (214, 160, 52)
+SECOND_PLACE = (150, 160, 176)
+THIRD_PLACE = (176, 118, 78)
 RARITY = {
     0: ((104, 108, 116), (140, 144, 150)),
     1: ((111, 115, 121), (141, 145, 151)),
@@ -62,7 +94,15 @@ UNDRAWN = re.compile(
 LONG_NUMBER = re.compile(r"\d{1,3}(?:,\d{3}){2,}(?:\.\d+)?|\d{7,}(?:\.\d+)?")
 PART = re.compile(r"\s*(?:/|of)\s*\d")
 WORD = re.compile(r"[^\W\d_]{3,}")
-UNITS = ((10**15, "Q"), (10**12, "T"), (10**9, "B"), (10**6, "M"), (10**3, "K"))
+UNITS = (
+    (10**21, "Sx"),
+    (10**18, "Qi"),
+    (10**15, "Q"),
+    (10**12, "T"),
+    (10**9, "B"),
+    (10**6, "M"),
+    (10**3, "K"),
+)
 DRAW_LOCK = asyncio.Lock()  # one drawing at a time keeps memory flat
 
 
@@ -93,7 +133,7 @@ def named(text, path: str = None) -> str:
 
 
 def short(amount: float, down: bool = False) -> str:
-    """Writes an amount as 3.1Q, 2.4T, 1.5B, 1.5M, 20K or 300: one decimal under a hundred of a unit, none after, and never a .0. Rounded to the nearest, or down for an amount that must not look larger than it is."""
+    """Writes an amount as 4Sx, 2.5Qi, 3.1Q, 2.4T, 1.5B, 1.5M, 20K or 300: one decimal under a hundred of a unit, none after, and never a .0. Rounded to the nearest, or down for an amount that must not look larger than it is."""
     sign, amount = "-" * (amount < 0), abs(amount)
     for size, letter in UNITS:
         value = amount / size
@@ -345,6 +385,42 @@ def first_frame(path: str | None):
             return image.convert("RGB")
 
 
+def round_avatar(avatar: bytes | None, size: int = AVATAR):
+    """Gives the member's avatar cut to a circle at the size it is drawn, or the default icon for a member without one."""
+    from PIL import Image, ImageDraw
+
+    size *= SCALE
+    try:
+        picture = Image.open(io.BytesIO(avatar)).convert("RGBA")
+    except Exception:
+        picture = Image.open(DEFAULT_AVATAR).convert("RGBA")
+    picture = picture.resize((size, size), Image.LANCZOS)
+    mask = Image.new("L", (size * 2, size * 2), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, size * 2 - 1, size * 2 - 1), fill=255)
+    picture.putalpha(mask.resize((size, size), Image.LANCZOS))
+    return picture
+
+
+def worn(look: dict):
+    """Gives what a member wears around their avatar, still and at the size it is drawn: their profile frame, else their avatar decoration, else None."""
+    from PIL import Image
+
+    try:
+        if look.get("frame"):
+            with Image.open(f"{FRAMES_DIRECTORY}/{look['frame']}") as image:
+                ring = image.convert("RGBA")
+            ratio = AVATAR * SCALE / FRAME_FOR
+            size = (round(ring.width * ratio), round(ring.height * ratio))
+            return ring.resize(size, Image.LANCZOS)
+        if look.get("decoration"):
+            ring = Image.open(io.BytesIO(look["decoration"])).convert("RGBA")
+            side = round(AVATAR * WORN * SCALE)
+            return ring.resize((side, side), Image.LANCZOS)
+    except Exception:
+        return None
+    return None
+
+
 def cover(image, width: int, height: int):
     """Gives a picture scaled and cut around its middle to fill a size in layout units."""
     from PIL import Image
@@ -377,11 +453,11 @@ def corners(x, y, w, h, cut: float) -> list:
 
 
 @functools.lru_cache(maxsize=24)
-def tile_face(size: int, stars: int):
-    """Gives the face of an item tile: the gradient of its stars with the curved corner, over its navy foot, the four corners cut off."""
+def tile_face(size: int, stars: int, bare: bool = False):
+    """Gives the face of an item tile: the gradient of its stars with the curved corner, over its navy foot unless it is bare, the four corners cut off."""
     from PIL import Image, ImageDraw, ImageOps
 
-    w, foot = size * SCALE, round(size * 0.3) * SCALE
+    w, foot = size * SCALE, 0 if bare else round(size * 0.3) * SCALE
     big = (w * SMOOTH, (w + foot) * SMOOTH)
     top, bottom = RARITY[stars]
     shade = ImageOps.colorize(
@@ -425,7 +501,8 @@ class Card:
     def __init__(self, height: int, look: dict, top: int = 0):
         from PIL import Image, ImageDraw
 
-        self.height, self.top = height, top
+        self.height, self.top, self.look, self.cut = height, top, look, False
+        self.tone = look.get("tone") or GOLD
         self.font_path = look.get("font") or FONT_PATH
         self.accent = look.get("accent")
         self.fill = bar_fill(self.accent)
@@ -435,14 +512,30 @@ class Card:
             self.frame()
 
     @classmethod
-    def page(cls, height: int, look: dict, title: str, who: tuple):
-        """Gives a page: a strip of the member's background with the page's name, whose it is and where, over parchment as tall as its content."""
-        card = cls(BANNER + height, look, BANNER)
-        card.strip(first_frame(look.get("bg")), BANNER)
-        card.shade(0, 0, WIDTH, BANNER, (*NIGHT, 185))
-        card.trim(BANNER)
-        card.heading(title, who, BANNER)
+    def page(cls, height: int, look: dict, title: str, who: tuple, tone=None):
+        """Gives a page: a strip of the member's background with the page's name, whose it is and where, over parchment as tall as its content; `tone` is the colour of its tab."""
+        card = cls(BANNER + height, {**look, "tone": tone}, BANNER)
+        card.cut = bool(look.get("moving"))
+        if not card.cut:
+            card.banner(first_frame(look.get("bg")), title, who, worn(look))
         return card
+
+    def banner(self, art, title: str, who: tuple, ring=None, closed: bool = True):
+        """Draws the strip over a page on one frame of the member's background: their avatar with what they wear around it, the page's name, whose it is and where."""
+        self.strip(art, BANNER)
+        self.shade(0, 0, WIDTH, BANNER, (*NIGHT, 185))
+        self.trim(BANNER, closed)
+        middle = (BANNER - 4) / 2
+        avatar = round_avatar(self.look.get("avatar"))
+        self.ring(EDGE + AVATAR / 2, middle, AVATAR / 2)
+        self.image.paste(avatar, tuple(px(EDGE, middle - AVATAR / 2)), avatar)
+        if ring:
+            at = (
+                round((EDGE + AVATAR / 2) * SCALE - ring.width / 2),
+                round(middle * SCALE - ring.height / 2),
+            )
+            self.image.paste(ring, at, ring)
+        self.heading(title, who, BANNER)
 
     def named(self, text) -> str:
         """Gives a name as this card can draw it in the member's font or its own."""
@@ -460,7 +553,7 @@ class Card:
         for cx in (x, x + w):
             for cy in (y, y + h):
                 self.diamond(cx, cy, 6, PARCHMENT, GOLD)
-                self.diamond(cx, cy, 2.5, GOLD)
+                self.diamond(cx, cy, 2.5, self.tone)
 
     def strip(self, art, tall: int, y: int = 0):
         """Pastes a background across the card, cut to a height."""
@@ -484,23 +577,27 @@ class Card:
         self.draw.rectangle(box(0, y - 1.5 * (not mark), WIDTH, 1.5), fill=GOLD)
         if mark:
             self.diamond(WIDTH / 2, y - 1, 8, NAVY, GOLD)
-            self.diamond(WIDTH / 2, y - 1, 3, GOLD)
+            self.diamond(WIDTH / 2, y - 1, 3, self.tone)
 
     def heading(self, title: str, who: tuple, tall: int):
         """Writes a page's name on its strip beside a star, and whose it is and where on the right."""
         middle = (tall - 4) / 2
         name, place = self.named(who[0]) or "Member", self.named(who[1])
-        side = min(240, max(self.width(name, 17), self.width(place, 14)))
-        self.star(EDGE + 11, middle, 11, GOLD)
-        room = WIDTH - EDGE * 2 - 34 - side - 20
-        title, size = self.shrink(title, 30, room, 20)
-        self.text(EDGE + 32, middle, title, size, CREAM, "lm", True, NIGHT)
+        left = EDGE + AVATAR + 18
+        self.star(left + 11, middle, 11, self.tone)
         right = WIDTH - EDGE
+        most = right - left - 32 - STRIP_GAP
+        side = max(self.width(name, 17), self.width(place, 14))
+        title, size = self.shrink(title, 30, most - min(side, NAME_ROOM), 20)
+        self.text(left + 32, middle, title, size, CREAM, "lm", True, NIGHT)
+        room = most - self.width(title, size)
+        ink = readable(self.accent, (0, 0, 0), NAME_LIGHT) if self.accent else CREAM
+        lift = 10 if place else 0
         self.text(
-            right, middle - 10, self.fit(name, 17, 240), 17, CREAM, "rm", True, NIGHT
+            right, middle - lift, self.fit(name, 17, room), 17, ink, "rm", True, NIGHT
         )
         self.text(
-            right, middle + 12, self.fit(place, 14, 240), 14, CREAM, "rm", True, NIGHT
+            right, middle + 12, self.fit(place, 14, room), 14, CREAM, "rm", True, NIGHT
         )
 
     def width(self, text: str, size: int) -> float:
@@ -614,22 +711,39 @@ class Card:
         if outline:
             self.shape([*points, points[0]], None, outline, 1.5)
 
-    def head(self, x, y, w, text: str, note: str = None, color=GOLD) -> float:
-        """Draws a section's heading band: a star and a name on navy, a number or a note on the right; gives where the section's content starts."""
-        self.plate(x, y, w, HEAD, NAVY)
-        self.star(x + 18, y + HEAD / 2, 7, GOLD)
+    def band(self, tone=None) -> tuple:
+        """Gives the colour of a heading band: the page's tone, or another, darkened until cream reads on it."""
+        return blend(tone or self.tone, NIGHT, BAND)
+
+    def head(
+        self, x, y, w, text: str, note: str = None, color=CREAM, tone=None
+    ) -> float:
+        """Draws a section's heading band in the page's tone, or another: a star on a tab of the full tone, a name in cream, a number or a note on the right; gives where the section's content starts."""
+        tone = tone or self.tone
+        self.plate(x, y, w, HEAD, self.band(tone))
+        self.shape(
+            [(x + 6, y), (x + 38, y), (x + 30, y + HEAD), (x, y + HEAD), (x, y + 6)],
+            tone,
+        )
+        self.star(x + 17, y + HEAD / 2, 8, NIGHT)
         note, small = self.count(note or "", 15, w * 0.55)
-        room = w - 46 - (self.width(note, small) + 16 if note else 0)
-        self.text(x + 32, y + HEAD / 2, self.fit(text, 17, room), 17, CREAM, "lm")
+        room = w - 60 - (self.width(note, small) + 16 if note else 0)
+        self.text(x + 46, y + HEAD / 2, self.fit(text, 17, room), 17, CREAM, "lm")
         self.text(x + w - 14, y + HEAD / 2, note, small, color, "rm")
         return y + HEAD
 
-    def section(self, x, y, w, h, text: str, note: str = None, color=GOLD) -> float:
-        """Draws a section: its heading band over a lighter box with a thin edge; gives where its content starts."""
+    def section(
+        self, x, y, w, h, text: str, note: str = None, color=CREAM, tone=None
+    ) -> float:
+        """Draws a section: its heading band over a box of paper tinted with its tone, edged in it; gives where its content starts."""
+        tone = tone or self.tone
         self.draw.rectangle(
-            box(x, y + HEAD / 2, w, h - HEAD / 2), fill=PAPER, outline=RULE, width=SCALE
+            box(x, y + HEAD / 2, w, h - HEAD / 2),
+            fill=blend(tone, PAPER, TINT),
+            outline=blend(tone, RULE, 0.55),
+            width=SCALE,
         )
-        return self.head(x, y, w, text, note, color)
+        return self.head(x, y, w, text, note, color, tone)
 
     def rule(self, x, y, w):
         """Draws the thin line between two rows."""
@@ -643,10 +757,15 @@ class Card:
         self.diamond(middle, y, 5, None, GOLD)
         self.diamond(middle, y, 2, GOLD)
 
-    def stat(self, x, y, w, name: str, value: str, note: str = "", picture=None):
-        """Draws one row of a name and its number: a diamond, the name, the number on the right with its picture before it, a quiet note before that."""
+    def stat(
+        self, x, y, w, name: str, value: str, note: str = "", picture=None, sign=None
+    ):
+        """Draws one row of a name and its number: a small tile with a sign, or a diamond, the name, the number on the right with its picture before it, a quiet note before that."""
         middle = y + ROW / 2
-        self.diamond(x + 12, middle, 5, GOLD)
+        if sign:
+            self.tile(x + 1, middle - 11, 22, sign[1], sign=sign[0], bare=True)
+        else:
+            self.diamond(x + 12, middle, 5, readable(self.tone, PAPER, 40))
         value, size = self.count(value, 19, w * 0.5)
         self.text(x + w - 2, middle, value, size, INK, "rm")
         end = x + w - 2 - self.width(value, size) - 8
@@ -667,7 +786,7 @@ class Card:
         self.text(x + w / 2, y + 36, value, size, color, "mm")
 
     def bar(self, x, y, w, part: float, fill=None, h: float = 10):
-        """Draws a progress bar: a navy track with pointed ends, filled to a part, a diamond where it stands."""
+        """Draws a progress bar: a pale slot with pointed ends and a navy edge, filled from a least length to its end by the part, with a diamond where it stands once there is room for one; an empty bar is only the slot."""
         middle, tip = y + h / 2, h / 2
         track = [
             (x, middle),
@@ -677,26 +796,26 @@ class Card:
             (x + w - tip, y + h),
             (x + tip, y + h),
         ]
-        self.shape(track, NAVY)
+        self.shape(track, BAR_SLOT)
         part = max(0.0, min(1.0, part))
-        if part <= 0:
-            return
-        fill = fill or self.fill
-        end = x + max(h, w * part)
-        cut = min(end, x + w - tip)
-        self.shape(
-            [
-                (x + 2, middle),
-                (x + tip, y + 2),
-                (cut, y + 2),
-                (min(end, x + w - 2), middle) if end > cut else (cut, middle),
-                (cut, y + h - 2),
-                (x + tip, y + h - 2),
-            ],
-            fill,
-        )
-        if part < 1:
-            self.diamond(end, middle, h * 0.75, PAPER, NAVY)
+        if part > 0:
+            least, most = h * 1.2, w - tip - 1
+            end = x + (w if part == 1 else least + (most - least) * part)
+            cut = min(end, x + w - tip)
+            self.shape(
+                [
+                    (x, middle),
+                    (x + tip, y),
+                    (cut, y),
+                    (end, middle) if end > cut else (cut, middle),
+                    (cut, y + h),
+                    (x + tip, y + h),
+                ],
+                fill or self.fill,
+            )
+        self.shape([*track, track[0]], None, NAVY, 1.5)
+        if MARKED <= part < 1 and w * part >= h * 2:
+            self.diamond(min(end, x + w - tip - 2), middle, h * 0.6, PAPER, NAVY)
 
     def icon(self, path: str | None, x, y, size: int):
         """Pastes a picture, or a gold star when there is none."""
@@ -705,9 +824,20 @@ class Card:
             return self.image.paste(picture, tuple(px(x, y)), picture)
         self.star(x + size / 2, y + size / 2, size * 0.42, GOLD)
 
-    def tile(self, x, y, size, stars=3, picture=None, foot="", locked=False, sign=None):
-        """Draws an item tile: a picture or a drawn sign on the colour of its stars, over a navy foot with a number; grey with a padlock when locked. Gives its height."""
-        face = tile_face(size, 0 if locked else stars)
+    def tile(
+        self,
+        x,
+        y,
+        size,
+        stars=3,
+        picture=None,
+        foot="",
+        locked=False,
+        sign=None,
+        bare=False,
+    ):
+        """Draws an item tile: a picture or a drawn sign on the colour of its stars, over a navy foot with a number unless it is bare; grey with a padlock when locked. Gives its height."""
+        face = tile_face(size, 0 if locked else stars, bare)
         self.image.paste(face, tuple(px(x, y)), face)
         inner = round(size * 0.68)
         cx, cy = x + size / 2, y + size / 2
@@ -717,13 +847,15 @@ class Card:
             self.icon(picture, cx - inner / 2, cy - inner / 2, inner)
         else:
             self.sign(sign, cx, cy, size * 0.3)
+        if bare:
+            return size
         tall = round(size * 0.3)
         foot, small = self.count(foot, max(13, round(size * 0.2)), size - 6, 10)
         self.text(cx, y + size + tall / 2, foot, small, MIST if locked else CREAM, "mm")
         return size + tall
 
     def sign(self, name, cx, cy, r, fill=TILE_FOOT):
-        """Draws the sign of a kind of reward around a point: a ring, a pack, a ribbon, a picture, a letter, a drop of colour, a price tag; a star for any other."""
+        """Draws the sign of a kind of reward around a point: a ring, a pack, a ribbon, a picture, a letter, a drop of colour, a price tag, a heart, a chest, a coin, a tower, a spark; a star for any other."""
         if name == "frame":
             ring = [
                 (cx + r * dx, cy + r * dy)
@@ -810,6 +942,41 @@ class Card:
                 (*NAVY, 150),
                 r * 0.18,
             )
+        elif name == "heart":
+            self.shape(
+                [
+                    (cx, cy + r),
+                    (cx - r * 1.05, cy - r * 0.05),
+                    (cx - r * 0.95, cy - r * 0.7),
+                    (cx - r * 0.45, cy - r * 0.95),
+                    (cx, cy - r * 0.5),
+                    (cx + r * 0.45, cy - r * 0.95),
+                    (cx + r * 0.95, cy - r * 0.7),
+                    (cx + r * 1.05, cy - r * 0.05),
+                ],
+                fill,
+            )
+        elif name == "chest":
+            self.plate(cx - r, cy - r * 0.85, 2 * r, r * 0.75, fill, r * 0.3)
+            self.draw.rectangle(box(cx - r, cy + r * 0.05, 2 * r, r * 0.8), fill=fill)
+            self.diamond(cx, cy, r * 0.3, (*NAVY, 170))
+        elif name == "coin":
+            self.draw.ellipse(box(cx - r, cy - r, 2 * r, 2 * r), fill=fill)
+            self.diamond(cx, cy, r * 0.48, (*NAVY, 150))
+        elif name == "tower":
+            for dx in (-0.95, -0.25, 0.45):
+                self.draw.rectangle(
+                    box(cx + dx * r, cy - r, r * 0.5, r * 0.5), fill=fill
+                )
+            self.draw.rectangle(
+                box(cx - r * 0.95, cy - r * 0.6, r * 1.9, r * 1.6), fill=fill
+            )
+            self.draw.rectangle(
+                box(cx - r * 0.25, cy + r * 0.2, r * 0.5, r * 0.8), fill=(*NAVY, 150)
+            )
+        elif name == "spark":
+            self.star(cx - r * 0.15, cy + r * 0.1, r * 0.85, fill)
+            self.star(cx + r * 0.7, cy - r * 0.65, r * 0.4, fill)
         elif name != "blank":
             self.star(cx, cy, r * 0.95, fill)
 
@@ -845,12 +1012,13 @@ class Card:
         ]
         self.shape(bow, None, fill, size * 0.11)
 
-    def tag(self, x, y, text: str, right=False, size=14):
-        """Draws a small label, cream on a navy cut-corner plate; gives its width."""
+    def tag(self, x, y, text: str, right=False, size=14, fill=NAVY):
+        """Draws a small label on a cut-corner plate: cream on navy or on the colour given; night on the page's own colour when `fill` is True and on grey when it is False; gives its width."""
         w, h = self.width(text, size) + 20, size + 10
         x -= w * right
-        self.plate(x, y, w, h, NAVY, 5)
-        self.text(x + w / 2, y + h / 2, text, size, CREAM, "mm")
+        pale = fill in (True, False)
+        self.plate(x, y, w, h, (MIST, self.tone)[fill] if pale else fill, 5)
+        self.text(x + w / 2, y + h / 2, text, size, NIGHT if pale else CREAM, "mm")
         return w
 
     def empty(self, x, y, w, h, text: str, hint: str = None):
@@ -887,15 +1055,27 @@ class Card:
             left -= 8 + self.width(old, 15)
         return left
 
+    def ring(self, cx, cy, r):
+        """Draws the thin gold ring an avatar sits in."""
+        self.draw.ellipse(
+            px(cx - r - 3, cy - r - 3, cx + r + 3, cy + r + 3),
+            fill=(*NIGHT, 150),
+            outline=GOLD,
+            width=SCALE,
+        )
+
     def png(self, name: str) -> io.BytesIO:
-        """Gives the finished card as a named in-memory PNG."""
-        return saved(self.image, name)
+        """Gives the finished card as a named in-memory PNG; without its strip when that is sent on its own as a moving picture."""
+        image = self.image
+        if self.cut:
+            image = image.crop((0, self.top * SCALE, *image.size))
+        return saved(image, name)
 
 
 def saved(image, name: str) -> io.BytesIO:
     """Gives a picture as a named in-memory PNG."""
     data = io.BytesIO()
-    image.save(data, "PNG", optimize=False, compress_level=6)
+    image.save(data, "PNG", optimize=False, compress_level=PNG_EFFORT)
     data.name = f"{name}.png"
     data.seek(0)
     return data

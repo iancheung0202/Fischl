@@ -1,9 +1,13 @@
 """/mora and its drawn pages (profile, stats with the chest streak, track and quests, kingdom, settings, and the long lists under them), and /gift."""
 
+import array
 import asyncio
+import bisect
+import collections
 import contextlib
 import datetime
 import functools
+import io
 import os
 import time
 
@@ -25,11 +29,13 @@ from discord.ui import (
 from commands.Events.cardBase import (
     accent_of,
     day,
+    ensure_emote_asset,
     icon_paths,
     number,
     plain,
     render,
     resolve_font_path,
+    short,
     until,
 )
 from commands.Events.config import (
@@ -38,7 +44,6 @@ from commands.Events.config import (
     CURRENCY_NAME,
     DEFAULT_CHAT_MAX_CAP,
     DEFAULT_CHAT_MSG_RANGE,
-    DOMAIN_NAME,
     EMOTE_MAX_STREAK,
     EMOTE_STREAK,
     INVENTORY_BG_PATH,
@@ -88,14 +93,19 @@ from commands.Events.helperFunctions import (
     upsert_user_minigame_setting,
 )
 from commands.Events.moraCards import (
+    CURRENCY_EMOTE_ASSETS,
     LIST_ROWS,
+    TONES,
+    draw_balance,
     draw_kingdom,
     draw_list,
     draw_quests,
     draw_settings,
     draw_stats,
+    draw_strip,
     draw_track,
-    profile_card,
+    moves,
+    reward_look,
 )
 from commands.Events.quests import (
     QUEST_BONUS_XP,
@@ -113,8 +123,6 @@ from utils.replies import CANCELLED, NOT_YOURS, WENT_WRONG, Confirm, log, say
 
 FIXSTREAK_OWNER_ID = 692254240290242601
 STREAK_RESTORE_COST_PER_DAY = 10000
-# Images are sent here so a message can show them by link.
-IMAGE_CHANNEL = 1026968305208131645
 LAST_TIER = 31
 # The first building, which the others cannot outgrow, and the level a building's perk stops growing at.
 CASTLE = next(iter(BUILDINGS))
@@ -122,32 +130,69 @@ PERK_CAP = 50
 BONUS_TIER_XP = 2500
 # Seconds the tabs stay usable after the last press; Discord lets a message be edited for 900.
 LIFETIME = 840
-# The pages in order, by the state they open: the label and emoji of each button.
+# The emoji of every button and menu choice under the balance command, by what it stands for: the name of its picture in assets/emojis, the id it has as an application emoji of the bot, and what shows where that is 0. The one place they are set.
+EMOJIS = {
+    "home": ("mora_profile", 1576702298078576700, "🎒"),
+    "graph": ("mora_stats", 1576702321847566501, "📊"),
+    "track": ("mora_xp", 1576702330026463469, "🎖️"),
+    "domain": ("mora_kingdom", 1576702282433695984, "🏰"),
+    "settings": ("mora_settings", 1576702310401446038, "⚙️"),
+    "balance": ("mora_balance", 1576702266654859385, "💰"),
+    "items": ("mora_items", 1576702278335725720, "🎁"),
+    "milestones": ("mora_milestones", 1576702286393245886, "🏆"),
+    "sigils": ("mora_sigils", 1576702318362239198, "🔮"),
+    "quests": ("mora_quests", 1576702302062903489, "📜"),
+    "tiers": ("mora_track", 1576702326050258984, "🛤️"),
+    "switches": ("mora_preferences", 1576702294114697377, "🎚️"),
+    "look": ("mora_customize", 1576702274724434051, "🎨"),
+    "toggle_chest_spawn": ("mora_chests", 1576702270626865234, "🧰"),
+    "toggle_minigame_spawn": ("mora_minigames", 1576702290000220263, "🎲"),
+    "toggle_sigils_spawn": ("mora_sigil_drops", 1576702314457333760, "✨"),
+    "restore": ("mora_restore", 1576702305972125857, "🔥"),
+    "another": ("mora_another", 1576702262401699941, "✏️"),
+}
+ICONS = {
+    key: discord.PartialEmoji(name=name, id=uid) if uid else plain
+    for key, (name, uid, plain) in EMOJIS.items()
+}
+# The pages in order, by the tab that opens them: the label of each button.
 TABS = {
-    "home": ("Profile", "🎒"),
-    "graph": ("Stats", "📊"),
-    "track": ("Track", "🎖️"),
-    "domain": (KINGDOM_NAME, "🏰"),
-    "settings": ("Settings", "⚙️"),
+    "home": "Profile",
+    "graph": "Stats",
+    "track": "XP",
+    "domain": KINGDOM_NAME,
+    "settings": "Settings",
 }
 # The pages inside a page, by the page: the state and the name of each choice of its menu.
 SUBS = {
     "home": {
-        "home": "Overview",
+        "home": "Balance",
         "items": "Items",
         "milestones": "Milestones",
         "sigils": SIGIL_CURRENCY_NAME,
     },
-    "track": {"track": "Track and Quests", "tiers": "Every Tier"},
+    "track": {"quests": "Quests", "tiers": "Track"},
+    "settings": {"switches": "Preferences", "look": "Customize"},
 }
-# The page each state belongs to, and the name of each long list.
+# The page each state belongs to, the state each tab opens, and the name of each long list.
 PARENTS = {state: page for page, states in SUBS.items() for state in states}
-LISTS = {
-    state: name
-    for page, states in SUBS.items()
-    for state, name in states.items()
-    if state != page
+FIRST = {page: next(iter(SUBS.get(page, [page]))) for page in TABS}
+LISTS = {state: name for state, name in SUBS["home"].items() if state != "home"}
+# The name on the strip of each page that is not a long list.
+NAMES = {
+    "home": "Balance",
+    "graph": "Stats",
+    "quests": "Quests",
+    "tiers": "Track",
+    "domain": KINGDOM_NAME,
+    "switches": "Preferences",
+    "look": "Customize",
 }
+# The avatar decorations read lately, by their link; many members wear the same one.
+DECORATIONS = collections.OrderedDict()
+DECORATIONS_KEPT = 64
+# The numbers the card on Customize shows in place of the member's own.
+SAMPLE = ("69,420", "69", "6,767", "67") * 2
 # The most choices a menu holds, and the choice that asks for a number instead.
 OPTIONS = 25
 ANOTHER = "another"
@@ -184,6 +229,16 @@ RANK = """
         FROM {table} {where} GROUP BY uid
     ) ranked WHERE uid = $1
 """
+OWN = "SELECT SUM({amount}) AS total, COUNT(*) AS entries FROM {table} WHERE uid = $1"
+EVERYONE = """
+    SELECT array_agg(total ORDER BY total) FROM (
+        SELECT SUM(COALESCE({amount}, 0))::bigint AS total FROM {table} GROUP BY uid
+    ) summed
+"""
+OPEN_READS = 2  # how many reads one opening of the pages makes at a time
+# Everyone's totals across all servers by table, with when they were counted, and the counts being made now.
+TOTALS, COUNTING = {}, {}
+TOTALS_LAST = 300
 # The members, by server, whose streak restore or upgrade is being paid; a second one at once is turned away.
 PAYING = set()
 
@@ -211,16 +266,55 @@ def streak_state(saved: dict) -> tuple[int, int, bool]:
 
 async def standing(pool, table: str, amount: str, user_id: int, guild_id: int = None):
     """Gives a member's total in a table and their place among everyone; 0 and "N/A" with no entries."""
-    scope = ("WHERE gid = $2", guild_id) if guild_id else ("",)
-    statement = RANK.format(table=table, amount=amount, where=scope[0])
-    row = await pool.fetchrow(statement, user_id, *scope[1:])
+    if not guild_id:
+        return await everywhere(pool, table, amount, user_id)
+    statement = RANK.format(table=table, amount=amount, where="WHERE gid = $2")
+    row = await pool.fetchrow(statement, user_id, guild_id)
     return (row["total"] or 0, row["place"]) if row else (0, "N/A")
 
 
-async def image_link(client, file: discord.File) -> str:
-    """Posts an image in the image channel and gives its link."""
-    message = await client.get_channel(IMAGE_CHANNEL).send(file=file)
-    return message.attachments[0].proxy_url
+async def everywhere(pool, table: str, amount: str, user_id: int):
+    """Gives a member's total across all servers, read now, and their place among everyone's totals, which are counted again every few minutes."""
+    own = await pool.fetchrow(OWN.format(table=table, amount=amount), user_id)
+    if not own["entries"]:
+        return 0, "N/A"
+    total = own["total"] or 0
+    totals = await everyone(pool, table, amount)
+    return total, len(totals) - bisect.bisect_right(totals, total) + 1
+
+
+async def everyone(pool, table: str, amount: str):
+    """Gives every member's total across all servers, smallest first; an old count is given at once while a new one is made."""
+    kept = TOTALS.get(table)
+    if kept and time.monotonic() - kept[0] < TOTALS_LAST:
+        return kept[1]
+    if table not in COUNTING:
+        COUNTING[table] = asyncio.ensure_future(count_everyone(pool, table, amount))
+        COUNTING[table].add_done_callback(count_failed)
+    return kept[1] if kept else await asyncio.shield(COUNTING[table])
+
+
+async def count_everyone(pool, table: str, amount: str):
+    """Counts every member's total across all servers and keeps it."""
+    try:
+        found = await pool.fetchval(EVERYONE.format(table=table, amount=amount))
+        totals = array.array("q", (int(total or 0) for total in found or ()))
+        TOTALS[table] = (time.monotonic(), totals)
+        return totals
+    finally:
+        COUNTING.pop(table, None)
+
+
+def count_failed(count: asyncio.Future) -> None:
+    """Logs a count of everyone's totals that failed; members keep the older count meanwhile."""
+    if not count.cancelled() and count.exception():
+        log.error("Counting every member's total failed", exc_info=count.exception())
+
+
+async def gated(gate: asyncio.Semaphore, read):
+    """Makes a read once the gate lets it through, so only a few reads hold a connection at a time."""
+    async with gate:
+        return await read
 
 
 def tier_reached(track: list, xp: int) -> int:
@@ -260,6 +354,15 @@ def named(guild: discord.Guild, name) -> str:
     return f"@{role.name}" if role else "Deleted role"
 
 
+def marked(guild: discord.Guild, name, row: dict) -> dict:
+    """Gives a list row with the sign of its reward on a tile: a ribbon for a role, in the role's colour when it has one, a pack for anything else."""
+    role = guild.get_role(int(name)) if is_role(name) else None
+    color = getattr(getattr(role, "color", None), "value", 0)
+    if isinstance(color, int) and color:
+        row["color"] = ((color >> 16) & 255, (color >> 8) & 255, color & 255)
+    return {**row, "sign": ("title", 4) if is_role(name) else ("pack", 3)}
+
+
 def chosen_title(cosmetics: dict):
     """Gives the title a member picked, or None."""
     if cosmetics.get("selected_custom_title"):
@@ -286,10 +389,37 @@ def bought(items: list) -> list:
     ]
 
 
-async def look_of(pool, member: discord.Member) -> dict:
-    """Gives how a member's cards look: background, frame, accent colour and font, their embed colour, Elite and whether they customized."""
-    cosmetics = await get_cosmetics(pool, member.guild.id, member.id) or {}
-    elite = await is_elite_active(pool, member.id, member.guild.id)
+async def picture_of(asset) -> bytes | None:
+    """Gives a Discord picture as still PNG bytes, or None when it cannot be read."""
+    try:
+        return await asset.with_static_format("png").read()
+    except (discord.DiscordException, ValueError, TypeError):
+        return None
+
+
+async def decoration_of(member: discord.Member) -> bytes | None:
+    """Gives what a member wears around their avatar on Discord, or None; the last few are kept by their link."""
+    asset = member.avatar_decoration
+    if asset is None:
+        return None
+    if asset.url not in DECORATIONS:
+        DECORATIONS[asset.url] = await picture_of(asset)
+        while len(DECORATIONS) > DECORATIONS_KEPT:
+            DECORATIONS.popitem(last=False)
+    DECORATIONS.move_to_end(asset.url)
+    return DECORATIONS[asset.url]
+
+
+async def look_of(pool, member: discord.Member, gate=None) -> dict:
+    """Gives how a member's cards look: background, frame, accent colour and font, their embed colour, Elite and whether they customized; a gate shared with other reads limits how many run at once."""
+    gate = gate or asyncio.Semaphore(OPEN_READS)
+    cosmetics, elite, avatar, decoration = await asyncio.gather(
+        gated(gate, get_cosmetics(pool, member.guild.id, member.id)),
+        gated(gate, is_elite_active(pool, member.id, member.guild.id)),
+        picture_of(member.display_avatar.with_size(128)),
+        decoration_of(member),
+    )
+    cosmetics = cosmetics or {}
     color_hex = cosmetics.get("selected_embed_color_hex") if elite else None
     animated = cosmetics.get("selected_animated_background") if elite else None
     frame = cosmetics.get("selected_profile_frame")
@@ -301,12 +431,13 @@ async def look_of(pool, member: discord.Member) -> dict:
             background = f"{background}.gif"
     font_name = cosmetics.get("selected_font") if elite else None
     return {
+        "avatar": avatar,
+        "decoration": decoration,
+        "moving": await asyncio.to_thread(moves, background, frame),
         "bg": background,
         "frame": frame or None,
         "accent": accent_of(color_hex),
         "font": resolve_font_path(font_name),
-        "font_name": font_name,
-        "color_hex": color_hex,
         "color": discord.Color(int(color_hex, 16)) if color_hex else None,
         "elite": elite,
         "customized": bool(background or frame),
@@ -347,87 +478,44 @@ async def sigil_numbers(pool, member: discord.Member, channel) -> dict:
     }
 
 
-async def standings(pool, member: discord.Member) -> dict:
-    """Gives a member's total and place in each currency, by the currency."""
-    return {
-        "guild_mora": await standing(
-            pool, "minigame_mora", "count", member.id, member.guild.id
-        ),
-        "guild_sigils": await standing(
-            pool, "minigame_sigils", "earnings", member.id, member.guild.id
-        ),
-        "global_mora": await standing(pool, "minigame_mora", "count", member.id),
-        "global_sigils": await standing(pool, "minigame_sigils", "earnings", member.id),
-    }
-
-
-def milestone_numbers(milestones: list, items: list, totals: dict) -> dict:
-    """Gives how many milestones a member earned of how many, and the next one with how far they are."""
-    earned = {name for name, _, cost, *_ in items if cost == 0}
-    ahead = sorted(
-        (entry for entry in milestones if entry[1] not in earned),
-        key=lambda entry: entry[2],
+async def standings(pool, member: discord.Member, gate=None) -> dict:
+    """Gives a member's total and place in each currency, by the currency; the gate, shared with other reads, limits how many run at once."""
+    uid, gid = member.id, member.guild.id
+    gate = gate or asyncio.Semaphore(OPEN_READS)
+    found = await asyncio.gather(
+        gated(gate, standing(pool, "minigame_mora", "count", uid, gid)),
+        gated(gate, standing(pool, "minigame_sigils", "earnings", uid, gid)),
+        gated(gate, standing(pool, "minigame_mora", "count", uid)),
+        gated(gate, standing(pool, "minigame_sigils", "earnings", uid)),
     )
-    following = None
-    if ahead:
-        _, reward, threshold, currency = ahead[0]
-        have = int(totals.get(currency, totals["guild_mora"])[0])
-        following = (reward, min(have, threshold), threshold)
-    return {
-        "earned": len(milestones) - len(ahead),
-        "total": len(milestones),
-        "next": following,
-    }
+    return dict(
+        zip(("guild_mora", "guild_sigils", "global_mora", "global_sigils"), found)
+    )
 
 
-async def profile_page(client, member: discord.Member, channel, look: dict) -> list:
-    """Gives the links of the Profile page's pictures: the profile card, as one picture or as a moving banner over the rest."""
-    pool, guild = client.pool, member.guild
-    totals = await standings(pool, member)
+async def wallets(numbers) -> list:
+    """Gives the two wallets a Balance card draws from the amount and place in the server's Mora and Sigils, then in the global ones."""
+    paths = [
+        await ensure_emote_asset(emote, name)
+        for name, emote in CURRENCY_EMOTE_ASSETS.items()
+    ]
+    rows = list(zip(paths, numbers[::2], numbers[1::2]))
+    return [("This Server", rows[:2]), ("All Servers", rows[2:])]
+
+
+async def balance_page(pool, member: discord.Member, look: dict, totals=None) -> dict:
+    """Gives what the Balance card shows: the member's title, and their Mora and Sigils here and everywhere with their place in each."""
+    totals = totals or await standings(pool, member)
     numbers = [
         value
         for total, place in totals.values()
         for value in (f"{int(total):,}", place)
     ]
-    items = await get_user_inventory(pool, member.id, guild.id)
-    owned = bought(items)
-    milestones = await get_milestones_list(pool, guild.id)
-    level = sum((await get_kingdom_buildings(pool, guild.id, member.id)).values())
-    part, following = rank_progress(level)
-    more = {
-        "kingdom_name": KINGDOM_NAME,
-        "sigil_name": SIGIL_CURRENCY_NAME,
-        "items": [
-            (named(guild, name), count, pinned) for name, count, _, pinned in owned
-        ],
-        "owned": sum(count for _, count, _, _ in owned),
-        "milestones": milestone_numbers(
-            [[d, named(guild, n), t, c] for d, n, t, c in milestones],
-            [[named(guild, item[0]), *item[1:]] for item in items],
-            totals,
-        ),
-        "kingdom": {
-            "rank": get_rank_title(level),
-            "level": level,
-            "part": part,
-            "next": following,
-        },
-        "sigils": await sigil_numbers(pool, member, channel),
+    return {
+        "who": who(member),
+        "wears": look["title"],
+        "wallets": await wallets(numbers),
     }
-    pictures = await profile_card(
-        member,
-        numbers,
-        bg=look["bg"],
-        profile_frame=look["frame"],
-        accent_color_hex=look["color_hex"],
-        font_name=look["font_name"],
-        title=look["title"],
-        more=more,
-    )
-    return [
-        await image_link(client, discord.File(picture, filename=picture.name))
-        for picture in pictures
-    ]
 
 
 async def item_rows(client, member: discord.Member, channel) -> dict:
@@ -442,7 +530,7 @@ async def item_rows(client, member: discord.Member, channel) -> dict:
             "aside": day(since),
             "pinned": bool(pinned),
         }
-        rows.append(row)
+        rows.append(marked(guild, name, row))
     if not owned:
         return {
             "rows": [],
@@ -450,6 +538,11 @@ async def item_rows(client, member: discord.Member, channel) -> dict:
             "empty": "Nothing bought yet",
         }
     return {"rows": rows}
+
+
+def goal(threshold: int) -> str:
+    """Gives a milestone's amount the way every row of the list writes it: in full under ten thousand, short from there."""
+    return f"{threshold:,}" if threshold < 10_000 else short(threshold)
 
 
 async def milestone_rows(client, member: discord.Member, channel) -> dict:
@@ -466,7 +559,8 @@ async def milestone_rows(client, member: discord.Member, channel) -> dict:
     ahead = False
     for _, reward, threshold, *rest in milestones:
         done = reward in earned
-        row = {"name": named(guild, reward), "note": f"{threshold:,}", "done": done}
+        row = {"name": named(guild, reward), "note": goal(threshold), "done": done}
+        row = marked(guild, reward, row)
         if done:
             row["aside"] = day(earned[reward])
         elif not ahead:
@@ -485,14 +579,24 @@ async def sigil_rows(client, member: discord.Member, channel) -> dict:
     balance = await get_sigils_balance(pool, member.id, guild.id)
     cap = sigils["cap"]
     rows = [
-        {"head": SIGIL_CURRENCY_NAME},
-        {"name": "Balance", "note": f"{balance:,}", "strong": True},
-        {"name": "Messages per Payout", "note": sigils["messages"]},
+        {"head": "Wallet"},
+        {
+            "name": "Balance",
+            "note": f"{balance:,}",
+            "strong": True,
+            "sign": ("coin", 4),
+        },
+        {
+            "name": "Messages per Payout",
+            "note": sigils["messages"],
+            "sign": ("spark", 3),
+        },
         {"head": "Today", "note": f"Resets in {sigils['reset']}"},
         {
             "name": "Earned from chat",
             "note": f"{sigils['today']:,} / {cap:,}",
             "part": sigils["today"] / cap if cap else 0,
+            "sign": ("heart", 2),
         },
     ]
     if sigils["bonuses"]:
@@ -641,6 +745,10 @@ async def track_page(pool, member: discord.Member) -> tuple[dict, list]:
             "middle": reward_name(t["elite"]),
             "elite": elite,
             "done": t["tier"] <= reached,
+            "tiles": tuple(
+                (stars, data["icons"].get(picture), sign)
+                for stars, picture, sign in map(reward_look, (t["free"], t["elite"]))
+            ),
         }
         for t in track
     ]
@@ -679,6 +787,7 @@ async def quests_page(client, member: discord.Member, channel_id: int) -> dict:
                         progress["current"],
                         progress["goal"],
                         quest in cycle.get("completed", {}),
+                        quest,
                     )
                     for quest, progress in cycle["quests"].items()
                 ],
@@ -726,7 +835,7 @@ async def kingdom_page(pool, member: discord.Member) -> dict:
         )
     return {
         "who": who(member),
-        "name": DOMAIN_NAME,
+        "name": KINGDOM_NAME,
         "rank": get_rank_title(total),
         "level": total,
         "part": part,
@@ -839,6 +948,7 @@ def restore_options(most: int) -> list:
     options = [
         discord.SelectOption(
             label=f"Restore {count} Day{'s' * (count != 1)}",
+            emoji=ICONS["restore"],
             description=f"Costs {count * STREAK_RESTORE_COST_PER_DAY:,} {CURRENCY_NAME}",
             value=str(count),
         )
@@ -848,6 +958,7 @@ def restore_options(most: int) -> list:
         options.append(
             discord.SelectOption(
                 label="Another Amount",
+                emoji=ICONS["another"],
                 description=f"Type a number of days, up to {most:,}",
                 value=ANOTHER,
             )
@@ -856,13 +967,15 @@ def restore_options(most: int) -> list:
 
 
 def paged(rows: list, size: int = LIST_ROWS) -> list:
-    """Cuts the rows of a long list into pages; a heading is never left last on a page, and one that names the columns leads every page."""
+    """Cuts the rows of a long list into pages; a heading is never left last on a page, one that names the columns leads every page, and a group cut by a page goes on under its own heading."""
     pages, rows = [], list(rows)
     kept = [row for row in rows[:1] if row.get("repeat")]
     while rows:
         cut = size - 1 if len(rows) > size and rows[size - 1].get("head") else size
         pages.append(rows[:cut])
-        rows = rows[cut:] and kept + rows[cut:]
+        heads = [row for row in rows[:cut] if row.get("head")][-1:]
+        rest = rows[cut:]
+        rows = rest and (kept or ([] if rest[0].get("head") else heads)) + rest
     return pages or [[]]
 
 
@@ -870,17 +983,24 @@ def paged(rows: list, size: int = LIST_ROWS) -> list:
 ROWS = {"items": item_rows, "milestones": milestone_rows, "sigils": sigil_rows}
 
 
-class MoraView(LayoutView):
+class MoraView(panels.Kept, LayoutView):
     """The pages under /mora, each a drawn card; `member` is whose data is shown, and the member who ran the command uses them."""
 
     def __init__(self, member: discord.Member, viewer_id: int, look: dict):
         super().__init__(timeout=None)
         self.member, self.viewer_id, self.look = member, viewer_id, look
         self.state, self.closed = "home", False
-        self.home = None  # the links of the Profile pictures, kept until a payment
+        self.strips = (
+            {}
+        )  # the moving strip drawn for each page name, while the pages are open
+        self.custom = None  # the changes to the member's look waiting on Customize
+        self.counted = None  # the totals read while the look was, for the first Balance
+        self.client = self.channel = self.press = None
+        self.shown = look  # the look the open page is drawn with
         self.links, self.page, self.pages = [], 0, 1
         self.restorable, self.elite_id = 0, None
         self._edit = self._timer = None
+        self.laying = asyncio.Lock()  # held while a page is drawn into the message
 
     @property
     def own(self) -> bool:
@@ -905,23 +1025,31 @@ class MoraView(LayoutView):
         await interaction.edit_original_response(view=self, attachments=files)
         self.keep(interaction.edit_original_response)
 
-    async def cards(self, interaction: discord.Interaction, state: str) -> list:
+    async def cards(self, state: str) -> list:
         """Gives what a page draws, as pairs of the drawing and its data."""
-        client, pool = interaction.client, interaction.client.pool
-        member, channel = self.member, interaction.channel
+        client, pool = self.client, self.client.pool
+        member, channel = self.member, self.channel
+        if state == "home":
+            totals, self.counted = self.counted, None
+            page = await balance_page(pool, member, self.look, totals)
+            return [(draw_balance, page)]
+        if state == "look":
+            preview = {"wears": self.shown["title"], "wallets": await wallets(SAMPLE)}
+            return [(draw_balance, {**preview, "who": who(member), "sample": True})]
         if state == "graph":
             data, self.restorable = await stats_page(pool, member, self.own)
             return [(draw_stats, data)]
-        if state == "track":
-            data, _ = await track_page(pool, member)
-            quests = await quests_page(client, member, channel.id)
-            return [(draw_track, data), (draw_quests, quests)]
+        if state == "quests":
+            return [(draw_quests, await quests_page(client, member, channel.id))]
         if state == "tiers":
             data, rows = await track_page(pool, member)
-            if state != self.state:  # opens on the page of the member's tier
-                tier = data["rewards"][0][0] if data["rewards"] else 1
-                self.page = (tier - 1) // (LIST_ROWS - 1)
-            return [(draw_list, self.listed(state, {"rows": rows}))]
+            pages = paged(rows)
+            self.pages = 1 + len(pages)
+            self.page = max(0, min(self.page, self.pages - 1))
+            if not self.page:
+                return [(draw_track, data)]
+            listing = {"rows": pages[self.page - 1], "title": NAMES[state]}
+            return [(draw_list, {**listing, "who": who(member)})]
         if state in ROWS:
             listing = await ROWS[state](client, member, channel)
             return [(draw_list, self.listed(state, listing))]
@@ -941,32 +1069,55 @@ class MoraView(LayoutView):
             "rows": pages[self.page],
         }
 
+    async def strip_of(self, look: dict, name: str, tone) -> discord.File:
+        """Gives the moving strip over a page; the one in the member's saved look is drawn once for each page name while the pages are open."""
+        data = {"title": name, "who": who(self.member), "tone": tone}
+        if look is not self.look:
+            return discord.File(await render(draw_strip, look, data))
+        if name not in self.strips:
+            self.strips[name] = (await render(draw_strip, look, data)).getvalue()
+        return discord.File(io.BytesIO(self.strips[name]), filename="strip.gif")
+
     async def arrange(self, interaction: discord.Interaction, state: str) -> list:
-        """Draws a page and puts its pictures, the page buttons and its own controls in the message; gives the files to attach."""
+        """Draws a page for whoever pressed and gives the files to attach."""
         if interaction.user.id == self.member.id:
             self.member = interaction.user
+        self.client, self.channel = interaction.client, interaction.channel
+        self.press = interaction
+        return await self.lay(state)
+
+    async def lay(self, state: str) -> list:
+        """Draws a page and puts its pictures, the page buttons and its own controls in the message, one page at a time so two presses never mix; gives the files to attach."""
+        async with self.laying:
+            return await self.laid(state) if self.look else []
+
+    async def laid(self, state: str) -> list:
+        """Draws a page into the message and gives the files to attach; Customize that has ended gives Settings."""
         self.restorable, self.pages, files = 0, 1, []
         if state != self.state:
             self.page = 0
-        if state == "home":
-            if self.home is None:
-                self.home = await profile_page(
-                    interaction.client, self.member, interaction.channel, self.look
-                )
-            self.links = self.home
-        else:
-            for spot, (draw, data) in enumerate(await self.cards(interaction, state)):
-                picture = await render(draw, self.look, data)
-                files.append(discord.File(picture, filename=f"{state}{spot + 1}.png"))
-            self.links = [f"attachment://{file.filename}" for file in files]
+        look = self.look
+        if state == "look" and self.own:
+            look = await self.customizing()
+        self.shown = look
+        for spot, (draw, data) in enumerate(await self.cards(state)):
+            data.setdefault("name", data.get("title") or NAMES[state])
+            data["tone"] = TONES[PARENTS.get(state, state)]
+            if look["moving"] and not spot:
+                files.append(await self.strip_of(look, data["name"], data["tone"]))
+            picture = await render(draw, look, data)
+            files.append(discord.File(picture, filename=f"{state}{spot + 1}.png"))
+        if state == "look" and self.own and self.custom is None:
+            return await self.laid(FIRST["settings"])
+        self.links = [f"attachment://{file.filename}" for file in files]
         self.state = state
         self.clear_items()
         rows = [self.tabs(), self.extras()]
-        control = await self.control(interaction.client.pool)
-        if control:
-            rows.append(ActionRow(control))
+        rows += [ActionRow(menu) for menu in await self.controls(self.client.pool)]
+        if state == "look" and self.own:
+            rows += self.custom.parts()
         self.add_item(
-            Container(*galleries(self.links), *rows, accent_color=self.look["color"])
+            Container(*galleries(self.links), *rows, accent_color=look["color"])
         )
         return files
 
@@ -974,10 +1125,10 @@ class MoraView(LayoutView):
         """Gives the row of page buttons; the open page is blurple and the others grey."""
         row = ActionRow()
         opened = PARENTS.get(self.state, self.state)
-        for name, (label, emoji) in TABS.items():
+        for name, label in TABS.items():
             tab = Button(
                 label=label,
-                emoji=emoji,
+                emoji=ICONS[name],
                 style=(
                     discord.ButtonStyle.primary
                     if name == opened
@@ -985,7 +1136,7 @@ class MoraView(LayoutView):
                 ),
                 custom_id=f"mora:{name}",
             )
-            tab.callback = functools.partial(self.turn, name)
+            tab.callback = functools.partial(self.turn, FIRST[name])
             row.add_item(tab)
         return row
 
@@ -1038,22 +1189,30 @@ class MoraView(LayoutView):
             return await interaction.response.defer()
         await self.leaf(page, interaction)
 
-    async def control(self, pool):
-        """Gives the open page's menu: the pages inside Profile and Track, the days to restore on Stats, upgrades on Kingdom, switches on Settings, greyed out for someone looking at another member; or None."""
+    def pages_menu(self) -> list:
+        """Gives the menu of the pages inside the open page, or nothing when it has none."""
         page = PARENTS.get(self.state)
-        if page:
-            menu = Select(
-                placeholder="Select what to look at",
-                options=[
-                    discord.SelectOption(
-                        label=name, value=state, default=state == self.state
-                    )
-                    for state, name in SUBS[page].items()
-                ],
-                custom_id="mora:sub",
-            )
-            menu.callback = functools.partial(self.pick, menu)
-            return menu
+        if not page:
+            return []
+        menu = Select(
+            placeholder="Select what to look at",
+            options=[
+                discord.SelectOption(
+                    label=name,
+                    value=state,
+                    emoji=ICONS["balance" if state == "home" else state],
+                    default=state == self.state,
+                )
+                for state, name in SUBS[page].items()
+            ],
+            custom_id="mora:sub",
+        )
+        menu.callback = functools.partial(self.pick, menu)
+        return [menu]
+
+    async def controls(self, pool) -> list:
+        """Gives the open page's menus: the pages inside it, then what it does: the days to restore on Stats, upgrades on Kingdom, switches on Settings, greyed out for someone looking at another member."""
+        menus = self.pages_menu()
         if self.state == "graph" and self.restorable:
             menu = Select(
                 placeholder="Select how many days of your streak to restore",
@@ -1061,35 +1220,42 @@ class MoraView(LayoutView):
                 custom_id="mora:restore",
             )
             menu.callback = functools.partial(self.restore, menu)
-            return menu
-        if self.state == "domain" and not self.own:
-            return locked_select(
-                f"Viewing {KINGDOM_NAME} (Read Only)", "Only the owner can upgrade."
+            menus.append(menu)
+        elif self.state == "domain" and not self.own:
+            menus.append(
+                locked_select(
+                    f"Viewing {KINGDOM_NAME} (Read Only)",
+                    "Only the owner can upgrade.",
+                )
             )
-        if self.state == "settings" and not self.own:
-            return locked_select(
-                "Viewing Settings (Read Only)", "Only the owner can edit."
+        elif self.state in SUBS["settings"] and not self.own:
+            menus.append(
+                locked_select(
+                    "Viewing Settings (Read Only)", "Only the owner can edit."
+                )
             )
-        if self.state == "domain":
+        elif self.state == "domain":
             menu = Select(
                 placeholder="Select a building to upgrade",
                 options=await self.upgrade_options(pool),
                 custom_id="mora:upgrade",
             )
             menu.callback = functools.partial(self.upgrade, menu)
-            return menu
-        if self.state == "settings":
+            menus.append(menu)
+        elif self.state == "switches":
             menu = Select(
                 placeholder="Select a setting to turn on or off",
                 options=[
-                    discord.SelectOption(label=name, value=key, description=does)
+                    discord.SelectOption(
+                        label=name, value=key, description=does, emoji=ICONS[key]
+                    )
                     for key, (_, _, name, _, does) in SETTINGS.items()
                 ],
                 custom_id="mora:toggle",
             )
             menu.callback = functools.partial(self.toggle, menu)
-            return menu
-        return None
+            menus.append(menu)
+        return menus
 
     async def pick(self, menu: Select, interaction: discord.Interaction):
         """Opens the page chosen in the menu of the pages inside a page."""
@@ -1107,7 +1273,6 @@ class MoraView(LayoutView):
     async def pay_restore(self, interaction: discord.Interaction, restored: int):
         """Restores days of the streak for Mora, one payment at a time, and shows Stats again."""
         said = await one_payment(interaction, restore_streak(interaction, restored))
-        self.home = None  # the Profile page shows the balance
         await self.show(interaction, "graph")
         await say(interaction, said)
 
@@ -1149,8 +1314,6 @@ class MoraView(LayoutView):
         success, said = await upgrade_building(
             interaction.user.id, interaction.guild.id, building, interaction
         )
-        if success:
-            self.home = None  # the Profile page shows the balance and the rank
         return f"{YES_EMOTE if success else NO_EMOTE} {said}"
 
     async def toggle(self, menu: Select, interaction: discord.Interaction):
@@ -1168,7 +1331,7 @@ class MoraView(LayoutView):
         chests = interaction.client.get_cog("TheEventItself")
         if chests and hasattr(chests, "chest_system"):
             chests.chest_system.invalidate_flag_cache(guild_id, user_id)
-        await self.show(interaction, "settings")
+        await self.show(interaction, "switches")
         await say(
             interaction,
             f"{YES_EMOTE} {label} is now turned **{'off' if off else 'on'}** for you.",
@@ -1185,6 +1348,29 @@ class MoraView(LayoutView):
         self.page = page
         await self.show(interaction, self.state)
 
+    async def customizing(self) -> dict:
+        """Gives the look the Customize page is drawn with: the member's changes waiting there, read again against what they own now."""
+        if self.custom is None:
+            cog = self.client.get_cog("Customize")
+            self.custom = await cog.begin(self, self.press)
+        custom = self.custom
+        await custom.load()
+        return await custom.look()
+
+    async def reload(self) -> None:
+        """Reads the member's saved look again, after it changed."""
+        self.look = await look_of(self.client.pool, self.member)
+        self.strips = {}
+
+    async def dropped(self) -> None:
+        """Lets go of the changes on Customize when the member opened it somewhere else, and shows Settings in its place."""
+        self.custom = None
+        if self.state != "look" or self.closed or not self._edit:
+            return
+        files = await self.lay(FIRST["settings"])
+        with contextlib.suppress(discord.HTTPException):
+            await self._edit(view=self, attachments=files)
+
     def keep(self, edit) -> None:
         """Remembers how to edit the message and restarts the time the pages stay usable."""
         if self.closed:
@@ -1195,19 +1381,22 @@ class MoraView(LayoutView):
         self._timer = asyncio.create_task(self.close_later())
 
     async def close_later(self) -> None:
-        """Waits out the lifetime, then switches every control off."""
+        """Waits out the lifetime, then switches every control off and lets discord.py forget the pages, the older drawings with them."""
         await asyncio.sleep(LIFETIME)
         self.closed = True
         self.stop()
+        if self.custom:
+            self.custom.finish()
         panels.switch_off(self)
         with contextlib.suppress(discord.HTTPException):
             await self._edit(view=self)
+        async with self.laying:  # a page still being drawn finishes first
+            self.strips, self.look, self.shown, self.counted = {}, None, None, None
 
     async def copy(self, interaction: discord.Interaction, state: str) -> None:
         """Sends whoever pressed a page button under someone else's command their own private pages, opened on that one."""
         await interaction.response.defer(ephemeral=True, thinking=True)
         own = MoraView(self.member, interaction.user.id, self.look)
-        own.home = self.home
         await own.open(interaction, state, ephemeral=True)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
@@ -1219,7 +1408,7 @@ class MoraView(LayoutView):
         if pressed == "mora:sub":
             name = (interaction.data.get("values") or [None])[0]
         if name in TABS or name in PARENTS:
-            await self.copy(interaction, name)
+            await self.copy(interaction, FIRST.get(name, name))
         else:
             await say(interaction, NOT_YOURS)
         return False
@@ -1275,12 +1464,18 @@ class Mora(commands.Cog):
     async def mora(self, interaction: discord.Interaction, user: discord.Member = None):
         await interaction.response.defer(thinking=True)
         user = user or interaction.user
-        look = await look_of(interaction.client.pool, user)
-        await MoraView(user, interaction.user.id, look).open(interaction)
+        pool = interaction.client.pool
+        gate = asyncio.Semaphore(OPEN_READS)
+        look, totals = await asyncio.gather(
+            look_of(pool, user, gate), standings(pool, user, gate)
+        )
+        view = MoraView(user, interaction.user.id, look)
+        view.counted = totals
+        await view.open(interaction)
         if user == interaction.user and not look["customized"]:
             await say(
                 interaction,
-                f"💡 Tip: Give your inventory a custom background, profile frame and titles with {SlashCommand('customize')}.",
+                "💡 Tip: Give your cards a custom background, profile frame and title under **Settings**, then **Customize**.",
             )
 
     @app_commands.command(

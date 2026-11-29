@@ -4,7 +4,7 @@ Every system gets one `/<system> settings` command that opens one panel. The pan
 
 | Block | File | What it gives |
 |---|---|---|
-| Panel base | `shared/Utility/panels.py` | `Panel`, `Setting`, `Heading`, `Note`, `box` |
+| Panel base | `shared/Utility/panels.py` | `Panel`, `Setting`, `Heading`, `Note`, `box`, `radio`, `menu`, `tick`, `file`, `answer` |
 | Message designer | `shared/Utility/designer.py` | `open`, `blank`, and the stored formats `TAG_THANKS`, `VANITY_THANKS`, `BOOSTER_THANKS`, `PARTNER_PANEL`, `COOP_PANEL` |
 | Pickers | `shared/Utility/pickers.py` | `role_select`, `channel_select`, `picked`, `role_problem`, `channel_problem`, `read_color`, `color_name` |
 | Durations and dates | `shared/Utility/times.py` | `parse_duration`, `format_duration`, `parse_when`, `zone_of`, `stamp` |
@@ -277,6 +277,9 @@ What to copy from it:
 - A select takes one role or channel. With `max_values=5` it takes several: `current` is then a list of IDs, the handler gets a list (empty when cleared), and one role I can't give refuses the whole pick.
 - A thread can be picked with `types=(discord.ChannelType.public_thread, ...)`. It is judged by its parent channel, and where a channel needs Send Messages a thread needs Send Messages in Threads.
 - A box of a form is required unless it is made with `panels.box(label, value, required=False)`, which is how a member clears a typed setting. The handler then gets `""`.
+- A form takes more than text boxes. `panels.radio(label, {value: label}, current)` is a pick of one from 2 to 10, `panels.menu(label, {value: label}, current)` a pick of one from up to 25, and `panels.tick(label, on)` a yes or no, and `panels.file(label, hint, required=True)` a place for one uploaded file, which the handler gets as a `discord.Attachment`, or `None` when it was left empty. A file is uploaded there, never through a command option kept only for it. Each takes a `hint` of up to 100 characters. Use them for anything a member would otherwise type from a short list: a typed `Y`, `on` or color name is a mistake waiting to happen. The handler gets the picked value, and `True` or `False` for a tick. In a form of your own, `panels.answer(part)` reads any of them, and `panels.named(label, control, hint)` puts any other control under a name.
+- Text stays text: names, messages, numbers with a wide range, links and hex colors. A form holds 5 parts whatever they are.
+- These parts need discord.py 2.7. Every part of a form that has one of them sits under a name (a `Label`), the text boxes too, which `Panel.form` does by itself.
 - A handler writes to the store by server ID and returns. The base draws the panel again. Two quick presses are two presses, so a handler must be safe to run again once the first has finished.
 
 ## The message designer

@@ -10,10 +10,13 @@ import discord
 from discord.ui import (
     ActionRow,
     Button,
+    Checkbox,
     Container,
+    FileUpload,
     Label,
     LayoutView,
     Modal,
+    RadioGroup,
     Section,
     Select,
     Separator,
@@ -28,6 +31,7 @@ from .replies import (
     WENT_WRONG,
     YES,
     confirm,
+    failed,
     say,
     switch_off,
 )
@@ -141,6 +145,10 @@ class Jump(Modal, title=JUMP):
         """Turns to the page that was typed."""
         await self.go(landed(self.box.value, self.page, self.pages), interaction)
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception):
+        """Answers with the apology and logs."""
+        await failed(interaction, error)
+
 
 def state(on: bool) -> str:
     """Gives On or Off behind its mark, the way every panel writes a setting that is a switch."""
@@ -179,6 +187,51 @@ def packed(controls) -> list:
     return rows
 
 
+def named(label: str, control, hint: str = "") -> Label:
+    """Gives a control of a form under its name, with one short line about it when `hint` is given."""
+    return Label(text=label, description=hint[:HINT_LIMIT] or None, component=control)
+
+
+def radio(label: str, choices: dict, current=None, hint: str = "") -> Label:
+    """Gives a pick of one from up to ten `{value: label}` in a form, with the value set now picked."""
+    options = [
+        discord.RadioGroupOption(label=shown, value=value, default=value == current)
+        for value, shown in choices.items()
+    ]
+    return named(label, RadioGroup(options=options), hint)
+
+
+def menu(label: str, choices: dict, current=None, hint: str = "") -> Label:
+    """Gives a pick of one from up to 25 `{value: label}` in a form, as a menu showing the value set now."""
+    options = [
+        discord.SelectOption(label=shown, value=value, default=value == current)
+        for value, shown in choices.items()
+    ]
+    return named(label, Select(options=options, required=True), hint)
+
+
+def tick(label: str, on: bool = False, hint: str = "") -> Label:
+    """Gives a yes or no of a form as one checkbox, ticked when it is on now."""
+    return named(label, Checkbox(default=bool(on)), hint)
+
+
+def file(label: str, hint: str = "", required: bool = True) -> Label:
+    """Gives a place for one uploaded file in a form; one that is not required may be left empty."""
+    field = FileUpload(required=required, min_values=int(required), max_values=1)
+    return named(label, field, hint)
+
+
+def answer(one):
+    """Gives what a member put into one part of a sent form: the text of a box, the value picked in a `radio` or `menu` ("" when none), True or False for a `tick`, the `discord.Attachment` of a `file` (None when none)."""
+    control = one.component if isinstance(one, Label) else one
+    if isinstance(control, FileUpload):
+        return control.values[0] if control.values else None
+    if isinstance(control, Select):
+        return f"{control.values[0]}" if control.values else ""
+    value = control.value
+    return value if isinstance(control, Checkbox) else value or ""
+
+
 class Form(Modal):
     """A panel's modal: what was typed goes to a handler, then the panel is shown again."""
 
@@ -187,8 +240,11 @@ class Form(Modal):
         self.panel = panel
         self.handler = handler
         self.boxes = list(boxes)
+        mixed = any(isinstance(one, Label) for one in self.boxes)
         for at, one in enumerate(self.boxes):
-            self.add_item(self.explained(one, hint if at == 0 else "") if hint else one)
+            plain = (hint or mixed) and isinstance(one, TextInput)
+            told = hint if at == 0 and hint else ""
+            self.add_item(self.explained(one, told) if plain else one)
 
     @staticmethod
     def explained(one: TextInput, hint: str) -> Label:
@@ -196,13 +252,11 @@ class Form(Modal):
         inner = one._underlying
         one.named = inner.label or getattr(one, "named", "")
         inner.label = None
-        return Label(
-            text=one.named, description=hint[:HINT_LIMIT] or None, component=one
-        )
+        return named(one.named, one, hint)
 
     async def on_submit(self, interaction: discord.Interaction):
         """Hands the typed values, in the order of the boxes, to the handler."""
-        values = [one.value for one in self.boxes]
+        values = [answer(one) for one in self.boxes]
         await self.panel.act(self.handler, interaction, *values)
 
     async def on_error(self, interaction: discord.Interaction, error: Exception):
@@ -210,7 +264,36 @@ class Form(Modal):
         await self.panel.on_error(interaction, error, None)
 
 
-class Panel(LayoutView):
+class Kept:
+    """A view whose older drawings stay answered on discord.py 2.7, which otherwise forgets every control a redraw leaves out; put it before the view class."""
+
+    def _get_snapshot_diff(self) -> None:
+        """Keeps discord.py 2.7 listening to the controls of older drawings of the view, as 2.6 did."""
+        return None
+
+    def _start_listening_from_store(self, store) -> None:
+        """Remembers discord.py's table of views, so that stopping can take the view out of it."""
+        self._store = store
+        super()._start_listening_from_store(store)
+
+    def stop(self) -> None:
+        """Stops the view and takes every drawing of it out of discord.py's table, which would keep them all for good."""
+        super().stop()
+        store, key = getattr(self, "_store", None), getattr(self, "_cache_key", None)
+        if store is not None and key is not None:
+            store._views.pop(key, None)
+            store._synced_message_views.pop(key, None)
+
+    def clear_items(self):
+        """Empties the view but keeps its old controls tied to it, so a press on an older drawing is still answered on discord.py 2.7."""
+        shown = list(self.walk_children())
+        super().clear_items()
+        for one in shown:
+            one._view = self
+        return self
+
+
+class Panel(Kept, LayoutView):
     """A settings panel; a system subclasses it, reads its data in `load` and lists its settings in `settings`."""
 
     title = ""

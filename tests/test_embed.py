@@ -74,7 +74,7 @@ def editor(**parts) -> EmbedEditor:
 def typed(modal, *values):
     """Fills a modal's boxes as if the member typed the values."""
     for box, value in zip(modal.children, values):
-        box._value = value
+        getattr(box, "component", box)._value = value
     return modal
 
 
@@ -185,11 +185,20 @@ async def test_the_media_modal_keeps_the_four_links():
 async def test_field_and_link_modals_add_or_replace_an_entry():
     made = editor()
     assert FieldModal(made).title == "Add Field"
-    await typed(FieldModal(made), "n", "v", "y").on_submit(press())
-    await typed(FieldModal(made), "n2", "v2", "x").on_submit(press())
+    add = FieldModal(made)
+    assert [(one.text, type(one.component).__name__) for one in add.children] == [
+        ("Field Name", "TextInput"),
+        ("Field Value", "TextInput"),
+        ("Inline", "Checkbox"),
+    ]
+    assert add.children[2].component.default is True
+    assert add.children[2].description == "Sits beside the fields next to it"
+    await typed(add, "n", "v", True).on_submit(press())
+    await typed(FieldModal(made), "n2", "v2", False).on_submit(press())
     edit = FieldModal(made, 0)
-    assert edit.title == "Edit Field" and edit.children[2].default == "Y"
-    await typed(edit, "new", "v", "N").on_submit(press())
+    assert edit.title == "Edit Field" and edit.children[2].component.default is True
+    assert FieldModal(made, 1).children[2].component.default is False
+    await typed(edit, "new", "v", False).on_submit(press())
     assert made.embed_data["fields"] == [
         {"name": "new", "value": "v", "inline": False},
         {"name": "n2", "value": "v2", "inline": False},

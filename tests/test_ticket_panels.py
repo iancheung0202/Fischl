@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock
 import discord
 import pytest
 
+from shared.Tickets import builder
 from shared.Tickets import tickets as module
 from shared.Utility import panels
 from shared.Utility.replies import NO, NOT_YOURS, YES
@@ -524,10 +525,11 @@ async def test_a_message_saved_for_a_panel_deleted_meanwhile_is_refused(server):
 # Buttons and options
 
 
+COLORS = {"green": "Green", "blue": "Blue", "red": "Red", "grey": "Grey"}
 BUTTON_BOXES = [
     ("Button Label", 80, True),
     ("Emoji", 60, False),
-    ("Color, one of green, blue, red or grey", 10, True),
+    ("Color", wires.RADIO, list(COLORS.items()), ["grey"], True),
     ("Opening Message, shown in the new ticket", 3900, False),
     ("Closing Message, sent when it closes", 1024, False),
 ]
@@ -541,11 +543,18 @@ OPTION_BOXES = [
 
 
 def boxes(server) -> list:
-    """Gives the label, limit and whether it is required of each box of the form opened last."""
-    found = [
-        one for one in wires.flat(server.modal()["components"]) if one["type"] == 4
-    ]
-    return [(one["label"], one["max_length"], one["required"]) for one in found]
+    """Gives the label, limit and whether it is required of each box of the form opened last; a pick gives its options and the one picked in place of a limit."""
+    found = []
+    for row in server.modal()["components"]:
+        one = row["component"] if row["type"] == 18 else row["components"][0]
+        label = row["label"] if row["type"] == 18 else one["label"]
+        if one["type"] == 4:
+            found.append((label, one["max_length"], one["required"]))
+        else:
+            picked = [o["value"] for o in one["options"] if o.get("default")]
+            offered = [(o["value"], o["label"]) for o in one["options"]]
+            found.append((label, one["type"], offered, picked, one["required"]))
+    return found
 
 
 async def test_a_button_is_added_in_one_form_and_saved_as_before(server):
@@ -559,7 +568,7 @@ async def test_a_button_is_added_in_one_form_and_saved_as_before(server):
     assert server.controls(key) == ["Add Button", "Back"]
     await server.press(key, "Add Button", index=0)
     assert server.modal()["title"] == "Add Button" and boxes(server) == BUTTON_BOXES
-    await server.submit(key, " Help ", "🎫", "Green", "How can we help?", "")
+    await server.submit(key, " Help ", "🎫", "green", "How can we help?", "")
     assert server.stored("button", panel_id)["buttons"] == OLD_BUTTON["buttons"]
     assert server.texts(key)[1:] == [
         "**Add Button:** 1 of 5 used. Each button opens a ticket with its own"
@@ -596,10 +605,6 @@ async def test_an_option_is_added_in_one_form_and_saved_as_before(server):
     "values, answer",
     [
         (
-            ("Help", "", "purple", "", ""),
-            f"{NO} A button can be green, blue, red or grey.",
-        ),
-        (
             ("Help", ":ticket:", "red", "", ""),
             f"{NO} I can't read **:ticket:** as an emoji. Paste one emoji, or leave"
             " the box empty.",
@@ -622,20 +627,44 @@ async def test_a_button_that_discord_would_refuse_is_not_saved(server, values, a
         ("<a:hoyoverse:1366950037728530472>", "<a:hoyoverse:1366950037728530472>"),
         ("1️⃣", "1️⃣"),
         ("👨‍👩‍👧", "👨‍👩‍👧"),
-        ("gray", None),
     ],
 )
-async def test_emojis_and_gray_are_read(server, typed, kept):
+async def test_emojis_are_read(server, typed, kept):
     key, panel_id = await built(server)
     await server.press(key, "Manage Buttons")
-    if kept is None:
-        await server.form(key, "Add Button", "Help", "", typed, "", "", index=0)
-        made = server.stored("button", panel_id)["buttons"][0]
-        assert (made["color"], made["style"]) == ("grey", 2)
-    else:
-        await server.form(key, "Add Button", "Help", typed, "blue", "", "", index=0)
-        made = server.stored("button", panel_id)["buttons"][0]
-        assert (made["emoji"], made["color"], made["style"]) == (kept, "blue", 1)
+    await server.form(key, "Add Button", "Help", typed, "blue", "", "", index=0)
+    made = server.stored("button", panel_id)["buttons"][0]
+    assert (made["emoji"], made["color"], made["style"]) == (kept, "blue", 1)
+
+
+def test_a_color_the_form_does_not_offer_is_still_checked():
+    """A form sent by hand cannot save a color no button has; gray is read as grey."""
+    made = builder.typed_choice("button", {}, ("Help", "", "gray", "", ""))
+    assert (made["color"], made["style"]) == ("grey", 2)
+    with pytest.raises(builder.Refused) as refused:
+        builder.typed_choice("button", {}, ("Help", "", "purple", "", ""))
+    assert str(refused.value) == f"{NO} A button can be green, blue, red or grey."
+
+
+async def test_the_color_of_a_button_is_picked_and_shows_the_one_saved(server):
+    key, panel_id = await built(server)
+    await server.press(key, "Manage Buttons")
+    await server.form(key, "Add Button", "Help", "", "red", "", "", index=0)
+    await server.press(key, "Edit Button")
+    color = server.modal()["components"][2]
+    assert (color["type"], color["label"]) == (18, "Color")
+    assert color["component"]["type"] == wires.RADIO
+    assert boxes(server)[2] == (
+        "Color",
+        wires.RADIO,
+        list(COLORS.items()),
+        ["red"],
+        True,
+    )
+    assert all(row["type"] == 18 for row in server.modal()["components"])
+    await server.submit(key, "Help", "", "green", "", "")
+    made = server.stored("button", panel_id)["buttons"][0]
+    assert (made["color"], made["style"]) == ("green", 3)
 
 
 async def test_a_sixth_button_is_refused(server):
@@ -667,10 +696,10 @@ async def test_a_button_is_edited_in_place_and_keeps_what_was_not_typed(server):
     assert [one.get("value") for one in found] == [
         "Help",
         "🎫",
-        "green",
         "How can we help?",
         None,
     ]
+    assert boxes(server)[2][3] == ["green"]
     await server.submit(key, "Help", "🎫", "red", "How can we help?", "Bye.")
     assert server.stored("button", "p1") == {
         **OLD_BUTTON,
@@ -1230,13 +1259,13 @@ async def test_a_panel_built_here_is_stored_exactly_as_the_old_commands_stored_i
     )
     await server.press(designer, "Select a color", [5763719])
     await server.press(designer, "Edit Fields")
-    await server.form(designer, "Add Field", "F", "V", "N")
+    await server.form(designer, "Add Field", "F", "V", False)
     await server.press(designer, "Back")
     await server.press(designer, "Save")
     if kind == "button":
         await server.press(key, "Manage Buttons")
         await server.form(
-            key, "Add Button", "Help", "🎫", "Green", "How can we help?", "", index=0
+            key, "Add Button", "Help", "🎫", "green", "How can we help?", "", index=0
         )
         await server.form(key, "Add Button", "Report", "", "red", "", "Bye.", index=0)
     else:
@@ -1310,16 +1339,7 @@ async def test_a_form_sent_after_the_time_ran_out_still_saves(server, monkeypatc
 
 def typed(server, *values) -> dict:
     """Gives the data of the open form filled with these values, to send later."""
-    modal = server.modal()
-    boxes = [one for one in wires.flat(modal["components"]) if one["type"] == 4]
-    rows = [
-        {
-            "type": 1,
-            "components": [{"type": 4, "custom_id": box["custom_id"], "value": value}],
-        }
-        for box, value in zip(boxes, values)
-    ]
-    return {"custom_id": modal["custom_id"], "components": rows}
+    return server.filled(*values)
 
 
 @pytest.fixture

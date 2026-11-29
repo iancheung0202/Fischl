@@ -79,6 +79,7 @@ PLACES = (
     discord.ChannelType.stage_voice,
 )
 OTHER_COLORS = {"gray": "grey"}
+COLORS = {"green": "Green", "blue": "Blue", "red": "Red", "grey": "Grey"}
 CUSTOM_EMOJI = re.compile(r"<a?:\w{2,32}:\d{15,22}>")
 KEYCAP = "\u20e3"
 INTRO = (
@@ -244,13 +245,7 @@ def boxes(kind: str, choice: dict) -> list:
         panels.box("Emoji", filled("emoji", 60), required=False, max_length=60)
     )
     if kind == "button":
-        first.append(
-            panels.box(
-                "Color, one of green, blue, red or grey",
-                filled("color", 10) or "grey",
-                max_length=10,
-            )
-        )
+        first.append(panels.radio("Color", COLORS, choice.get("color") or "grey"))
     return first + [
         panels.box(
             "Opening Message, shown in the new ticket",

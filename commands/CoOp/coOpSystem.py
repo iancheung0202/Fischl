@@ -15,7 +15,7 @@ from discord.ext import commands
 from commands.CoOp import coOpSettings
 from commands.CoOp import coOpStore as store
 from commands.CoOp import coOpTexts as texts
-from shared.Utility import designer
+from shared.Utility import designer, panels
 from utils.commands import SlashCommand
 from utils.replies import CANCELLED, NO, WENT_WRONG, YES, failed, log, say, trouble
 
@@ -37,6 +37,8 @@ FORM_WAIT = 2
 # and a role that may claim any region.
 COLOURS = {region: colour for region, _, colour in store.REGIONS}
 Place = collections.namedtuple("Place", "channel roles carry")
+# The World Levels a request form offers: what is saved -> what the menu shows.
+LEVELS = {f"{level}": f"World Level {level}" for level in range(10)}
 
 
 def not_set_up():
@@ -140,12 +142,7 @@ class RequestForm(discord.ui.Modal):
         self.uid = short(
             label="Your UID", placeholder=texts.UID_HINT, default=uid, max_length=10
         )
-        self.level = short(
-            label="Your World Level",
-            placeholder="Your World Level, 0 to 9",
-            default=level,
-            max_length=1,
-        )
+        self.level = panels.menu("Your World Level", LEVELS, level)
         self.runs = short(
             label="Number of Runs", placeholder=texts.RUNS_HINT, max_length=2
         )
@@ -156,7 +153,8 @@ class RequestForm(discord.ui.Modal):
             max_length=REQUEST_LENGTH,
         )
         for box in (self.uid, self.level, self.runs, self.request):
-            self.add_item(box)
+            named = isinstance(box, discord.ui.Label)
+            self.add_item(box if named else panels.Form.explained(box, ""))
 
     async def on_submit(self, interaction: discord.Interaction):
         await post(interaction, self)
@@ -241,7 +239,7 @@ def request_embed(guild, form):
     title = texts.request_title(form.region)
     embed = discord.Embed(description=texts.steps(title), color=COLOURS[form.region])
     embed.add_field(name="UID", value=f"> {form.uid.value.strip()}")
-    embed.add_field(name="World Level", value=f"> WL{form.level.value}")
+    embed.add_field(name="World Level", value=f"> WL{panels.answer(form.level)}")
     embed.add_field(name="Runs", value=f"> {texts.runs(form.runs.value)}")
     embed.add_field(name="Request", value=f"> {form.request.value}", inline=False)
     embed.set_footer(text=guild.name, icon_url=guild.icon and guild.icon.url)

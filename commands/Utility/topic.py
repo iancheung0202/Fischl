@@ -5,7 +5,7 @@ from discord.ext import commands
 
 from commands.Utility import topicStore as store
 from shared.Tickets.tickets import generate
-from utils.replies import NO, YES, say
+from utils.replies import NO, YES, failed, say
 
 OWNER = 692254240290242601  # the only one who may accept or reject a topic
 REVIEW_CHANNEL = 1026867655468126249  # where suggestions wait for the owner
@@ -77,6 +77,10 @@ class TopicModal(discord.ui.Modal, title="Edit Topic"):
         )
         await self.message.edit(embed=embed, view=None)
         await say(interaction, ADDED)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception):
+        """Tells the member the form failed and keeps the details in the log."""
+        await failed(interaction, error)
 
 
 class Topic(commands.Cog):

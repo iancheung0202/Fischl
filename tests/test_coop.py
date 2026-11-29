@@ -278,10 +278,16 @@ def find(view, custom_id):
     return next(item for item in view.children if item.custom_id == custom_id)
 
 
+def level_shown(modal) -> str:
+    """Gives the World Level a request form shows as picked, or nothing."""
+    options = modal.level.component.options
+    return "".join(one.value for one in options if one.default)
+
+
 def form(region, uid="", level="", runs="", request=""):
     """Gives the request form as a member filled it in."""
     modal = coOpSystem.RequestForm(region)
-    modal.uid._value, modal.level._value = uid, level
+    modal.uid._value, modal.level.component._values = uid, [level] if level else []
     modal.runs._value, modal.request._value = runs, request
     return modal
 
@@ -396,13 +402,17 @@ async def test_request_form_reads_as_before():
     modal = coOpSystem.RequestForm("SAR")
     assert modal.title == "Request Co-op Help - SAR"
     assert [
-        (item.label, item.placeholder, item.max_length, item.required)
+        (item.text, box.placeholder, getattr(box, "max_length", None), box.required)
         for item in modal.children
+        for box in [item.component]
     ] == [
         ("Your UID", "Your in-game UID", 10, True),
-        ("Your World Level", "Your World Level, 0 to 9", 1, True),
+        ("Your World Level", None, None, True),
         ("Number of Runs", "How many runs you need, 1 to 99", 2, True),
         ("Your Help Request", "What do you need help with?", 1000, True),
+    ]
+    assert [(one.value, one.label) for one in modal.level.component.options] == [
+        (f"{level}", f"World Level {level}") for level in range(10)
     ]
 
 
@@ -1145,7 +1155,7 @@ async def test_region_button_opens_the_form_with_the_saved_uid(cog, pool, monkey
     modal = found.response.send_modal.await_args.args[0]
     assert modal.title == "Request Co-op Help - EU"
     assert modal.region == "EU"
-    assert (modal.uid.default, modal.level.default) == ("800000001", "8")
+    assert (modal.uid.default, level_shown(modal)) == ("800000001", "8")
     assert asked == [800000001]
 
     await store.save_uid(pool, MEMBER, "my uid")
@@ -1153,7 +1163,7 @@ async def test_region_button_opens_the_form_with_the_saved_uid(cog, pool, monkey
     await find(view, "sarsystem").callback(found)
     modal = found.response.send_modal.await_args.args[0]
     assert modal.title == "Request Co-op Help - SAR"
-    assert (modal.uid.default, modal.level.default) == ("", "")
+    assert (modal.uid.default, level_shown(modal)) == ("", "")
     assert asked == [800000001]
 
 
@@ -1546,7 +1556,7 @@ async def test_a_slow_database_or_enka_never_holds_the_form(cog, pool, monkeypat
     found = interaction(pool)
     await find(coOpSystem.panel_view(), "nasystem").callback(found)
     modal = found.response.send_modal.await_args.args[0]
-    assert (modal.title, modal.uid.default, modal.level.default) == (
+    assert (modal.title, modal.uid.default, level_shown(modal)) == (
         "Request Co-op Help - NA",
         "",
         "",
@@ -1781,13 +1791,19 @@ async def test_the_whole_flow_through_discord_py_from_a_panel_posted_before(
     await quiet()
     modal = wire.modal()
     assert modal["title"] == "Request Co-op Help - EU"
-    boxes = [row["components"][0] for row in modal["components"]]
-    assert [(box["label"], box.get("value")) for box in boxes] == [
+    assert all(row["type"] == 18 for row in modal["components"])
+    level = modal["components"][1]["component"]
+    assert level["type"] == wires.MENU and level["required"] is True
+    picked = [one["value"] for one in level["options"] if one.get("default")]
+    assert [
+        (row["label"], row["component"].get("value")) for row in modal["components"]
+    ] == [
         ("Your UID", "800000001"),
-        ("Your World Level", "7"),
+        ("Your World Level", None),
         ("Number of Runs", None),
         ("Your Help Request", None),
     ]
+    assert picked == ["7"]
     token = await wire.submit(panel, "800000001", "7", "3", "W" * 1000)
     await quiet()
     assert said_privately(wire, token)[-1].startswith(
