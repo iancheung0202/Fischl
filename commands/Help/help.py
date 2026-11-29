@@ -189,7 +189,7 @@ def categories():
         (
             "Vanity/Tag Roles",
             "👤",
-            f"Gives a role to members who put your server's invite in their status or wear your server tag. Start with {SlashCommand('vanity enable')} or {SlashCommand('tag enable')}.",
+            f"Gives a role to members who put your server's invite in their status or wear your server tag. Start with {SlashCommand('vanity enable')} or {SlashCommand('tag settings')}.",
             named("vanity", "tag"),
             full,
         ),

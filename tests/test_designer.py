@@ -12,7 +12,7 @@ from discord.ui import Button, Select
 
 from commands.CoOp import coOpSystem
 from commands.Partnership import partnershipSystem
-from commands.Tag import tagCommands, tagEvent
+from commands.Tag import tagEvent
 from commands.Tag import tagStore as tag_store
 from commands.Vanity import vanityCommands
 from commands.Vanity import vanityStore as vanity_store
@@ -380,10 +380,21 @@ def test_each_format_names_the_parts_its_system_can_show():
     assert not {"fields", "links", "author"} & set(COOP_PANEL.parts)
 
 
+class TagForm:
+    """The form /tag thanks had, which saved the five texts as they were typed."""
+
+    def __init__(self):
+        self.children = [SimpleNamespace() for _ in MESSAGE_KEYS]
+
+    async def on_submit(self, it):
+        typed_in = (box._value for box in self.children)
+        await tag_store.set_message(it.client.pool, it.guild.id, *typed_in)
+
+
 async def test_tag_and_vanity_rows_go_through_the_real_stores_unchanged(pool):
     typed_in = ("Thanks {mention}", "Title", "", "#FF0000", "")
     for store, modal, format in (
-        (tag_store, tagCommands.tag_embed_modal, TAG_THANKS),
+        (tag_store, TagForm, TAG_THANKS),
         (vanity_store, vanityCommands.embed_modal, VANITY_THANKS),
     ):
         await store.create(pool)

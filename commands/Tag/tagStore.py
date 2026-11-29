@@ -27,6 +27,9 @@ TABLES = (
 )
 
 
+ROLE_COLUMNS = ("tag_guild_id", "role_id", "log_channel_id")
+
+
 async def create(pool):
     """Creates the tables that are not there yet."""
     for table in TABLES:
@@ -63,25 +66,28 @@ async def watched(pool):
     )
 
 
-async def has_settings(pool, guild_id):
-    """Says whether a server has role or thank-you settings to forget."""
+async def enabled(pool, guild_id):
+    """Says whether the minute check watches a server."""
     return await pool.fetchval(
-        """SELECT EXISTS (SELECT 1 FROM tag_roles WHERE guild_id = $1)
-            OR EXISTS (SELECT 1 FROM tag_thanks WHERE guild_id = $1)""",
+        "SELECT EXISTS (SELECT 1 FROM tag_enabled WHERE guild_id = $1)", guild_id
+    )
+
+
+async def roles(pool, guild_id):
+    """Gives a server's tag server, role and log channel, or None."""
+    return await pool.fetchrow(
+        """SELECT tag_guild_id, role_id, log_channel_id
+        FROM tag_roles WHERE guild_id = $1""",
         guild_id,
     )
 
 
 async def disable(pool, guild_id):
-    """Forgets a server's settings; False if it had none."""
-    return await pool.fetchval(
-        """WITH roles AS (DELETE FROM tag_roles WHERE guild_id = $1 RETURNING 1),
-            thanks AS (DELETE FROM tag_thanks WHERE guild_id = $1 RETURNING 1),
-            found AS (SELECT 1 FROM roles UNION ALL SELECT 1 FROM thanks LIMIT 1),
-            enabled AS (
-                DELETE FROM tag_enabled WHERE guild_id = $1 AND EXISTS (TABLE found)
-            )
-        SELECT EXISTS (TABLE found)""",
+    """Stops watching a server and forgets its role and thank-you settings."""
+    await pool.execute(
+        """WITH roles AS (DELETE FROM tag_roles WHERE guild_id = $1),
+            thanks AS (DELETE FROM tag_thanks WHERE guild_id = $1)
+        DELETE FROM tag_enabled WHERE guild_id = $1""",
         guild_id,
     )
 

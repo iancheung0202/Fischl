@@ -21,7 +21,7 @@ Fischl uses two databases.
 
 Each system keeps its tables and queries in one store file. `scripts/firebase_to_postgres.py` copied the data in one go, checked every row against Firebase, and refuses to run again once the tables hold data. What it read is saved next to the old files, outside the repo, on the server. The Firebase paths were left as they were on the day of the move and are no longer read or written.
 
-`/tag migrate` and `/vanity migrate` only switch a server on; they expect the settings Fischl Vanity saved to be in Postgres already. Anything Fischl Vanity writes to the old Firebase paths after the move is not picked up.
+**Turn On** in `/tag settings` and `/vanity migrate` only switch a server on; they expect the settings Fischl Vanity saved to be in Postgres already. A server with saved tag settings and no row in `tag_enabled` shows in `/tag settings` as turned off with those settings. Anything Fischl Vanity writes to the old Firebase paths after the move is not picked up.
 
 | System | Store | Tables | Old Firebase paths |
 |---|---|---|---|
