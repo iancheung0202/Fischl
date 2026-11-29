@@ -465,9 +465,17 @@ class EditorView(View):
         """Gives the embed shown on this screen."""
         return self.editor.preview()
 
+    def home(self):
+        """Gives the editor's first screen, which Back goes to."""
+        return EmbedMainView
+
+    def shown(self) -> dict:
+        """Gives the message this screen shows: its text, its preview and its controls."""
+        return {"content": self.content(), "embed": self.preview(), "view": self}
+
     async def update_message(self, interaction: discord.Interaction = None):
         """Shows this screen, answering `interaction` when one is given."""
-        shown = {"content": self.content(), "embed": self.preview(), "view": self}
+        shown = self.shown()
         if interaction:
             await interaction.response.edit_message(**shown)
         else:
@@ -724,7 +732,7 @@ class ListEditorView(EditorView):
     @discord.ui.button(label="Back", style=discord.ButtonStyle.gray, emoji="↩️", row=2)
     async def go_back(self, interaction: discord.Interaction, button: Button):
         """Goes back to the first screen."""
-        await self.open(EmbedMainView, interaction)
+        await self.open(self.home(), interaction)
 
 
 class FieldsEditorView(ListEditorView):
