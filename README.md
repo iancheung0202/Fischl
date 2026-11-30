@@ -37,6 +37,12 @@ pytest
 pre-commit run --all-files
 ```
 
+## Deployment
+
+Every push to `main` is deployed by the `deploy` job in `.github/workflows`. It connects to the server over SSH, pulls `main` and runs `scripts/deploy.sh`, which rebuilds and restarts the containers, checks they stay up and goes back to the last good commit if they do not.
+
+The job needs three repository secrets: `VPS_SSH_KEY` (private key that is only allowed to deploy), `VPS_HOST` (`user@host`) and `VPS_KNOWN_HOSTS` (the server's host key line). To deploy by hand, run `scripts/deploy.sh` on the server.
+
 ## Support
 
 If you encounter issues or have questions, join our [support server](https://discord.gg/BXkc8CC4uJ).
