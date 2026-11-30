@@ -122,6 +122,14 @@ def test_other_hosts_get_404_except_logs(client):
     assert client.get("/logs/x", base_url="https://evil.test").status_code == 400
 
 
+def test_www_goes_to_the_site_with_its_path(client):
+    moved = client.get("/legal?a=1", base_url="https://www.fischl.app")
+    assert moved.status_code == 301
+    assert moved.headers["Location"] == "https://fischl.app/legal?a=1"
+    home = client.get("/", base_url="https://www.fischl.app")
+    assert home.headers["Location"] == "https://fischl.app/"
+
+
 def test_site_pages(client):
     assert b"<html" in client.get("/", base_url=SITE).data
     assert client.get("/legal", base_url=SITE).status_code == 200

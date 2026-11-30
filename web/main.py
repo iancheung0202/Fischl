@@ -38,6 +38,8 @@ def site_page(name):
 
 @app.before_request
 def restrict_domain():
+    if request.host == f"www.{SITE}":
+        return redirect(f"https://{SITE}{request.full_path.rstrip('?')}", 301)
     if not request.path.startswith("/logs") and request.host not in HOSTS:
         abort(404)
 
