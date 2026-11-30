@@ -287,53 +287,18 @@ async def test_a_command_used_in_dms_is_logged_without_a_server():
     assert text.endswith("**Guild Name:** Direct Message\n**Channel ID:** `30`")
 
 
-class Web:
-    """A stand-in for aiohttp that records what was posted."""
-
-    def __init__(self, status=200, error=None):
-        self.status, self.error, self.posts = status, error, []
-
-    def __call__(self):
-        return self
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *error):
-        return False
-
-    def post(self, url, **sent):
-        if self.error:
-            raise self.error
-        self.posts.append((url, sent["data"]))
-        return self
-
-
-async def test_a_command_error_is_printed_and_sent_to_the_phone(monkeypatch, capsys):
-    web = Web()
-    monkeypatch.setattr(onCommand.aiohttp, "ClientSession", web)
-    monkeypatch.setattr(onCommand, "NTFY_LINK", "https://ntfy/x")
+async def test_a_command_error_is_printed(capsys):
     client = bot()
     cog = onCommand.OnCommand(client)
     assert client.tree.on_error == cog.on_app_command_error
     it = press()
     it.command.qualified_name = "mora"
-    await cog.on_app_command_error(it, RuntimeError("b" * 600))
-    assert web.posts == [("https://ntfy/x", "Command: mora\nError: " + "b" * 500)]
+    await cog.on_app_command_error(it, RuntimeError("bbb"))
     assert client.dispatch.call_args.args[:2] == ("app_command_failure", it)
-    assert "Error in app command: bbb" in capsys.readouterr().out
+    assert "Error in app command mora: bbb" in capsys.readouterr().out
     it.command = None
     await cog.on_app_command_error(it, RuntimeError("no"))
-    assert web.posts[-1][1] == "Command: Unknown\nError: no"
-
-
-async def test_a_failed_phone_notice_is_only_printed(monkeypatch, capsys):
-    monkeypatch.setattr(onCommand.aiohttp, "ClientSession", Web(status=500))
-    await onCommand.OnCommand(bot()).on_app_command_error(press(), RuntimeError("x"))
-    assert "Failed to send ntfy notification: 500" in capsys.readouterr().out
-    monkeypatch.setattr(onCommand.aiohttp, "ClientSession", Web(error=OSError("down")))
-    await onCommand.OnCommand(bot()).on_app_command_error(press(), RuntimeError("x"))
-    assert "Error sending ntfy notification: down" in capsys.readouterr().out
+    assert "Error in app command Unknown: no" in capsys.readouterr().out
 
 
 async def test_logs_are_skipped_in_a_bot_that_cannot_see_the_log_channels():
@@ -345,9 +310,7 @@ async def test_logs_are_skipped_in_a_bot_that_cannot_see_the_log_channels():
     await onCommand.OnCommand(client).on_app_command_completion(press(), made)
 
 
-async def test_a_failed_command_without_its_own_handler_is_answered(monkeypatch):
-    web = Web()
-    monkeypatch.setattr(onCommand.aiohttp, "ClientSession", web)
+async def test_a_failed_command_without_its_own_handler_is_answered(capsys):
     client = bot()
     client.apology = "Sorry, with this bot's own support link."
     cog = onCommand.OnCommand(client)
@@ -361,14 +324,13 @@ async def test_a_failed_command_without_its_own_handler_is_answered(monkeypatch)
         onCommand.replies.refusal(missing), ephemeral=True
     )
     assert "Manage Messages" in onCommand.replies.refusal(missing)
-    assert web.posts == []
+    assert "Error in app command" not in capsys.readouterr().out
     await cog.on_app_command_error(it, RuntimeError("secret detail"))
     assert it.response.send_message.await_args.args == (client.apology,)
-    assert len(web.posts) == 1
+    assert "Error in app command" in capsys.readouterr().out
 
 
-async def test_a_command_with_its_own_handler_is_not_answered_twice(monkeypatch):
-    monkeypatch.setattr(onCommand.aiohttp, "ClientSession", Web())
+async def test_a_command_with_its_own_handler_is_not_answered_twice():
     it = press()
     it.command._has_any_error_handlers = lambda: True
     it.response.send_message = AsyncMock()

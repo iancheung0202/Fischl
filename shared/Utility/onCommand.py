@@ -1,19 +1,10 @@
 import datetime
 
-import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
 
 from . import replies
-
-try:
-    from assets.secret import DATABASE_PASSWORD, DATABASE_USER, NTFY_LINK
-except ImportError:
-    DATABASE_USER = ""
-    DATABASE_PASSWORD = ""
-    NTFY_LINK = ""
-
 
 COMMAND_LOG_CHANNEL = 1030892842308091987
 LINK = "https://fischl.app"
@@ -71,7 +62,7 @@ class OnCommand(commands.Cog):
         self.client.tree.on_error = self.on_app_command_error
 
     async def on_app_command_error(self, interaction, error):
-        """Answers a failed command that has no handler of its own, and sends unexpected errors to the owner's phone."""
+        """Answers a failed command that has no handler of its own, and prints unexpected errors to the log."""
         command = interaction.command
         name = command.qualified_name if command else "Unknown"
         self.client.dispatch("app_command_failure", interaction, error)
@@ -85,18 +76,7 @@ class OnCommand(commands.Cog):
                 pass
         if text != apology:
             return
-        print(f"Error in app command: {error}")
-        try:
-            async with aiohttp.ClientSession() as session, session.post(
-                NTFY_LINK,
-                data=f"Command: {name}\nError: {str(error)[:500]}",
-                auth=aiohttp.BasicAuth(DATABASE_USER, DATABASE_PASSWORD),
-                timeout=aiohttp.ClientTimeout(total=5),
-            ) as resp:
-                if resp.status != 200:
-                    print(f"Failed to send ntfy notification: {resp.status}")
-        except Exception as e:
-            print(f"Error sending ntfy notification: {e}")
+        print(f"Error in app command {name}: {error}")
 
     @commands.Cog.listener()
     async def on_app_command_completion(self, interaction, command):
