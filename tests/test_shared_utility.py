@@ -8,7 +8,7 @@ import discord
 import pytest
 from discord import app_commands
 
-from shared.Utility import onCommand, onGuild, ping, server, user
+from shared.Utility import onCommand, onGuild, onReady, ping, server, user
 
 WHEN = datetime.datetime(2024, 1, 2, tzinfo=datetime.timezone.utc)
 STAMP = int(WHEN.timestamp())
@@ -104,6 +104,27 @@ async def test_a_server_log_leaves_out_what_is_unknown():
     embed = client.room.send.await_args.kwargs["embed"]
     assert fields(embed) == [("Total Bot Guilds", "3", True)]
     assert embed.thumbnail.url is None
+
+
+async def test_coming_online_is_logged(monkeypatch):
+    monkeypatch.setattr(onReady.time, "time", lambda: STAMP + 0.5)
+    client = bot()
+    await onReady.OnReady(client).on_ready()
+    client.get_channel.assert_called_once_with(1036314355169513482)
+    embed = client.room.send.await_args.kwargs["embed"]
+    assert embed.title == "<a:online:1417419326582947860> Bot Online"
+    assert embed.description == (
+        f"**Date:** <t:{STAMP}:D>\n**Time:** <t:{STAMP}:t>\n\n"
+        f"**Servers in:** 3\n**Discord Version:** {discord.__version__}"
+    )
+    assert embed.colour.value == 0x7BE81B and embed.timestamp is not None
+
+
+async def test_coming_online_is_not_logged_without_the_channel():
+    client = bot()
+    client.get_channel.return_value = None
+    await onReady.OnReady(client).on_ready()
+    client.room.send.assert_not_awaited()
 
 
 async def test_server_shows_the_servers_details():
